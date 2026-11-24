@@ -15,6 +15,7 @@ WORK=$HOME/.cache/rex-composer/smoke
 export TMPDIR=$WORK/tmp
 rm -rf "$WORK"; mkdir -p "$TMPDIR" "$WORK/ledger"
 cp "$ROOT/tests/fixtures/ledger.jsonl" "$WORK/ledger/ledger.jsonl"
+mkdir -p "$WORK/ledger/commands" && cp "$ROOT/tests/fixtures/ledger_real.jsonl" "$WORK/ledger/commands/2026-11-24.jsonl"
 export FAKE_AGENT_LOG=$WORK/agent.log
 : > "$FAKE_AGENT_LOG"
 
@@ -76,7 +77,9 @@ sleep 0.5
 grep -q 'echo one\\necho two' "$WORK/history.jsonl" && ok "A: submission saved to composer history" || bad "A: history file"
 
 # --- B: agent pane, stay-open mode ------------------------------------------
-tx "$ORIGIN" "FAKE_AGENT_LOG=$FAKE_AGENT_LOG python3 $ROOT/tests/smoke/claude"; sk "$ORIGIN" enter
+# The fake sets argv0 to "claude" (as real agents set their process title).
+# Detection is exact: `python3 claude` alone is a lookalike and is not an agent.
+tx "$ORIGIN" "FAKE_AGENT_LOG=$FAKE_AGENT_LOG bash -c 'exec -a claude python3 $ROOT/tests/smoke/claude'"; sk "$ORIGIN" enter
 wait_for "$ORIGIN" 'FAKE-AGENT-READY' && ok "B: fake agent running" || bad "B: fake agent"
 open_composer after=stay || bad "B: composer did not start"
 wait_for "$COMP" 'agent:claude' && ok "B: header recognises the agent" || bad "B: header: $(cap "$COMP" | head -1)"
