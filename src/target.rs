@@ -139,6 +139,15 @@ fn match_agent(p: &Proc, agents: &[String]) -> Option<String> {
     agents.iter().find(|a| **a == s || in_agent_package(script, a)).cloned()
 }
 
+/// True when the foreground (or child) process is a rex-composer itself, so a
+/// composer never types into another composer's editor.
+pub fn is_composer(reply: &ProcessReply) -> bool {
+    [reply.foreground.as_ref(), reply.child.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|p| [&p.name, &p.argv0].into_iter().flatten().any(|f| stem(f.trim_start_matches('-')) == "rex-composer"))
+}
+
 /// Classify the target. A shell running a script is never a prompt and never
 /// an agent; otherwise an exact agent match wins, then a bare shell is a
 /// prompt.
@@ -239,6 +248,17 @@ mod tests {
             agent_kind(r#"{"foreground":{"name":"bun","script":"/x/claude.js"}}"#),
             Kind::Agent("claude".into())
         );
+    }
+
+    #[test]
+    fn detects_a_composer_target() {
+        assert!(is_composer(&parse(
+            r#"{"foreground":{"name":"rex-composer","argv0":"/home/u/.local/bin/rex-composer"}}"#
+        )));
+        assert!(is_composer(&parse(r#"{"foreground":{"name":"?","argv0":"rex-composer"}}"#)));
+        assert!(!is_composer(&parse(r#"{"foreground":{"name":"bash","argv0":"-bash"}}"#)));
+        assert!(!is_composer(&parse(r#"{"foreground":{"name":"vim","script":"/x/rex-composer.md"}}"#)));
+        assert!(!is_composer(&parse("{}")));
     }
 
     #[test]
