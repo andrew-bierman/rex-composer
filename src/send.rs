@@ -28,6 +28,27 @@ pub struct Plan {
     pub enter: bool,
     /// Why the user must confirm, if they must.
     pub confirm: Option<String>,
+    /// Control characters removed from the text (see `sanitize`).
+    pub stripped: usize,
+}
+
+/// Remove ESC and every other C0 control character except `\n` and `\t`, plus
+/// DEL and C1 controls. An embedded `ESC[201~` would otherwise end the target's
+/// bracketed paste early and let the rest arrive as typed input. Expects
+/// line endings already normalized. Returns the clean text and the count removed.
+pub fn sanitize(text: &str) -> (String, usize) {
+    let mut removed = 0;
+    let clean: String = text
+        .chars()
+        .filter(|&c| {
+            let keep = c == '\n' || c == '\t' || !c.is_control();
+            if !keep {
+                removed += 1;
+            }
+            keep
+        })
+        .collect();
+    (clean, removed)
 }
 
 /// Normalize line endings and drop trailing blank space. None when empty.
@@ -38,7 +59,9 @@ pub fn normalize(text: &str) -> Option<String> {
 }
 
 pub fn plan(text: &str, target: &TargetInfo, modes: &Modes, mode: ConfirmMode, enter: bool) -> Option<Plan> {
-    let text = normalize(text)?;
+    let (text, stripped) = sanitize(&normalize(text)?);
+    // Stripping can leave nothing, or leave a stray "[201~" that is now inert text.
+    let text = normalize(&text)?;
     let multiline = text.contains('\n');
     let unsure_target = || match &target.kind {
         Kind::Shell | Kind::Agent(_) => None,
@@ -56,7 +79,13 @@ pub fn plan(text: &str, target: &TargetInfo, modes: &Modes, mode: ConfirmMode, e
         }
         ConfirmMode::Auto => unsure_target(),
     };
-    Some(Plan { text, enter, confirm })
+    // Removed controls mean the draft was not what the user typed: make them look.
+    let confirm = match (confirm, stripped, mode) {
+        (c, 0, _) | (c, _, ConfirmMode::Never) => c,
+        (Some(c), n, _) => Some(format!("{c}; also {n} control character(s) will be removed")),
+        (None, n, _) => Some(format!("{n} control character(s) (such as ESC) will be removed from the text")),
+    };
+    Some(Plan { text, enter, confirm, stripped })
 }
 
 /// Which half of a send failed. After `Enter`, the text is already in the
@@ -92,6 +121,25 @@ mod tests {
     fn normalize_trims_and_rejects_empty() {
         assert_eq!(normalize("a\r\nb\n\n  "), Some("a\nb".into()));
         assert_eq!(normalize(" \n "), None);
+    }
+
+    #[test]
+    fn sanitize_strips_escape_and_controls_keeps_newline_tab() {
+        let (clean, n) = sanitize("a\x1b[201~\nrm -rf\tx\x03\x7f");
+        assert!(!clean.contains('\x1b'));
+        assert_eq!(clean, "a[201~\nrm -rf\tx");
+        assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn plan_strips_paste_end_marker_and_forces_confirm_in_auto() {
+        let p = plan("ls\x1b[201~\nrm -rf x", &t(Kind::Shell), &modes(true), ConfirmMode::Auto, true).unwrap();
+        assert!(!p.text.contains('\x1b'));
+        assert_eq!(p.stripped, 1);
+        assert!(p.confirm.is_some());
+        let clean = plan("ls", &t(Kind::Shell), &modes(true), ConfirmMode::Auto, true).unwrap();
+        assert_eq!(clean.stripped, 0);
+        assert!(clean.confirm.is_none());
     }
 
     #[test]

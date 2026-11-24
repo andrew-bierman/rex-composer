@@ -322,6 +322,9 @@ impl App {
                 self.editor = new_editor();
                 let lines = plan.text.lines().count();
                 self.status = Some(match history_note {
+                    None if plan.stripped > 0 => {
+                        format!("Sent {lines} line(s); {} control character(s) removed", plan.stripped)
+                    }
                     None => format!("Sent {lines} line(s)"),
                     Some(e) => format!("Sent {lines} line(s); history not saved: {e}"),
                 });
