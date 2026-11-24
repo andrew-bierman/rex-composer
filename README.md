@@ -215,3 +215,5 @@ Be careful with these claims; they are the honest edge of what was verified.
 - [Lua API reference](https://www.superlogical.com/rex/docs/reference/lua.md): `rex.exec`, `rex.layout.block`, `rex.session.new_split`, terminal block methods
 - [Server API](https://www.superlogical.com/rex/docs/automate/server-api.md) and [API reference](https://www.superlogical.com/rex/docs/reference/api.md): `block.event`, `block.method`, `session.focus_block`
 - [CLI](https://www.superlogical.com/rex/docs/automate/cli.md) and [CLI reference](https://www.superlogical.com/rex/docs/reference/cli.md): `rex api call`, `rex send-key`, `rex capture`, `rex do`, `rex config check`
+
+See `docs/solutions/` for recorded lessons (send-path trust boundaries, confirm gaps, terminal restore, ledger drift).
