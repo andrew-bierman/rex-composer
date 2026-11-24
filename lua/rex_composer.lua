@@ -1,0 +1,99 @@
+-- rex-composer: open a multi-line composer in a split next to the focused pane.
+--
+-- The Lua side stays tiny on purpose: it registers one action that splits the
+-- pane and starts the Rust sidecar, passing it the block it came from. Editing,
+-- history and sending all live in the sidecar (see docs/DESIGN.md).
+--
+-- Docs used (https://www.superlogical.com/rex/docs/):
+--   customize/actions.md       rex.action, args schema, ctx fields, 30 s limit
+--   customize/keyboard-shortcuts.md  rex.bind (a key-bound function gets 5 s)
+--   reference/lua.md           rex.exec, rex.layout.block, rex.session.new_split
+
+local M = {}
+
+local TERMINAL = "com.superlogical.terminal.shell" -- reference/lua.md, "rex.layout"
+
+local defaults = {
+  action = "composer_open", -- action names: lowercase letters, digits, underscores
+  bin = nil,                -- path of the rex-composer binary
+  key = nil,                -- optional key to bind, e.g. "ctrl+alt+e"
+  ratio = 0.75,             -- share of the space the original pane keeps
+  after = "close",          -- "close" or "stay"
+  confirm = "auto",         -- "auto", "always" or "never"
+  enter = true,             -- false: plain Enter only pastes
+  enter_delay_ms = 80,
+  agents = {},              -- extra process names to treat as agents
+  ledger_dir = nil,
+  history_file = nil,
+}
+
+-- Command line for the sidecar. Pure, so it can be checked without a server.
+function M.command(o, ctx)
+  local cmd = { o.bin, "--target", ctx.block_id, "--session", ctx.session_id,
+    "--after", o.after, "--confirm", o.confirm,
+    "--enter-delay-ms", tostring(o.enter_delay_ms) }
+  if not o.enter then cmd[#cmd + 1] = "--no-enter" end
+  for _, a in ipairs(o.agents) do cmd[#cmd + 1] = "--agent"; cmd[#cmd + 1] = a end
+  if o.ledger_dir then cmd[#cmd + 1] = "--ledger-dir"; cmd[#cmd + 1] = o.ledger_dir end
+  if o.history_file then cmd[#cmd + 1] = "--history-file"; cmd[#cmd + 1] = o.history_file end
+  return cmd
+end
+
+function M.setup(opts)
+  local o = {}
+  for k, v in pairs(defaults) do o[k] = v end
+  for k, v in pairs(opts or {}) do o[k] = v end
+  if not o.bin then
+    local home = os.getenv and os.getenv("HOME")
+    o.bin = home and (home .. "/.local/bin/rex-composer") or "rex-composer"
+  end
+
+  rex.action{ -- customize/actions.md, "Defining an Action"
+    name = o.action,
+    title = "Open Composer",
+    description = "Compose multi-line text in a split and send it to this pane",
+    category = "Composer",
+    keywords = "composer prompt editor multiline agent",
+    -- Declared so a typo on the CLI is rejected (customize/actions.md, "Arguments").
+    args = { ratio = "number?", after = "string?" },
+    run = function(ctx, args)
+      -- ctx.session_id and ctx.block_id are documented ctx fields.
+      if not ctx.block_id or not ctx.session_id then
+        error("composer needs a pane to write to; run it from a pane", 0)
+      end
+      local run_opts = {}
+      for k, v in pairs(o) do run_opts[k] = v end
+      run_opts.after = args.after or o.after
+
+      -- Fail with a readable message instead of a split that closes at once.
+      -- rex.exec: reference/lua.md. Bounded well under the 30 s action limit.
+      local probe, perr = rex.exec({ o.bin, "--version" }, { timeout = 3 })
+      if probe == nil or not probe.ok then
+        error("rex-composer binary not usable at " .. o.bin .. ": " ..
+          tostring(perr or (probe and probe.stderr)) .. " (run `mise run install`)", 0)
+      end
+
+      -- rex.session.new_split: reference/lua.md. focus = true because the
+      -- composer must receive the keyboard; the spike showed focus = false
+      -- leaves it unusable.
+      local result, err = rex.session.new_split{
+        anchor_id = ctx.block_id,
+        direction = "vertical", -- one above the other
+        side = "after",         -- composer goes below the origin
+        ratio = args.ratio or o.ratio,
+        focus = true,
+        layout = rex.layout.block{ -- reference/lua.md, "rex.layout"
+          flavor = TERMINAL,
+          options = { shell = "none", command = M.command(run_opts, ctx) },
+        },
+      }
+      if err ~= nil then error(err, 0) end
+      return result
+    end,
+  }
+
+  if o.key then rex.bind(o.key, o.action) end -- customize/keyboard-shortcuts.md
+  return M
+end
+
+return M
