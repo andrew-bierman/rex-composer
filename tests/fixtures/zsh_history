@@ -1,0 +1,5 @@
+: 1795498100:0;ls -la
+: 1795498110:0;echo one \
+two
+: 1795498120:0;git status
+plain line

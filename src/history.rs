@@ -1,0 +1,318 @@
+//! History sources, merge, and fuzzy search.
+//!
+//! Sources, newest information first:
+//!  1. the composer's own submissions (JSONL in the plugin data dir), because
+//!     shell history files never see prompts sent to agents;
+//!  2. the rex-ledger command records (via `ledger.rs`);
+//!  3. shell history files: bash, zsh (extended format) and fish.
+//!
+//! Fuzzy matching uses `nucleo-matcher` (the matcher behind helix's pickers).
+
+use crate::ledger;
+use directories::{BaseDirs, ProjectDirs};
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Composer,
+    Ledger,
+    Shell,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub text: String,
+    /// Unix seconds, when the source records one.
+    pub ts: Option<f64>,
+    pub cwd: Option<String>,
+    pub source: Source,
+}
+
+// ---- shell history file formats -------------------------------------------
+
+/// bash: one command per line; with HISTTIMEFORMAT, a `#<unix ts>` line
+/// precedes each command. Multi-line commands are stored split by bash.
+pub fn parse_bash(text: &str) -> Vec<Entry> {
+    let mut ts = None;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(n) = line.strip_prefix('#').and_then(|r| r.parse::<f64>().ok()) {
+            ts = Some(n);
+        } else if !line.trim().is_empty() {
+            out.push(Entry { text: line.to_string(), ts: ts.take(), cwd: None, source: Source::Shell });
+        }
+    }
+    out
+}
+
+/// zsh: `: <ts>:<duration>;<cmd>` (EXTENDED_HISTORY) or a bare line. A line
+/// ending in a backslash continues on the next one (a multi-line command).
+pub fn parse_zsh(text: &str) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    let mut continuing = false;
+    for line in text.lines() {
+        if continuing {
+            let last = out.last_mut().expect("continuation has a head");
+            let body = line.strip_suffix('\\');
+            last.text.push('\n');
+            last.text.push_str(body.unwrap_or(line));
+            continuing = body.is_some();
+            continue;
+        }
+        let (ts, cmd) = match line.strip_prefix(": ").and_then(|r| r.split_once(';')) {
+            Some((meta, cmd)) => (meta.split(':').next().and_then(|t| t.trim().parse().ok()), cmd),
+            None => (None, line),
+        };
+        if cmd.trim().is_empty() {
+            continue;
+        }
+        continuing = cmd.ends_with('\\');
+        let text = cmd.strip_suffix('\\').unwrap_or(cmd).to_string();
+        out.push(Entry { text, ts, cwd: None, source: Source::Shell });
+    }
+    out
+}
+
+/// fish: a YAML-like list of `- cmd: ...` with `  when: <ts>`. In `cmd`,
+/// `\n` is a newline and `\\` a backslash.
+pub fn parse_fish(text: &str) -> Vec<Entry> {
+    fn unescape(s: &str) -> String {
+        let mut out = String::new();
+        let mut it = s.chars();
+        while let Some(c) = it.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match it.next() {
+                Some('n') => out.push('\n'),
+                Some('\\') => out.push('\\'),
+                Some(o) => {
+                    out.push('\\');
+                    out.push(o);
+                }
+                None => out.push('\\'),
+            }
+        }
+        out
+    }
+    let mut out: Vec<Entry> = Vec::new();
+    for line in text.lines() {
+        if let Some(c) = line.strip_prefix("- cmd: ") {
+            out.push(Entry { text: unescape(c), ts: None, cwd: None, source: Source::Shell });
+        } else if let (Some(w), Some(last)) = (line.strip_prefix("  when: "), out.last_mut()) {
+            last.ts = w.trim().parse().ok();
+        }
+    }
+    out
+}
+
+// ---- composer's own history -----------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    v: u32,
+    ts: f64,
+    text: String,
+    cwd: Option<String>,
+}
+
+pub fn read_own(path: &Path) -> Vec<Entry> {
+    let Ok(text) = std::fs::read_to_string(path) else { return vec![] };
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<Saved>(l).ok())
+        .map(|s| Entry { text: s.text, ts: Some(s.ts), cwd: s.cwd, source: Source::Composer })
+        .collect()
+}
+
+pub fn append_own(path: &Path, text: &str, cwd: Option<&str>) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let rec = Saved { v: 1, ts, text: text.to_string(), cwd: cwd.map(str::to_string) };
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(f, "{}", serde_json::to_string(&rec).expect("serializable"))
+}
+
+// ---- locations -------------------------------------------------------------
+
+/// Where each source lives; all overridable so tests and users can redirect.
+#[derive(Debug, Clone)]
+pub struct Paths {
+    pub own: PathBuf,
+    pub ledger_dir: PathBuf,
+    pub shell_files: Vec<PathBuf>,
+}
+
+impl Paths {
+    pub fn defaults() -> Self {
+        let own = ProjectDirs::from("", "", "rex-composer")
+            .map(|d| d.data_dir().join("history.jsonl"))
+            .unwrap_or_else(|| PathBuf::from("rex-composer-history.jsonl"));
+        let base = BaseDirs::new();
+        let home = base.as_ref().map(|b| b.home_dir().to_path_buf()).unwrap_or_default();
+        let data = base.as_ref().map(|b| b.data_dir().to_path_buf()).unwrap_or_else(|| home.join(".local/share"));
+        let mut shell_files = vec![home.join(".bash_history"), home.join(".zsh_history")];
+        shell_files.push(data.join("fish/fish_history"));
+        Self { own, ledger_dir: data.join("rex-ledger"), shell_files }
+    }
+}
+
+fn parse_shell_file(path: &Path) -> Vec<Entry> {
+    // Shell history files may contain non-UTF-8 bytes; lossy is fine for display.
+    let Ok(bytes) = std::fs::read(path) else { return vec![] };
+    let text = String::from_utf8_lossy(&bytes);
+    match path.file_name().and_then(|n| n.to_str()).unwrap_or("") {
+        n if n.contains("zsh") => parse_zsh(&text),
+        n if n.contains("fish") => parse_fish(&text),
+        _ => parse_bash(&text),
+    }
+}
+
+// ---- merged history --------------------------------------------------------
+
+#[derive(Debug, Default)]
+pub struct History {
+    /// Newest first, deduplicated by text.
+    pub entries: Vec<Entry>,
+    pub ledger_skipped: usize,
+}
+
+impl History {
+    pub fn load(paths: &Paths) -> Self {
+        let led = ledger::read_dir(&paths.ledger_dir);
+        let mut all = read_own(&paths.own);
+        all.extend(led.entries);
+        // File order is oldest to newest; remember it as the tie-break for
+        // entries without a timestamp.
+        let mut shell: Vec<Entry> = paths.shell_files.iter().flat_map(|p| parse_shell_file(p)).collect();
+        all.append(&mut shell);
+        Self { entries: merge(all), ledger_skipped: led.skipped }
+    }
+
+    /// Rank entries for `query`. Empty query keeps recency order. Entries from
+    /// the target's cwd get a bonus (rank-only, never hides anything).
+    pub fn search(&self, query: &str, cwd: Option<&str>) -> Vec<&Entry> {
+        let same_cwd = |e: &Entry| cwd.is_some() && e.cwd.as_deref() == cwd;
+        let mut scored: Vec<(u32, usize, &Entry)> = if query.trim().is_empty() {
+            self.entries.iter().enumerate().map(|(i, e)| (0, i, e)).collect()
+        } else {
+            let mut matcher = Matcher::new(Config::DEFAULT);
+            let pat = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+            let mut buf = Vec::new();
+            self.entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| pat.score(Utf32Str::new(&e.text, &mut buf), &mut matcher).map(|s| (s, i, e)))
+                .collect()
+        };
+        let bonus = |e: &Entry| if same_cwd(e) { 40 } else { 0 };
+        scored.sort_by(|a, b| (b.0 + bonus(b.2)).cmp(&(a.0 + bonus(a.2))).then(a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, e)| e).collect()
+    }
+}
+
+/// Order newest first and drop older duplicates. Timestamped entries sort by
+/// time; untimestamped ones (bash without HISTTIMEFORMAT) follow, latest file
+/// line first.
+fn merge(all: Vec<Entry>) -> Vec<Entry> {
+    let mut indexed: Vec<(usize, Entry)> = all.into_iter().enumerate().collect();
+    indexed.sort_by(|(ia, a), (ib, b)| match (a.ts, b.ts) {
+        (Some(x), Some(y)) => y.total_cmp(&x),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => ib.cmp(ia),
+    });
+    let mut seen = HashSet::new();
+    indexed.into_iter().map(|(_, e)| e).filter(|e| seen.insert(e.text.clone())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bash_with_and_without_timestamps() {
+        let e = parse_bash(include_str!("../tests/fixtures/bash_history"));
+        assert_eq!(e.len(), 4);
+        assert_eq!(e[0].ts, None);
+        assert_eq!(e[1].text, "cd ~/Code");
+        assert_eq!(e[1].ts, Some(1795498100.0));
+    }
+
+    #[test]
+    fn zsh_extended_and_continuation() {
+        let e = parse_zsh(include_str!("../tests/fixtures/zsh_history"));
+        assert_eq!(e.len(), 4);
+        assert_eq!(e[1].text, "echo one \ntwo");
+        assert_eq!(e[2].ts, Some(1795498120.0));
+        assert_eq!(e[3].text, "plain line");
+    }
+
+    #[test]
+    fn fish_unescapes_newlines() {
+        let e = parse_fish(include_str!("../tests/fixtures/fish_history"));
+        assert_eq!(e.len(), 3);
+        assert_eq!(e[1].text, "echo a\nb");
+        assert_eq!(e[1].ts, Some(1795498110.0));
+    }
+
+    fn entry(text: &str, ts: Option<f64>, cwd: Option<&str>) -> Entry {
+        Entry { text: text.into(), ts, cwd: cwd.map(Into::into), source: Source::Ledger }
+    }
+
+    #[test]
+    fn merge_dedupes_keeping_newest() {
+        let m = merge(vec![
+            entry("ls", Some(1.0), None),
+            entry("pwd", Some(3.0), None),
+            entry("ls", Some(2.0), None),
+            entry("old", None, None),
+        ]);
+        let t: Vec<_> = m.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(t, ["pwd", "ls", "old"]);
+    }
+
+    #[test]
+    fn fuzzy_search_ranks_and_filters() {
+        let h = History {
+            entries: vec![
+                entry("git status", Some(3.0), None),
+                entry("cargo test", Some(2.0), None),
+                entry("echo hi", Some(1.0), None),
+            ],
+            ledger_skipped: 0,
+        };
+        let r = h.search("git", None);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].text, "git status");
+        assert_eq!(h.search("", None).len(), 3);
+    }
+
+    #[test]
+    fn same_cwd_is_boosted_when_query_is_empty() {
+        let h = History {
+            entries: vec![entry("a", Some(3.0), Some("/x")), entry("b", Some(2.0), Some("/y"))],
+            ledger_skipped: 0,
+        };
+        assert_eq!(h.search("", Some("/y"))[0].text, "b");
+    }
+
+    #[test]
+    fn own_history_round_trips() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let p = dir.path().join("sub/history.jsonl");
+        append_own(&p, "line one\nline two", Some("/w")).unwrap();
+        let e = read_own(&p);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].text, "line one\nline two");
+        assert_eq!(e[0].cwd.as_deref(), Some("/w"));
+        assert_eq!(e[0].source, Source::Composer);
+    }
+}
