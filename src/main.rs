@@ -112,7 +112,7 @@ fn main() -> Result<()> {
             paths,
             record_history: !args.no_history,
         },
-        first.as_ref().map(Clone::clone).unwrap_or_else(|_| TargetInfo::unknown()),
+        first.as_ref().cloned().unwrap_or_else(|_| TargetInfo::unknown()),
     );
     if let Err(e) = first {
         app.status = Some(format!("Cannot reach target: {e}"));
@@ -150,14 +150,14 @@ fn watch(app: &App) -> Option<notify::RecommendedWatcher> {
     let flag = app.history_dirty.clone();
     let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if res.is_ok() {
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            flag.store(true, Ordering::Relaxed);
         }
     })
     .ok()?;
     let mut watching = false;
     let own_dir = app.paths().own.parent().map(|p| p.to_path_buf());
     let [ledger_commands, ledger_flat] = ledger::command_dirs(&app.paths().ledger_dir);
-    for dir in [Some(ledger_commands), Some(ledger_flat), own_dir].into_iter().flatten() {
+    for dir in [ledger_commands, ledger_flat].into_iter().chain(own_dir) {
         watching |= w.watch(&dir, RecursiveMode::NonRecursive).is_ok();
     }
     watching.then_some(w)

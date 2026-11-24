@@ -116,7 +116,7 @@ fn draw_confirm(f: &mut Frame, area: Rect, lines: usize, reason: &str, enter: bo
         Line::from(""),
         Line::styled(reason.to_string(), Style::new().fg(Color::Yellow)),
         Line::from(""),
-        Line::from("y / Enter: send    n / Esc: back"),
+        Line::from("y: send    n / Esc: back"),
     ];
     f.render_widget(Clear, r);
     f.render_widget(

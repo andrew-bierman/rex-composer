@@ -198,8 +198,7 @@ impl Paths {
         let base = BaseDirs::new();
         let home = base.as_ref().map(|b| b.home_dir().to_path_buf()).unwrap_or_default();
         let data = base.as_ref().map(|b| b.data_dir().to_path_buf()).unwrap_or_else(|| home.join(".local/share"));
-        let mut shell_files = vec![home.join(".bash_history"), home.join(".zsh_history")];
-        shell_files.push(data.join("fish/fish_history"));
+        let shell_files = vec![home.join(".bash_history"), home.join(".zsh_history"), data.join("fish/fish_history")];
         Self { own, ledger_dir: data.join("rex-ledger"), shell_files }
     }
 }
@@ -229,10 +228,9 @@ impl History {
         let led = ledger::read_dir(&paths.ledger_dir);
         let mut all = read_own(&paths.own);
         all.extend(led.entries);
-        // File order is oldest to newest; remember it as the tie-break for
+        // File order is oldest to newest; `merge` uses it as the tie-break for
         // entries without a timestamp.
-        let mut shell: Vec<Entry> = paths.shell_files.iter().flat_map(|p| parse_shell_file(p)).collect();
-        all.append(&mut shell);
+        all.extend(paths.shell_files.iter().flat_map(|p| parse_shell_file(p)));
         Self { entries: merge(all), ledger_skipped: led.skipped }
     }
 
