@@ -1,0 +1,1 @@
+{"last_exit":null,"child":{"pid":100,"name":"bash","cwd":"/home/u"},"foreground":{"pid":200,"name":"sleep","path":"/usr/bin/sleep","argv0":"sleep","cwd":"/home/u"},"ancestors":[{"pid":100,"name":"bash"}],"home":"/home/u"}
