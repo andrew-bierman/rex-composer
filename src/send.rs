@@ -1,9 +1,11 @@
 //! Deciding whether a send needs confirmation, and performing it.
 //!
-//! Findings behind this (docs/DESIGN.md, "Spike findings"): `rex send` does not
-//! bracket text, so a raw newline is Enter; only a `paste` event lets the server
-//! choose bracketed or raw encoding. When the target has bracketed paste off,
-//! newlines become Enter and each line would run on its own.
+//! Observations behind this (docs/DESIGN.md, "Spike findings"; seen on Rex
+//! 0.1.0-preview.22, NOT in the Rex docs): `rex send` does not bracket text, so a
+//! raw newline is Enter; a `paste` event lets the server choose bracketed or raw
+//! encoding. When the target has bracketed paste off, newlines become Enter and
+//! each line would run on its own. The non-bracketed path was never verified
+//! end to end.
 
 use crate::rex::Rex;
 use crate::target::{Kind, Modes, TargetInfo};

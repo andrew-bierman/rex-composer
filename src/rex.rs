@@ -20,8 +20,10 @@ pub trait Rex {
     fn process(&self) -> Result<ProcessReply>;
     /// Terminal block method `modes`.
     fn modes(&self) -> Result<Modes>;
-    /// `block.event` with a `paste` event: the server picks bracketed or raw
-    /// encoding from the target's own mode.
+    /// `block.event` with a `paste` event. OBSERVED on Rex 0.1.0-preview.22,
+    /// not documented (the docs only give the payload `{"text"}`): the server
+    /// picks bracketed or raw encoding from the target's own mode. Only the
+    /// bracketed case was verified end to end.
     fn paste(&self, text: &str) -> Result<()>;
     /// `rex send-key enter` on the target.
     fn press_enter(&self) -> Result<()>;

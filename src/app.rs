@@ -664,6 +664,24 @@ mod tests {
     }
 
     #[test]
+    fn alt_z_and_ctrl_shift_z_also_redo() {
+        let cs = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        for (code, m) in [
+            (KeyCode::Char('z'), KeyModifiers::ALT),
+            (KeyCode::Char('Z'), cs),
+            (KeyCode::Char('z'), cs), // kitty protocol reports the base key plus shift
+        ] {
+            let (mut a, _d) = app(After::Close);
+            let rex = Mock::new(BASH, true);
+            type_str(&mut a, &rex, "hello");
+            a.on_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL), &rex);
+            assert_ne!(a.text(), "hello");
+            a.on_key(key(code, m), &rex);
+            assert_eq!(a.text(), "hello", "{code:?} {m:?}");
+        }
+    }
+
+    #[test]
     fn paste_inserts_multiline_text() {
         let (mut a, _d) = app(After::Close);
         a.on_paste("one\r\ntwo\nthree");
