@@ -92,18 +92,21 @@ Everything else is the editor's default (arrows, Home/End, word moves, `Ctrl+W`,
 
 If any step fails the draft is kept and an error is shown.
 
-**Confirmation** (`confirm = "auto"`), for multi-line text only:
+**Confirmation** (`confirm = "auto"`):
 
 | Target | Result |
 | --- | --- |
-| Shell prompt, bracketed paste on | Send, no question. |
-| Known agent (claude, codex, gemini, opencode), bracketed paste on | Send, no question. |
-| Other foreground program, or unknown | Ask. |
-| Any target with bracketed paste off | Ask: each newline would run as Enter. |
+| Multi-line to a shell prompt, bracketed paste on | Send, no question. |
+| Multi-line to a known agent (claude, codex, gemini, opencode), bracketed paste on | Send, no question. |
+| Single line to a shell prompt or known agent | Send, no question. |
+| Other foreground program, or unknown (even one line) | Ask: it may be vim, a password prompt or a REPL. |
+| Multi-line to any target with bracketed paste off | Ask: each newline would run as Enter. |
 
-Single-line text never asks. Detection: a foreground process whose name, argv0 or
-script path contains an agent name is an agent; `bash`, `zsh`, `fish` and friends
-without a script are shells; anything else is "running".
+Detection is exact: a foreground whose executable name (or argv0) is an agent
+name, or a `node`/`bun`/`deno` run of a script named for the agent or installed
+in an agent's npm package, is an agent. `bash`, `zsh`, `fish` and friends without
+a script are shells. A shell running a script, and lookalikes such as
+`claude-deploy.sh` or `python3 gemini_test.py`, are "running" and ask.
 
 ## History
 
