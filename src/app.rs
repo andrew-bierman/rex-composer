@@ -265,7 +265,8 @@ impl App {
         match key.code {
             KeyCode::Enter => {
                 if let Err(e) = rex.press_enter() {
-                    self.status = Some(format!("Enter failed again: {e}. Enter retries, Esc gives up (text is already pasted)"));
+                    self.status =
+                        Some(format!("Enter failed again: {e}. Enter retries, Esc gives up (text is already pasted)"));
                     return;
                 }
                 let Mode::EnterRetry(plan) = std::mem::replace(&mut self.mode, Mode::Compose) else { return };
@@ -274,7 +275,8 @@ impl App {
             }
             KeyCode::Esc => {
                 self.mode = Mode::Compose;
-                self.status = Some("Gave up on Enter. The text is already in the target; the draft is still here".into());
+                self.status =
+                    Some("Gave up on Enter. The text is already in the target; the draft is still here".into());
             }
             _ => {}
         }
@@ -293,7 +295,9 @@ impl App {
                 let note = self.record(&plan);
                 self.status = Some(match note {
                     None => format!("Pasted, but Enter failed: {e}. Enter retries Enter only, Esc gives up"),
-                    Some(h) => format!("Pasted, but Enter failed: {e}; history not saved: {h}. Enter retries, Esc gives up"),
+                    Some(h) => {
+                        format!("Pasted, but Enter failed: {e}; history not saved: {h}. Enter retries, Esc gives up")
+                    }
                 });
                 self.mode = Mode::EnterRetry(plan);
             }
@@ -411,7 +415,13 @@ mod tests {
 
     impl Mock {
         fn new(process: &'static str, bracketed: bool) -> Self {
-            Self { process, bracketed, calls: RefCell::new(vec![]), fail_paste: false, fail_enter: std::cell::Cell::new(false) }
+            Self {
+                process,
+                bracketed,
+                calls: RefCell::new(vec![]),
+                fail_paste: false,
+                fail_enter: std::cell::Cell::new(false),
+            }
         }
         fn calls(&self) -> Vec<String> {
             self.calls.borrow().clone()
