@@ -75,8 +75,8 @@ All observed against Rex 0.1.0-preview.22 (API revision 19) in throwaway session
   `~/Code/rex-rune/tui`. The spike found no concrete reason to prefer Go and
   Bubble Tea.
 - **One paste event for every send**, single line or not. One code path.
-- **Confirmation only where it protects.** Multi-line to a shell or a known agent
-  with bracketed paste on is the normal case and does not nag. Everything else
+- **Confirmation only where it protects.** A send to a shell or a known agent
+  (multi-line only with bracketed paste on) is the normal case and does not nag. Everything else
   asks. `--confirm always|never` overrides.
 - **Enter is separate from the paste**, after a short delay, because agent TUIs
   fold pasted text and may need a moment. The delay is configurable and unproven

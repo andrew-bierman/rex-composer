@@ -9,6 +9,7 @@
 //! Fuzzy matching uses `nucleo-matcher` (the matcher behind helix's pickers).
 
 use crate::ledger;
+use crate::target::Kind;
 use directories::{BaseDirs, ProjectDirs};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -130,13 +131,52 @@ pub fn read_own(path: &Path) -> Vec<Entry> {
         .collect()
 }
 
+/// Whether a send goes into the composer's own history. Sends are recorded in
+/// plaintext, so the default is conservative: nothing for targets that are
+/// neither a shell nor an agent (a password or token prompt looks like
+/// "running" or "unknown"), and nothing for text that starts with a space
+/// (like bash's HISTCONTROL=ignorespace) or when `--no-history` is given.
+pub fn should_record(text: &str, kind: &Kind, enabled: bool) -> bool {
+    enabled && !text.starts_with([' ', '\t']) && matches!(kind, Kind::Shell | Kind::Agent(_))
+}
+
+#[cfg(unix)]
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
+
+#[cfg(not(unix))]
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
+}
+
+/// Open for append, owner-only (0600) on unix. A file left by an older
+/// version with looser permissions is tightened.
+fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        o.mode(0o600);
+        let f = o.open(path)?;
+        if f.metadata()?.permissions().mode() & 0o077 != 0 {
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(f)
+    }
+    #[cfg(not(unix))]
+    o.open(path)
+}
+
 pub fn append_own(path: &Path, text: &str, cwd: Option<&str>) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        private_dir(dir)?;
     }
     let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     let rec = Saved { v: 1, ts, text: text.to_string(), cwd: cwd.map(str::to_string) };
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut f = open_private_append(path)?;
     writeln!(f, "{}", serde_json::to_string(&rec).expect("serializable"))
 }
 
@@ -314,5 +354,32 @@ mod tests {
         assert_eq!(e[0].text, "line one\nline two");
         assert_eq!(e[0].cwd.as_deref(), Some("/w"));
         assert_eq!(e[0].source, Source::Composer);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn own_history_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let p = dir.path().join("data/history.jsonl");
+        append_own(&p, "secret", None).unwrap();
+        let mode = |q: &Path| std::fs::metadata(q).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&p), 0o600);
+        assert_eq!(mode(p.parent().unwrap()), 0o700);
+        // an older, world-readable file is tightened on the next write
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        append_own(&p, "more", None).unwrap();
+        assert_eq!(mode(&p), 0o600);
+    }
+
+    #[test]
+    fn record_policy() {
+        let agent = Kind::Agent("claude".into());
+        assert!(should_record("ls", &Kind::Shell, true));
+        assert!(should_record("fix it", &agent, true));
+        assert!(!should_record("ls", &Kind::Shell, false), "--no-history");
+        assert!(!should_record("hunter2", &Kind::Other, true), "password prompts look like running programs");
+        assert!(!should_record("hunter2", &Kind::Unknown, true));
+        assert!(!should_record(" export TOKEN=x", &Kind::Shell, true), "leading space opts out");
     }
 }

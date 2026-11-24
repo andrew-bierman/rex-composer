@@ -51,6 +51,7 @@ fn footer_line(app: &App) -> Line<'static> {
         }
         Mode::Search(_) => " type to filter  Up/Down select  Enter load into editor  Esc back",
         Mode::Confirm(_) => " y send  n cancel",
+        Mode::EnterRetry(_) => " Enter retry Enter only  Esc give up",
     };
     Line::styled(hints, DIM)
 }
@@ -155,6 +156,7 @@ mod tests {
             enter_delay: Duration::ZERO,
             agents: vec![],
             paths,
+            record_history: true,
         };
         let mut target = TargetInfo::unknown();
         target.name = "bash".into();

@@ -57,6 +57,7 @@ The server looks up `bin` in its own `PATH`, so the default is
 | `agents` | `{}` | Extra process names to treat as agents. |
 | `ledger_dir` | `~/.local/share/rex-ledger` | rex-ledger data directory. |
 | `history_file` | `~/.local/share/rex-composer/history.jsonl` | Composer's own history. |
+| `no_history` | `false` | `true`: never write the composer's own history. |
 
 The action also takes `after=stay` and `ratio=0.6` arguments:
 `rex do composer_open after=stay`.
@@ -90,7 +91,9 @@ Everything else is the editor's default (arrows, Home/End, word moves, `Ctrl+W`,
 3. If Enter is wanted: waits `enter_delay_ms`, then `rex send-key enter`.
 4. Records the text in the composer's history, then closes or stays.
 
-If any step fails the draft is kept and an error is shown.
+If the paste fails the draft is kept and an error is shown. If the paste lands
+but Enter fails, the text counts as sent (it is recorded) and the composer offers
+Enter only; it never pastes the same text twice.
 
 **Confirmation** (`confirm = "auto"`):
 
@@ -115,6 +118,24 @@ the composer's own submissions, rex-ledger command records (via the versioned
 adapter in [docs/LEDGER-SCHEMA.md](docs/LEDGER-SCHEMA.md)), then bash, zsh
 (extended format) and fish history files. Duplicates are dropped. The list
 shows `c`, `l` or `s` for the source and `(+N lines)` for multi-line entries.
+
+### Secrets and history
+
+Sends are saved in **plaintext** in `history.jsonl`, so treat it like a shell
+history file. What the composer does about that:
+
+- The file is created `0600` and its directory `0700` (an older, looser file is
+  tightened on the next write).
+- A send is recorded only when the target is a shell or a known agent. Text typed
+  to a password or token prompt (a "running" or "unknown" target) is not saved.
+- Text that starts with a space is not saved, like bash's `HISTCONTROL=ignorespace`.
+  Use it for one-off secrets typed at a shell.
+- `--no-history` (Lua `no_history = true`) turns recording off.
+
+Search also **displays** `~/.bash_history`, `~/.zsh_history`, fish history and
+the ledger, so an old `export TOKEN=...` line shows on screen in the search
+view. Use `--no-shell-history` where that matters. Nothing is size-capped or
+redacted by pattern.
 
 ## Tests
 

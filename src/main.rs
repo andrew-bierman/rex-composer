@@ -59,6 +59,11 @@ struct Args {
     /// Shell history file to read (bash, zsh or fish format); repeatable. Replaces the defaults.
     #[arg(long = "shell-history")]
     shell_history: Vec<PathBuf>,
+    /// Never write the composer's own history file. By default sends are also
+    /// not recorded when the target is neither a shell nor an agent, or the
+    /// text starts with a space.
+    #[arg(long)]
+    no_history: bool,
     /// Do not read shell history files at all.
     #[arg(long)]
     no_shell_history: bool,
@@ -94,6 +99,7 @@ fn main() -> Result<()> {
             enter_delay: Duration::from_millis(args.enter_delay_ms),
             agents,
             paths,
+            record_history: !args.no_history,
         },
         first.as_ref().map(Clone::clone).unwrap_or_else(|_| TargetInfo::unknown()),
     );

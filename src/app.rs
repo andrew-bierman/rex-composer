@@ -28,6 +28,8 @@ pub struct Config {
     pub enter_delay: Duration,
     pub agents: Vec<String>,
     pub paths: Paths,
+    /// False with `--no-history`: nothing is written to the composer's file.
+    pub record_history: bool,
 }
 
 pub struct Search {
@@ -40,6 +42,9 @@ pub enum Mode {
     Compose,
     Search(Search),
     Confirm(Plan),
+    /// The text was pasted but Enter failed. Only Enter may be retried;
+    /// pasting again would duplicate the text in the target.
+    EnterRetry(Plan),
 }
 
 pub const MAX_RESULTS: usize = 200;
@@ -108,7 +113,7 @@ impl App {
                 self.editor.insert_str(&s);
             }
             Mode::Search(_) => self.search_edit(|q| q.push_str(s.lines().next().unwrap_or(""))),
-            Mode::Confirm(_) => {}
+            Mode::Confirm(_) | Mode::EnterRetry(_) => {}
         }
     }
 
@@ -121,6 +126,7 @@ impl App {
             Mode::Compose => self.compose_key(key, rex),
             Mode::Search(_) => self.search_key(key),
             Mode::Confirm(_) => self.confirm_key(key, rex),
+            Mode::EnterRetry(_) => self.enter_retry_key(key, rex),
         }
     }
 
@@ -240,9 +246,12 @@ impl App {
         }
     }
 
+    /// Only `y` confirms. Enter is ignored on purpose: the user has just
+    /// pressed it to submit, and a double-tap or key repeat would otherwise
+    /// approve a send the tool flagged as risky.
     fn confirm_key(&mut self, key: KeyEvent, rex: &dyn Rex) {
         match key.code {
-            KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+            KeyCode::Char('y' | 'Y') if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT => {
                 let Mode::Confirm(plan) = std::mem::replace(&mut self.mode, Mode::Compose) else { return };
                 self.dispatch(plan, rex);
             }
@@ -252,13 +261,56 @@ impl App {
         }
     }
 
-    fn dispatch(&mut self, plan: Plan, rex: &dyn Rex) {
-        if let Err(e) = send::execute(rex, &plan, self.cfg.enter_delay) {
-            self.status = Some(format!("Send failed, draft kept: {e}"));
-            return;
+    fn enter_retry_key(&mut self, key: KeyEvent, rex: &dyn Rex) {
+        match key.code {
+            KeyCode::Enter => {
+                if let Err(e) = rex.press_enter() {
+                    self.status = Some(format!("Enter failed again: {e}. Enter retries, Esc gives up (text is already pasted)"));
+                    return;
+                }
+                let Mode::EnterRetry(plan) = std::mem::replace(&mut self.mode, Mode::Compose) else { return };
+                self.status = None;
+                self.finish(&plan, None, rex);
+            }
+            KeyCode::Esc => {
+                self.mode = Mode::Compose;
+                self.status = Some("Gave up on Enter. The text is already in the target; the draft is still here".into());
+            }
+            _ => {}
         }
-        let history_note = history::append_own(&self.cfg.paths.own, &plan.text, self.target.cwd.as_deref()).err();
+    }
+
+    fn dispatch(&mut self, plan: Plan, rex: &dyn Rex) {
+        match send::execute(rex, &plan, self.cfg.enter_delay) {
+            Ok(()) => {
+                let note = self.record(&plan);
+                self.finish(&plan, note, rex);
+            }
+            Err(send::SendError::Paste(e)) => self.status = Some(format!("Send failed, draft kept: {e}")),
+            Err(send::SendError::Enter(e)) => {
+                // The paste landed, so it counts as sent: keep the record, and
+                // only offer Enter again.
+                let note = self.record(&plan);
+                self.status = Some(match note {
+                    None => format!("Pasted, but Enter failed: {e}. Enter retries Enter only, Esc gives up"),
+                    Some(h) => format!("Pasted, but Enter failed: {e}; history not saved: {h}. Enter retries, Esc gives up"),
+                });
+                self.mode = Mode::EnterRetry(plan);
+            }
+        }
+    }
+
+    /// Append to the composer's history when policy allows; returns a write error.
+    fn record(&mut self, plan: &Plan) -> Option<std::io::Error> {
+        if !history::should_record(&plan.text, &self.target.kind, self.cfg.record_history) {
+            return None;
+        }
+        let err = history::append_own(&self.cfg.paths.own, &plan.text, self.target.cwd.as_deref()).err();
         self.history_dirty.store(true, Ordering::Relaxed);
+        err
+    }
+
+    fn finish(&mut self, plan: &Plan, history_note: Option<std::io::Error>, rex: &dyn Rex) {
         self.browse = None;
         match self.cfg.after {
             After::Close => self.cancel(rex),
@@ -354,11 +406,12 @@ mod tests {
         bracketed: bool,
         calls: RefCell<Vec<String>>,
         fail_paste: bool,
+        fail_enter: std::cell::Cell<bool>,
     }
 
     impl Mock {
         fn new(process: &'static str, bracketed: bool) -> Self {
-            Self { process, bracketed, calls: RefCell::new(vec![]), fail_paste: false }
+            Self { process, bracketed, calls: RefCell::new(vec![]), fail_paste: false, fail_enter: std::cell::Cell::new(false) }
         }
         fn calls(&self) -> Vec<String> {
             self.calls.borrow().clone()
@@ -380,6 +433,9 @@ mod tests {
             Ok(())
         }
         fn press_enter(&self) -> Result<()> {
+            if self.fail_enter.get() {
+                return Err(anyhow!("pane closed"));
+            }
             self.calls.borrow_mut().push("enter".into());
             Ok(())
         }
@@ -408,6 +464,7 @@ mod tests {
             enter_delay: Duration::ZERO,
             agents: target::DEFAULT_AGENTS.iter().map(|s| s.to_string()).collect(),
             paths,
+            record_history: true,
         };
         App::new(cfg, TargetInfo::unknown())
     }
@@ -476,6 +533,81 @@ mod tests {
         a.on_key(key(KeyCode::Enter, NONE), &rex);
         a.on_key(key(KeyCode::Char('y'), NONE), &rex);
         assert_eq!(rex.calls(), ["paste:a\nb", "enter", "focus"]);
+    }
+
+    #[test]
+    fn enter_does_not_confirm_a_risky_send() {
+        let (mut a, _d) = app(After::Close);
+        let rex = Mock::new(SLEEP, true);
+        type_str(&mut a, &rex, "hunter2");
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert!(matches!(a.mode, Mode::Confirm(_)), "single line to a non-shell asks too");
+        a.on_key(key(KeyCode::Enter, NONE), &rex); // double-tap / key repeat
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert!(matches!(a.mode, Mode::Confirm(_)));
+        assert!(rex.calls().is_empty());
+        a.on_key(key(KeyCode::Char('y'), NONE), &rex);
+        assert_eq!(rex.calls(), ["paste:hunter2", "enter", "focus"]);
+    }
+
+    #[test]
+    fn non_shell_sends_are_not_recorded_by_default() {
+        let (mut a, _d) = app(After::Close);
+        let rex = Mock::new(SLEEP, true);
+        type_str(&mut a, &rex, "secret-password-123");
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        a.on_key(key(KeyCode::Char('y'), NONE), &rex);
+        assert!(!rex.calls().is_empty());
+        assert!(history::read_own(&a.paths().own).is_empty());
+    }
+
+    #[test]
+    fn leading_space_and_no_history_skip_recording() {
+        let (mut a, _d) = app(After::Stay);
+        let rex = Mock::new(BASH, true);
+        type_str(&mut a, &rex, " export TOKEN=abc");
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert!(history::read_own(&a.paths().own).is_empty());
+        let (mut b, _d2) = app(After::Stay);
+        b.cfg.record_history = false;
+        type_str(&mut b, &rex, "ls");
+        b.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert!(history::read_own(&b.paths().own).is_empty());
+        assert_eq!(rex.calls().iter().filter(|c| c.starts_with("paste:")).count(), 2);
+    }
+
+    #[test]
+    fn enter_failure_after_paste_retries_enter_only() {
+        let (mut a, _d) = app(After::Close);
+        let rex = Mock::new(BASH, true);
+        rex.fail_enter.set(true);
+        type_str(&mut a, &rex, "ls");
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert!(matches!(a.mode, Mode::EnterRetry(_)));
+        assert!(a.status.as_deref().unwrap().contains("Pasted, but Enter failed"));
+        assert_eq!(history::read_own(&a.paths().own)[0].text, "ls", "the paste landed, so it is recorded");
+        assert!(!a.quit);
+        // still failing: stays in retry mode, never pastes again
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert!(matches!(a.mode, Mode::EnterRetry(_)));
+        rex.fail_enter.set(false);
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert_eq!(rex.calls(), ["paste:ls", "enter", "focus"]);
+        assert!(a.quit);
+        assert_eq!(history::read_own(&a.paths().own).len(), 1);
+    }
+
+    #[test]
+    fn giving_up_on_enter_keeps_draft_and_does_not_resend() {
+        let (mut a, _d) = app(After::Close);
+        let rex = Mock::new(BASH, true);
+        rex.fail_enter.set(true);
+        type_str(&mut a, &rex, "ls");
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        a.on_key(key(KeyCode::Esc, NONE), &rex);
+        assert!(matches!(a.mode, Mode::Compose));
+        assert_eq!(a.text(), "ls");
+        assert_eq!(rex.calls(), ["paste:ls"]);
     }
 
     #[test]
