@@ -24,11 +24,33 @@ pub struct ProcessReply {
     pub home: Option<String>,
 }
 
-/// Reply of the `modes` terminal block method (only the fields we use).
+/// Reply of the `modes` terminal block method. Observed shape (Rex
+/// 0.1.0-preview.22): `{"screen":"primary","modes":[{"name":"bracketed_paste",
+/// "number":2004,"set":true}, ...]}`. Anything missing reads as "off", which
+/// errs toward asking for confirmation.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(from = "ModesReply")]
 pub struct Modes {
-    #[serde(default)]
     pub bracketed_paste: bool,
+}
+
+#[derive(Deserialize)]
+struct ModesReply {
+    #[serde(default)]
+    modes: Vec<ModeEntry>,
+}
+
+#[derive(Deserialize)]
+struct ModeEntry {
+    name: String,
+    #[serde(default)]
+    set: bool,
+}
+
+impl From<ModesReply> for Modes {
+    fn from(r: ModesReply) -> Self {
+        Modes { bracketed_paste: r.modes.iter().any(|m| m.name == "bracketed_paste" && m.set) }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +160,16 @@ mod tests {
     fn bash_running_script_is_not_a_prompt() {
         let r = parse(r#"{"foreground":{"name":"bash","script":"/x/deploy.sh","cwd":"/x"}}"#);
         assert_eq!(classify(&r, &agents()).kind, Kind::Other);
+    }
+
+    #[test]
+    fn modes_reads_bracketed_paste_from_the_modes_list() {
+        let on: Modes = serde_json::from_str(include_str!("../tests/fixtures/modes_bracketed_on.json")).unwrap();
+        assert!(on.bracketed_paste);
+        let off: Modes = serde_json::from_str(include_str!("../tests/fixtures/modes_bracketed_off.json")).unwrap();
+        assert!(!off.bracketed_paste);
+        let none: Modes = serde_json::from_str("{}").unwrap();
+        assert!(!none.bracketed_paste, "unknown means off, so the sender asks first");
     }
 
     #[test]
