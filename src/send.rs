@@ -7,7 +7,6 @@
 
 use crate::rex::Rex;
 use crate::target::{Kind, Modes, TargetInfo};
-use anyhow::Result;
 use clap::ValueEnum;
 use std::{thread, time::Duration};
 
@@ -58,12 +57,20 @@ pub fn plan(text: &str, target: &TargetInfo, modes: &Modes, mode: ConfirmMode, e
     Some(Plan { text, enter, confirm })
 }
 
-pub fn execute(rex: &dyn Rex, plan: &Plan, enter_delay: Duration) -> Result<()> {
-    rex.paste(&plan.text)?;
+/// Which half of a send failed. After `Enter`, the text is already in the
+/// target, so a retry must press Enter only and never paste again.
+#[derive(Debug)]
+pub enum SendError {
+    Paste(anyhow::Error),
+    Enter(anyhow::Error),
+}
+
+pub fn execute(rex: &dyn Rex, plan: &Plan, enter_delay: Duration) -> Result<(), SendError> {
+    rex.paste(&plan.text).map_err(SendError::Paste)?;
     if plan.enter {
         // Give TUIs that fold pastes (such as agent prompts) a moment to settle.
         thread::sleep(enter_delay);
-        rex.press_enter()?;
+        rex.press_enter().map_err(SendError::Enter)?;
     }
     Ok(())
 }

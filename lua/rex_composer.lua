@@ -25,6 +25,7 @@ local defaults = {
   agents = {},              -- extra process names to treat as agents
   ledger_dir = nil,
   history_file = nil,
+  no_history = false,       -- true: never write the composer's own history
 }
 
 -- Command line for the sidecar. Pure, so it can be checked without a server.
@@ -35,6 +36,7 @@ function M.command(o, ctx)
   if not o.enter then cmd[#cmd + 1] = "--no-enter" end
   for _, a in ipairs(o.agents) do cmd[#cmd + 1] = "--agent"; cmd[#cmd + 1] = a end
   if o.ledger_dir then cmd[#cmd + 1] = "--ledger-dir"; cmd[#cmd + 1] = o.ledger_dir end
+  if o.no_history then cmd[#cmd + 1] = "--no-history" end
   if o.history_file then cmd[#cmd + 1] = "--history-file"; cmd[#cmd + 1] = o.history_file end
   return cmd
 end
