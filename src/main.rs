@@ -9,7 +9,7 @@ mod send;
 mod target;
 mod ui;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use app::{After, App, Config};
 use clap::Parser;
 use crossterm::event::{
@@ -74,7 +74,7 @@ struct Args {
 fn main() -> Result<()> {
     let args = Args::parse();
     if std::env::var("REX_BLOCK").is_ok_and(|b| b == args.target) {
-        bail!("target {} is this composer's own pane", args.target);
+        refuse(&format!("target {} is this composer's own pane", args.target));
     }
     let mut paths = Paths::defaults();
     if let Some(p) = args.ledger_dir {
@@ -92,7 +92,16 @@ fn main() -> Result<()> {
     agents.extend(args.agents.iter().map(|a| a.to_lowercase()));
 
     let rex = RexCli { session: args.session.clone(), target: args.target.clone() };
-    let first = rex.process().map(|p| target::classify(&p, &agents));
+    let probe = rex.process();
+    // The hotkey pressed inside a composer targets that composer's block, which
+    // is not this sidecar's own block, so the guard above cannot see it.
+    if probe.as_ref().is_ok_and(target::is_composer) {
+        refuse(&format!(
+            "target {} is another rex-composer; run the action from the pane you want to type into",
+            args.target
+        ));
+    }
+    let first = probe.map(|p| target::classify(&p, &agents));
     let mut app = App::new(
         Config {
             after: args.after,
@@ -127,6 +136,14 @@ fn main() -> Result<()> {
     let _watcher = watch(&app);
 
     run(&mut app, &rex, &rx, &poller_handle)
+}
+
+/// Refuse to start. The split closes as soon as we exit, so keep the message
+/// on screen long enough to read.
+fn refuse(msg: &str) -> ! {
+    eprintln!("rex-composer: {msg}");
+    std::thread::sleep(Duration::from_secs(6));
+    std::process::exit(1);
 }
 
 fn watch(app: &App) -> Option<notify::RecommendedWatcher> {

@@ -63,6 +63,22 @@ function M.setup(opts)
       if not ctx.block_id or not ctx.session_id then
         error("composer needs a pane to write to; run it from a pane", 0)
       end
+      -- Running the action inside a composer would aim the new composer at the
+      -- old one. Ask the focused block what runs in it; if the call fails, the
+      -- sidecar makes the same check itself and refuses.
+      -- rex.block.call: reference/lua.md. UNTESTED against a live server beyond
+      -- `rex do`; it fills in the focused block, which is ctx.block_id for a hotkey.
+      local ok, proc = pcall(rex.block.call, "com.superlogical.terminal", "process", {})
+      if ok and type(proc) == "table" then
+        for _, p in ipairs({ proc.foreground or {}, proc.child or {} }) do
+          for _, f in ipairs({ p.name or "", p.argv0 or "" }) do
+            if f:match("rex%-composer$") then
+              error("this pane is already a composer; run the action from the pane you want to type into", 0)
+            end
+          end
+        end
+      end
+
       local run_opts = {}
       for k, v in pairs(o) do run_opts[k] = v end
       run_opts.after = args.after or o.after
