@@ -22,7 +22,9 @@ use notify::{RecursiveMode, Watcher};
 use rex::{Rex, RexCli};
 use send::ConfirmMode;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
 use std::time::Duration;
 use target::TargetInfo;
 
@@ -111,7 +113,7 @@ fn main() -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let poller = RexCli { session: args.session, target: args.target };
     let poll_agents = app.agents().to_vec();
-    std::thread::spawn(move || {
+    let poller_handle = std::thread::spawn(move || {
         loop {
             std::thread::sleep(Duration::from_secs(2));
             let info = poller.process().map(|p| target::classify(&p, &poll_agents)).map_err(|e| e.to_string());
@@ -124,7 +126,7 @@ fn main() -> Result<()> {
     // Mark history stale when the ledger or our own file changes.
     let _watcher = watch(&app);
 
-    run(&mut app, &rex, &rx)
+    run(&mut app, &rex, &rx, &poller_handle)
 }
 
 fn watch(app: &App) -> Option<notify::RecommendedWatcher> {
@@ -143,39 +145,89 @@ fn watch(app: &App) -> Option<notify::RecommendedWatcher> {
     watching.then_some(w)
 }
 
-fn run(app: &mut App, rex: &dyn Rex, rx: &mpsc::Receiver<Result<TargetInfo, String>>) -> Result<()> {
-    let mut terminal = ratatui::init();
+/// Set once the keyboard enhancement flags were pushed, so a panic hook (which
+/// cannot see the guard) pops them only when needed.
+static ENHANCED: AtomicBool = AtomicBool::new(false);
+
+/// Undo everything this program changed about the terminal, except what
+/// `ratatui::restore()` already handles. Safe to call more than once.
+fn restore_extras() {
+    if ENHANCED.swap(false, Ordering::SeqCst) {
+        let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+    }
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+}
+
+/// Owns the terminal modes. Dropping it restores raw mode, the alternate
+/// screen, bracketed paste and the kitty keyboard flags, on every exit path
+/// (normal return, `?` error, unwinding panic).
+struct TerminalGuard;
+
+impl TerminalGuard {
+    /// Takes the terminal first, then builds the guard before anything that can
+    /// fail, so no `?` ever sits between `ratatui::init()` and a guard.
+    fn enter() -> (Self, ratatui::DefaultTerminal) {
+        let terminal = ratatui::init(); // also installs a panic hook that restores raw mode and the screen
+        let guard = TerminalGuard;
+        // Chain ours in front: ratatui's hook does not know about the modes below.
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_extras();
+            previous(info);
+        }));
+        (guard, terminal)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_extras();
+        ratatui::restore();
+    }
+}
+
+fn run(
+    app: &mut App,
+    rex: &dyn Rex,
+    rx: &mpsc::Receiver<Result<TargetInfo, String>>,
+    poller: &JoinHandle<()>,
+) -> Result<()> {
+    // SIGTERM and SIGHUP (pane closed, process killed) end the loop normally so
+    // the guard can restore the terminal. SIGKILL cannot be handled.
+    let stop = Arc::new(AtomicBool::new(false));
+    for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGHUP] {
+        let _ = signal_hook::flag::register(sig, stop.clone());
+    }
+    let (_guard, mut terminal) = TerminalGuard::enter();
     execute!(std::io::stdout(), EnableBracketedPaste)?;
     // UNTESTED on a real GUI keyboard: asks for the kitty keyboard protocol so
     // Shift+Enter is distinguishable from Enter. Rex answered the query in the
     // spike; Alt+Enter and Ctrl+J remain as fallbacks.
-    let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
-    if enhanced {
+    if crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false) {
         execute!(std::io::stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
+        ENHANCED.store(true, Ordering::SeqCst);
     }
-    let result = (|| -> Result<()> {
-        while !app.quit {
-            terminal.draw(|f| ui::draw(f, app))?;
-            if event::poll(Duration::from_millis(150))? {
-                match event::read()? {
-                    Event::Key(k) => app.on_key(k, rex),
-                    Event::Paste(s) => app.on_paste(&s),
-                    _ => {}
-                }
-            }
-            while let Ok(update) = rx.try_recv() {
-                match update {
-                    Ok(info) => app.target = info,
-                    Err(e) => app.status = Some(format!("Cannot reach target: {e}")),
-                }
+    let mut poller_reported = false;
+    while !app.quit && !stop.load(Ordering::Relaxed) {
+        terminal.draw(|f| ui::draw(f, app))?;
+        if event::poll(Duration::from_millis(150))? {
+            match event::read()? {
+                Event::Key(k) => app.on_key(k, rex),
+                Event::Paste(s) => app.on_paste(&s),
+                _ => {}
             }
         }
-        Ok(())
-    })();
-    if enhanced {
-        let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+        while let Ok(update) = rx.try_recv() {
+            match update {
+                Ok(info) => app.target = info,
+                Err(e) => app.status = Some(format!("Cannot reach target: {e}")),
+            }
+        }
+        if poller.is_finished() && !poller_reported {
+            // A panic in the poller thread would otherwise leave a stale header.
+            poller_reported = true;
+            app.status = Some("Target refresh stopped; the header may be stale".into());
+        }
     }
-    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
-    ratatui::restore();
-    result
+    Ok(())
 }

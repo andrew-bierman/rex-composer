@@ -235,7 +235,10 @@ mod tests {
             agent_kind(r#"{"foreground":{"name":"node","script":"/usr/lib/node_modules/gemini-cli/bin/run.js"}}"#),
             Kind::Agent("gemini".into())
         );
-        assert_eq!(agent_kind(r#"{"foreground":{"name":"bun","script":"/x/claude.js"}}"#), Kind::Agent("claude".into()));
+        assert_eq!(
+            agent_kind(r#"{"foreground":{"name":"bun","script":"/x/claude.js"}}"#),
+            Kind::Agent("claude".into())
+        );
     }
 
     #[test]
