@@ -33,6 +33,13 @@ no `env` option. It travels as argv.
 ## Spike findings that shaped the build
 
 All observed against Rex 0.1.0-preview.22 (API revision 19) in throwaway sessions.
+**These are observations, not documented behaviour.** The Rex docs and the
+`block.event` schema only say a paste payload is `{"text"}`; the encoding rules
+below come from the spike and could change in another version. Only the
+bracketed case was verified end to end (smoke test B, a fake agent that logs
+bytes). The non-bracketed path (newlines sent as `\r`) was never sent and read
+back, and neither was the claim that `rex send` and `block.method write` do not
+bracket. Smoke D only checks that a confirmation appears and can be declined.
 
 - The sidecar has its own `REX_BLOCK` and `REX_SESSION`; the origin is not in
   its environment. Same-session `-b` works without `-s`.
@@ -138,11 +145,15 @@ Existing work read for conventions, nothing copied (rex-rune is MIT):
 
 ## Ledger integration
 
-The ledger is read through `src/ledger.rs` only, against the v1 schema defined in
-[LEDGER-SCHEMA.md](LEDGER-SCHEMA.md). At build time `~/Code/rex-ledger` and
-`~/.cache/rex-ledger-spike/findings.md` did not exist (the spike directory had
-raw probe files only), so nothing could be aligned and there is no mismatch to
-report yet. The rex-ledger repo was not edited.
+The ledger is read through `src/ledger.rs` only, against the v1 schema in
+[LEDGER-SCHEMA.md](LEDGER-SCHEMA.md). When the composer was first built,
+`~/Code/rex-ledger` did not exist, so the schema was a guess. It now exists
+(`docs/DESIGN.md`, `hooks/ledger.sh`) and two mismatches were found and fixed in
+the adapter: records live in a `commands/` subdirectory, and `ts` is in
+milliseconds. Remaining differences (sibling `cwd` is the directory after the
+command; the sibling schema is not final; `~/.cache/rex-ledger-spike/findings.md`
+still missing) are listed in LEDGER-SCHEMA.md. Reading output of a real running
+hook is UNTESTED. The rex-ledger repo was not edited.
 
 ## Rex docs alignment
 
@@ -164,8 +175,9 @@ report yet. The rex-ledger repo was not edited.
 Only things with a reason, not yet built:
 
 1. Verify against real agents and a real client keyboard; tune `enter_delay_ms`.
-2. Align `src/ledger.rs` with rex-ledger's real schema; add a `block` field
-   boost so history from the target pane ranks first.
+2. Test `src/ledger.rs` against a ledger written by a real running hook, and
+   re-check it when rex-ledger's schema is final; add a `block` field boost so
+   history from the target pane ranks first.
 3. If Rex documents a block-plugin protocol, evaluate an in-pane overlay instead
    of a split.
 4. Draft persistence across `after = "close"` runs, if losing a cancelled draft
