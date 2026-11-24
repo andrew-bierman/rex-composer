@@ -89,35 +89,68 @@ impl TargetInfo {
 }
 
 const SHELLS: &[&str] = &["bash", "zsh", "fish", "sh", "dash", "ksh", "nu", "xonsh", "elvish"];
-/// Matched against path-ish tokens of name, argv0 and script.
+/// Matched exactly against the executable's file stem (see `match_agent`).
 pub const DEFAULT_AGENTS: &[&str] = &["claude", "codex", "gemini", "opencode"];
 
-fn tokens(s: &str) -> impl Iterator<Item = String> + '_ {
-    s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_lowercase)
+const JS_RUNTIMES: &[&str] = &["node", "bun", "deno"];
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
+/// File name without its last extension, lowercased: `/x/Claude.exe` -> `claude`.
+fn stem(path: &str) -> String {
+    let base = basename(path).to_lowercase();
+    match base.rsplit_once('.') {
+        Some((s, _)) if !s.is_empty() => s.to_string(),
+        _ => base,
+    }
+}
+
+/// An installed npm package directory for the agent, such as
+/// `.../node_modules/@anthropic-ai/claude-code/cli.js` or `.../gemini-cli/...`.
+fn in_agent_package(script: &str, agent: &str) -> bool {
+    let parts: Vec<&str> = script.split('/').collect();
+    let Some(i) = parts.iter().rposition(|p| *p == "node_modules") else { return false };
+    parts[i + 1..parts.len().saturating_sub(1)].iter().any(|dir| {
+        let d = dir.to_lowercase();
+        d == agent || d == format!("{agent}-code") || d == format!("{agent}-cli")
+    })
+}
+
+/// Exact matching only: a lookalike such as `claude-deploy.sh`,
+/// `gemini_test.py` or `~/opencode-notes/x.js` must not count as an agent,
+/// because an agent match relaxes confirmation for multi-line sends.
 fn match_agent(p: &Proc, agents: &[String]) -> Option<String> {
-    for field in [&p.name, &p.argv0, &p.script].into_iter().flatten() {
-        for t in tokens(field) {
-            if let Some(a) = agents.iter().find(|a| **a == t) {
-                return Some(a.clone());
-            }
+    let by_exe = [&p.name, &p.argv0].into_iter().flatten().map(|f| stem(f));
+    for t in by_exe {
+        if let Some(a) = agents.iter().find(|a| **a == t) {
+            return Some(a.clone());
         }
     }
-    None
+    // Agents shipped as JS run as `node <script>`; only trust the script when
+    // the interpreter is a JS runtime.
+    let interp = p.name.as_deref().map(stem).or_else(|| p.argv0.as_deref().map(stem))?;
+    if !JS_RUNTIMES.contains(&interp.as_str()) {
+        return None;
+    }
+    let script = p.script.as_deref()?;
+    let s = stem(script);
+    agents.iter().find(|a| **a == s || in_agent_package(script, a)).cloned()
 }
 
-/// Classify the target. A foreground that is a shell without a script is a
-/// shell prompt; an agent match wins over everything else because agents are
-/// often `node` or `bun` running a script.
+/// Classify the target. A shell running a script is never a prompt and never
+/// an agent; otherwise an exact agent match wins, then a bare shell is a
+/// prompt.
 pub fn classify(reply: &ProcessReply, agents: &[String]) -> TargetInfo {
     let fg = reply.foreground.as_ref().or(reply.child.as_ref());
     let Some(fg) = fg else { return TargetInfo::unknown() };
     let name = fg.name.clone().unwrap_or_else(|| "?".into());
-    let kind = if let Some(a) = match_agent(fg, agents) {
+    let is_shell = SHELLS.contains(&name.as_str());
+    let kind = if is_shell {
+        if fg.script.is_none() { Kind::Shell } else { Kind::Other }
+    } else if let Some(a) = match_agent(fg, agents) {
         Kind::Agent(a)
-    } else if SHELLS.contains(&name.as_str()) && fg.script.is_none() {
-        Kind::Shell
     } else {
         Kind::Other
     };
@@ -160,6 +193,49 @@ mod tests {
     fn bash_running_script_is_not_a_prompt() {
         let r = parse(r#"{"foreground":{"name":"bash","script":"/x/deploy.sh","cwd":"/x"}}"#);
         assert_eq!(classify(&r, &agents()).kind, Kind::Other);
+    }
+
+    fn agent_kind(json: &str) -> Kind {
+        classify(&parse(json), &agents()).kind
+    }
+
+    #[test]
+    fn native_agent_binary_is_agent() {
+        assert_eq!(agent_kind(r#"{"foreground":{"name":"claude","argv0":"claude"}}"#), Kind::Agent("claude".into()));
+        assert_eq!(
+            agent_kind(r#"{"foreground":{"name":"x","argv0":"/opt/bin/Codex.exe"}}"#),
+            Kind::Agent("codex".into())
+        );
+    }
+
+    #[test]
+    fn lookalike_names_are_not_agents() {
+        for j in [
+            r#"{"foreground":{"name":"bash","script":"/x/claude-deploy.sh"}}"#,
+            r#"{"foreground":{"name":"bash","script":"/x/claude.sh"}}"#,
+            r#"{"foreground":{"name":"python3","script":"/x/gemini_test.py"}}"#,
+            r#"{"foreground":{"name":"python3","script":"/x/gemini.py"}}"#,
+            r#"{"foreground":{"name":"node","script":"/home/u/opencode-notes/x.js"}}"#,
+            r#"{"foreground":{"name":"node","script":"/home/u/claudette.js"}}"#,
+            r#"{"foreground":{"name":"claude-helper","argv0":"claude-helper"}}"#,
+            r#"{"foreground":{"name":"vim","argv0":"vim","script":"/home/u/claude/notes.md"}}"#,
+        ] {
+            assert_eq!(agent_kind(j), Kind::Other, "{j}");
+        }
+    }
+
+    #[test]
+    fn shell_running_agent_named_script_stays_other() {
+        assert_eq!(agent_kind(r#"{"foreground":{"name":"bash","argv0":"claude","script":"/x/claude"}}"#), Kind::Other);
+    }
+
+    #[test]
+    fn node_runs_agent_by_script_stem_or_package_dir() {
+        assert_eq!(
+            agent_kind(r#"{"foreground":{"name":"node","script":"/usr/lib/node_modules/gemini-cli/bin/run.js"}}"#),
+            Kind::Agent("gemini".into())
+        );
+        assert_eq!(agent_kind(r#"{"foreground":{"name":"bun","script":"/x/claude.js"}}"#), Kind::Agent("claude".into()));
     }
 
     #[test]
