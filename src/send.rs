@@ -13,8 +13,9 @@ use std::{thread, time::Duration};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ConfirmMode {
-    /// Confirm multi-line sends to unknown non-shell targets, or when the
-    /// target has bracketed paste off.
+    /// Confirm any send to a target that is not a shell or known agent (or
+    /// whose process could not be read), and multi-line sends when the target
+    /// has bracketed paste off.
     Auto,
     Always,
     Never,
@@ -38,18 +39,21 @@ pub fn normalize(text: &str) -> Option<String> {
 pub fn plan(text: &str, target: &TargetInfo, modes: &Modes, mode: ConfirmMode, enter: bool) -> Option<Plan> {
     let text = normalize(text)?;
     let multiline = text.contains('\n');
+    let unsure_target = || match &target.kind {
+        Kind::Shell | Kind::Agent(_) => None,
+        Kind::Other => Some(format!("`{}` is not a shell or a known agent", target.name)),
+        Kind::Unknown => Some("could not tell what is running in the target".to_string()),
+    };
     let confirm = match mode {
         ConfirmMode::Never => None,
         ConfirmMode::Always => Some("confirm each send (--confirm always)".to_string()),
-        ConfirmMode::Auto if !multiline => None,
+        // Even one line is risky for an unrecognised target: it may be vim,
+        // a password prompt or a REPL, and Enter is pressed for the user.
+        ConfirmMode::Auto if !multiline => unsure_target(),
         ConfirmMode::Auto if !modes.bracketed_paste => {
             Some("target has bracketed paste off: every newline will run as Enter".to_string())
         }
-        ConfirmMode::Auto => match &target.kind {
-            Kind::Shell | Kind::Agent(_) => None,
-            Kind::Other => Some(format!("`{}` is not a shell or a known agent", target.name)),
-            Kind::Unknown => Some("could not tell what is running in the target".to_string()),
-        },
+        ConfirmMode::Auto => unsure_target(),
     };
     Some(Plan { text, enter, confirm })
 }
@@ -82,9 +86,17 @@ mod tests {
     }
 
     #[test]
-    fn single_line_never_confirms_in_auto() {
-        let p = plan("ls", &t(Kind::Other), &modes(false), ConfirmMode::Auto, true).unwrap();
-        assert!(p.confirm.is_none());
+    fn single_line_to_shell_or_agent_is_silent_in_auto() {
+        for k in [Kind::Shell, Kind::Agent("claude".into())] {
+            assert!(plan("ls", &t(k), &modes(false), ConfirmMode::Auto, true).unwrap().confirm.is_none());
+        }
+    }
+
+    #[test]
+    fn single_line_to_other_or_unknown_confirms_in_auto() {
+        for k in [Kind::Other, Kind::Unknown] {
+            assert!(plan("ls", &t(k), &modes(true), ConfirmMode::Auto, true).unwrap().confirm.is_some());
+        }
     }
 
     #[test]
