@@ -92,6 +92,12 @@ Everything else is the editor's default (arrows, Home/End, word moves, `Ctrl+W`,
    and `block.method write` were seen not to bracket text. Only the bracketed
    case was checked end to end; the non-bracketed encoding was never sent and
    read back.
+   Before sending, ESC and other control characters (everything except newline
+   and tab) are removed, so text such as `ESC[201~` cannot end the target's
+   bracketed paste early. When anything is removed the send asks for
+   confirmation (unless `--confirm never`) and says how many were removed. The
+   JSON body goes to `rex api call` on stdin, not argv, so it is not visible in
+   `ps` or `/proc` and has no 128 KiB argument cap.
 3. If Enter is wanted: waits `enter_delay_ms`, then `rex send-key enter`.
 4. Records the text in the composer's history, then closes or stays.
 

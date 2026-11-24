@@ -45,10 +45,35 @@ impl RexCli {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// Like `run`, with `input` on the child's stdin so it never shows in argv.
+    fn run_stdin(&self, args: &[&str], input: &str) -> Result<String> {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = Command::new("rex")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("spawning `rex`")?;
+        // Write from a thread so a full pipe cannot deadlock against output.
+        let mut stdin = child.stdin.take().context("rex stdin")?;
+        let data = input.to_owned();
+        let writer = std::thread::spawn(move || stdin.write_all(data.as_bytes()));
+        let out = child.wait_with_output().context("waiting for `rex`")?;
+        let _ = writer.join();
+        if !out.status.success() {
+            bail!("rex {}: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// The JSON body goes on stdin (`-`), not argv: argv is world-readable via
+    /// `ps` and /proc, and a single argument is capped at 128 KiB.
     fn api(&self, method: &str, mut args: Value) -> Result<Value> {
         args["session_id"] = json!(self.session);
         let body = args.to_string();
-        let text = self.run(&["api", "call", "--session", &self.session, method, &body])?;
+        let text = self.run_stdin(&["api", "call", "--session", &self.session, method, "-"], &body)?;
         if text.trim().is_empty() {
             return Ok(Value::Null);
         }
