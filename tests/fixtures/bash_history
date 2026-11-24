@@ -1,0 +1,6 @@
+ls -la
+#1795498100
+cd ~/Code
+#1795498110
+git log --oneline
+ls -la

@@ -1,0 +1,7 @@
+{"v":1,"kind":"command","ts":1795498200.5,"cmd":"cargo test","cwd":"/home/u/Code/demo","exit":0,"block":"block:aaa","session":"session:bbb","host":"box"}
+{"v":1,"kind":"process_changed","ts":1795498201,"block":"block:aaa","name":"cargo"}
+{"v":1,"kind":"command","ts":1795498210,"cmd":"git status","cwd":"/home/u/Code/demo","exit":0}
+{"v":2,"kind":"command","ts":1795498220,"cmd":"from the future","cwd":"/x"}
+this is not json
+{"ts":1795498230,"command":"echo old-alias","cwd":"/tmp/x","rex_block":"block:ccc"}
+{"v":1,"kind":"command","ts":1795498240,"cmd":"fix the flaky test\nthen rerun it","cwd":"/home/u/Code/demo"}
