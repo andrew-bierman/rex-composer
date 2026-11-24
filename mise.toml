@@ -1,0 +1,29 @@
+[tools]
+rust = "1.96.1"
+
+[env]
+# Keep build output and scratch space on the SSD, never in RAM-backed /tmp.
+CARGO_TARGET_DIR = "{{config_root}}/target"
+TMPDIR = "{{env.HOME}}/.cache/rex-composer/tmp"
+
+[tasks.build]
+description = "Build the sidecar (release)"
+run = "cargo build --release"
+
+[tasks.test]
+description = "Run unit and integration tests"
+run = "cargo test"
+
+[tasks.check]
+description = "fmt, clippy, tests, and rex config check on the Lua entrypoint"
+run = [
+  "cargo fmt --check",
+  "cargo clippy --all-targets -- -D warnings",
+  "cargo test",
+  "rex config check init.lua",
+]
+
+[tasks.install]
+description = "Install rex-composer into ~/.local/bin"
+depends = ["build"]
+run = "install -Dm755 target/release/rex-composer ~/.local/bin/rex-composer"
