@@ -156,7 +156,8 @@ fn watch(app: &App) -> Option<notify::RecommendedWatcher> {
     .ok()?;
     let mut watching = false;
     let own_dir = app.paths().own.parent().map(|p| p.to_path_buf());
-    for dir in [Some(app.paths().ledger_dir.clone()), own_dir].into_iter().flatten() {
+    let [ledger_commands, ledger_flat] = ledger::command_dirs(&app.paths().ledger_dir);
+    for dir in [Some(ledger_commands), Some(ledger_flat), own_dir].into_iter().flatten() {
         watching |= w.watch(&dir, RecursiveMode::NonRecursive).is_ok();
     }
     watching.then_some(w)
