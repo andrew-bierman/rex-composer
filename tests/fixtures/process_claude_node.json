@@ -1,0 +1,1 @@
+{"child":{"pid":100,"name":"bash","cwd":"/home/u/Code/demo"},"foreground":{"pid":300,"name":"node","path":"/usr/bin/node","argv0":"node","script":"/home/u/.local/lib/node_modules/@anthropic-ai/claude-code/cli.js","cwd":"/home/u/Code/demo"},"ancestors":[{"pid":100,"name":"bash"}],"home":"/home/u"}
