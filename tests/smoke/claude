@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Stand-in for an agent TUI in smoke tests (NOT a real agent).
+
+Raw tty, bracketed paste on, and every chunk read is appended to the log file
+named by $FAKE_AGENT_LOG as a JSON line, so a test can check exactly which
+bytes the composer delivered. The file is named `claude` on purpose: the
+composer recognises agents by the name of the process or its script.
+"""
+import json, os, sys, termios, tty
+
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+tty.setraw(fd)
+log = open(os.environ["FAKE_AGENT_LOG"], "a")
+os.write(1, b"\x1b[?2004hFAKE-AGENT-READY\r\n")
+try:
+    while True:
+        data = os.read(fd, 4096)
+        if not data or data == b"\x04":  # EOF or ctrl+d
+            break
+        log.write(json.dumps({"hex": data.hex(), "repr": repr(data)}) + "\n")
+        log.flush()
+finally:
+    os.write(1, b"\x1b[?2004l")
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)
