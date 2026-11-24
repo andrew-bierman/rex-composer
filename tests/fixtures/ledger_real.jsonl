@@ -1,0 +1,2 @@
+{"v":1,"kind":"command","id":"nzxt.3899326.1795499300562","ts":1795499300562,"dur_ms":1003,"exit":0,"cmd":"sleep 1; cd /var/tmp","trunc":false,"cwd":"/var/tmp","host":"nzxt","user":"andrew","shell":"bash","pid":3899326,"tty":"/dev/pts/40","session":"session:01a2","block":"block:01a2","actor":"human","actor_src":"default"}
+{"v":1,"kind":"snippet","cmd_id":"nzxt.3899326.1795499300562","ts":1795499300000,"session":"session:01a2","block":"block:01a2","mode":"tail","anchored":true,"truncated":false,"total":303,"bytes":69,"text":"/var/tmp $ seq 1 5\n1\n2\n3\n4\n5\n/var/tmp $"}
