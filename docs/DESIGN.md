@@ -30,12 +30,12 @@ through the same control API every Rex CLI command uses.
 The origin block id cannot go in an environment variable: the terminal flavor has
 no `env` option. It travels as argv.
 
-## Spike findings that shaped the build
+## Observed Rex behaviour that shaped the build
 
-All observed against Rex 0.1.0-preview.22 (API revision 19) in throwaway sessions.
+All observed against Rex 0.1.0-preview.22 (API revision 19) in throwaway sessions while prototyping.
 **These are observations, not documented behaviour.** The Rex docs and the
 `block.event` schema only say a paste payload is `{"text"}`; the encoding rules
-below come from the spike and could change in another version. Only the
+below come from that prototyping and could change in another version. Only the
 bracketed case was verified end to end (smoke test B, a fake agent that logs
 bytes). The non-bracketed path (newlines sent as `\r`) was never sent and read
 back, and neither was the claim that `rex send` and `block.method write` do not
@@ -68,7 +68,7 @@ bracket. Smoke D only checks that a confirmation appears and can be declined.
 
 ### Corrections found while building
 
-- The spike reported `modes` as having a flat `bracketed_paste` field. The real
+- The prototype assumed `modes` as having a flat `bracketed_paste` field. The real
   reply is `{"screen":..,"modes":[{"name":"bracketed_paste","set":true,..}]}`.
   The first smoke run caught it: every multi-line send asked for confirmation.
   The parser now reads the list, and an absent mode counts as off so the sender
@@ -79,8 +79,7 @@ bracket. Smoke D only checks that a confirmation appears and can be declined.
 ## Decisions
 
 - **Rust, ratatui 0.30, crossterm 0.29.** Same stack and edition (2024) as
-  `~/Code/rex-rune/tui`. The spike found no concrete reason to prefer Go and
-  Bubble Tea.
+  rex-rune's `tui`. Nothing found a concrete reason to prefer Go and Bubble Tea.
 - **One paste event for every send**, single line or not. One code path.
 - **Confirmation only where it protects.** A send to a shell or a known agent
   (multi-line only with bracketed paste on) is the normal case and does not nag. Everything else
@@ -94,8 +93,8 @@ bracket. Smoke D only checks that a confirmation appears and can be declined.
 - **The CLI, not the socket.** The sidecar shells out to `rex api call` and
   `rex send-key`. The wire protocol is not a documented contract. A spawn per
   call is fine: calls happen on send and every 2 seconds for the header.
-- **Kitty keyboard flag `DISAMBIGUATE_ESCAPE_CODES` only.** The spike suggested
-  also requesting event types; that only adds release events we would discard.
+- **Kitty keyboard flag `DISAMBIGUATE_ESCAPE_CODES` only.** Requesting
+  more flags was considered, including event types; that only adds release events we would discard.
   Alt+Enter and Ctrl+J stay as fallbacks.
 - **No mouse capture**, so terminal selection and copy keep working. Nothing in
   the editor needs a mouse.
@@ -135,25 +134,23 @@ the send/confirm planning, which is the plugin's actual logic.
 
 Existing work read for conventions, nothing copied (rex-rune is MIT):
 
-- `~/Code/rex-rune/tui` (rex-tui): Cargo edition, crate set, module layout. It
+- rex-rune's `tui` (rex-tui): Cargo edition, crate set, module layout. It
   has an opt-in input composer (`tui/src/composer.rs`, a separate worktree
   commit). That one lives inside the rex-tui client, is single-line (tabs and
   newlines become spaces), and pastes without Enter. This plugin is
   client-independent, multi-line, and can press Enter, so the two do not overlap.
-- No third-party Rex community Lua plugins were found on this machine to follow.
-  `~/Code/rex-rune-community` is a rex-rune checkout, not a plugin collection.
+- No third-party Rex community Lua plugins were found to follow.
 
 ## Ledger integration
 
 The ledger is read through `src/ledger.rs` only, against the v1 schema in
 [LEDGER-SCHEMA.md](LEDGER-SCHEMA.md). When the composer was first built,
-`~/Code/rex-ledger` did not exist, so the schema was a guess. It now exists
+rex-ledger did not exist, so the schema was a guess. rex-ledger now exists
 (`docs/DESIGN.md`, `hooks/ledger.sh`) and two mismatches were found and fixed in
 the adapter: records live in a `commands/` subdirectory, and `ts` is in
 milliseconds. Remaining differences (sibling `cwd` is the directory after the
-command; the sibling schema is not final; `~/.cache/rex-ledger-spike/findings.md`
-still missing) are listed in LEDGER-SCHEMA.md. Reading output of a real running
-hook is UNTESTED. The rex-ledger repo was not edited.
+command; the sibling schema is not final) are listed in LEDGER-SCHEMA.md.
+Reading output of a real running hook is UNTESTED.
 
 ## Rex docs alignment
 

@@ -1,9 +1,8 @@
 # Ledger adapter schema (rex-composer side)
 
 Status: **v1, defined by rex-composer, partly aligned to the real rex-ledger.**
-`~/Code/rex-ledger/docs/DESIGN.md` and `hooks/ledger.sh` now exist and were read
-when this was revised. `~/.cache/rex-ledger-spike/findings.md` still does not
-exist. The sibling's schema is not final.
+rex-ledger's `docs/DESIGN.md` and `hooks/ledger.sh` were read when this was
+revised. The sibling's schema is not final.
 
 **Alignment and remaining mismatches** (rex-ledger was not edited):
 
@@ -20,8 +19,8 @@ exist. The sibling's schema is not final.
   (`id`, `dur_ms`, `exit`, `block`, `session`, `actor`, ...) are ignored.
 - Reading a ledger written by a running hook is **UNTESTED**. The only evidence
   is `tests/fixtures/ledger_real.jsonl`, a line copied from the sibling's
-  DESIGN.md, plus our own fixtures. `~/.local/share/rex-ledger` did not exist on
-  the development machine.
+  DESIGN.md, plus our own fixtures. No ledger directory existed on the
+  development machine.
 
 The rest of the sidecar sees `history::Entry`; only `src/ledger.rs` knows the format.
 
@@ -66,11 +65,11 @@ the sibling's DESIGN.md. `tests/fixtures/ledger.jsonl` exercises: a normal recor
 
 ## Where the first guess came from
 
-Before the sibling existed, the only evidence was the sibling spike's raw probe output
-(`~/.cache/rex-ledger-spike/direct.jsonl`), whose shell-hook records look like
+Before rex-ledger existed, the only evidence was a raw probe of its shell hook.
+Those records looked like
 `{"ts":..,"end":..,"exit":0,"cwd":..,"cmd":..,"host":..,"rex_block":..}` with no
-`kind` or `v`. Hence: kindless means command, `ts`/`cwd`/`cmd` use the same names.
-That probe output is a spike artifact, not a published contract.
+`kind` or `v`. Hence: kindless means command, and `ts`/`cwd`/`cmd` use the same
+names. That probe output was never a published contract.
 
 ## Versioning rules
 

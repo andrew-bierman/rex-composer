@@ -1,7 +1,7 @@
 //! Ledger adapter: the only place that knows the rex-ledger on-disk format.
 //!
 //! Versioned interface, defined in docs/LEDGER-SCHEMA.md. The real sibling
-//! (`~/Code/rex-ledger`, docs/DESIGN.md and hooks/ledger.sh) writes
+//! (rex-ledger, docs/DESIGN.md and hooks/ledger.sh) writes
 //! `<dir>/commands/YYYY-MM-DD.jsonl` with `ts` in epoch milliseconds; this
 //! adapter reads that layout, plus the top-level files our own fixtures use.
 //! Reading a REAL ledger produced by a running hook is still UNTESTED: only a
@@ -20,8 +20,8 @@ struct Record {
     v: Option<u32>,
     kind: Option<String>,
     ts: Option<f64>,
-    // `command` / `rex_block` are spellings seen in the ledger spike probe
-    // output (~/.cache/rex-ledger-spike/direct.jsonl); accepted as aliases.
+    // `command` / `rex_block` are spellings seen in an early probe of the ledger hook
+    // output; accepted as aliases.
     #[serde(alias = "command")]
     cmd: Option<String>,
     cwd: Option<String>,

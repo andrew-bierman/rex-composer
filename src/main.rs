@@ -219,8 +219,8 @@ fn run(
     let (_guard, mut terminal) = TerminalGuard::enter();
     execute!(std::io::stdout(), EnableBracketedPaste)?;
     // UNTESTED on a real GUI keyboard: asks for the kitty keyboard protocol so
-    // Shift+Enter is distinguishable from Enter. Rex answered the query in the
-    // spike; Alt+Enter and Ctrl+J remain as fallbacks.
+    // Shift+Enter is distinguishable from Enter. Rex answered the query during
+    // prototyping; Alt+Enter and Ctrl+J remain as fallbacks.
     if crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false) {
         execute!(std::io::stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
         ENHANCED.store(true, Ordering::SeqCst);
