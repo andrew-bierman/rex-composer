@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Smoke tests against a live Rex server, in a THROWAWAY session labelled
-# "spike-rex-composer" that is killed on exit. Never touches other sessions.
+# "rex-composer-smoke" that is killed on exit. Never touches other sessions.
 #
 #   mise run build && scripts/smoke.sh
 #
@@ -23,7 +23,7 @@ pass=0; fail=0
 ok()   { echo "PASS  $1"; pass=$((pass+1)); }
 bad()  { echo "FAIL  $1"; fail=$((fail+1)); }
 
-SID=$(rex session new spike-rex-composer --shell none --json -- bash --norc --noprofile | python3 -I -c 'import json,sys;d=json.load(sys.stdin);print(d["session_id"])')
+SID=$(rex session new rex-composer-smoke --shell none --json -- bash --norc --noprofile | python3 -I -c 'import json,sys;d=json.load(sys.stdin);print(d["session_id"])')
 cleanup() { rex session kill "$SID" >/dev/null 2>&1 || true; echo "session $SID killed"; }
 trap cleanup EXIT
 echo "throwaway session: $SID"
