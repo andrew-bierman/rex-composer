@@ -12,11 +12,12 @@ run = "cargo build --release"
 
 [tasks.test]
 description = "Run unit and integration tests"
-run = "cargo test"
+run = ["mkdir -p \"$TMPDIR\"", "cargo test"]
 
 [tasks.check]
 description = "fmt, clippy, tests, and rex config check on the Lua entrypoint"
 run = [
+  "mkdir -p \"$TMPDIR\"",
   "cargo fmt --check",
   "cargo clippy --all-targets -- -D warnings",
   "cargo test",
@@ -24,6 +25,6 @@ run = [
 ]
 
 [tasks.install]
-description = "Install rex-composer into ~/.local/bin"
+description = "Install rex-composer into $PREFIX/bin (default ~/.local/bin)"
 depends = ["build"]
-run = "install -Dm755 target/release/rex-composer ~/.local/bin/rex-composer"
+run = 'install -Dm755 target/release/rex-composer "${PREFIX:-$HOME/.local}/bin/rex-composer"'

@@ -1,1 +1,8 @@
+# build output
 target/
+# local state and caches
+.cache/
+*.log
+# editor and OS
+.DS_Store
+*.swp
