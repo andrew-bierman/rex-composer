@@ -6,7 +6,7 @@
 //! spawn per call is fine here: calls happen on submit and on a 2 s refresh.
 //!
 //! Always pass an explicit `--session session:<uuid>`. The docs say
-//! `-s "$REX_BLOCK"` selects a block's session, but the spike showed that
+//! `-s "$REX_BLOCK"` selects a block's session, but prototyping showed that
 //! fails with "is a block ID, not a session" on this server.
 
 use crate::target::{Modes, ProcessReply};

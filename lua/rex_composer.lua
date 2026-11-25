@@ -92,7 +92,7 @@ function M.setup(opts)
       end
 
       -- rex.session.new_split: reference/lua.md. focus = true because the
-      -- composer must receive the keyboard; the spike showed focus = false
+      -- composer must receive the keyboard; prototyping showed focus = false
       -- leaves it unusable.
       local result, err = rex.session.new_split{
         anchor_id = ctx.block_id,
