@@ -140,7 +140,20 @@ mise run check          # fmt, clippy, unit tests, rex config check
 mise run build && scripts/smoke.sh   # live-server smoke test
 ```
 
-`scripts/smoke.sh` creates a throwaway Rex session called `rex-composer-smoke`, drives the real sidecar with `rex send` and `rex send-key`, reads results back with `rex capture`, and kills the session on exit.
+Output of the smoke test from a clean clone on Rex 0.1.0-preview.22 (7 of the 21 checks shown):
+
+```
+PASS  A: action opened a split running the composer
+PASS  A: shift+enter produced a two-line draft
+PASS  A: both lines ran in the origin pane
+PASS  A: submission saved to composer history
+PASS  B: agent received ONE bracketed paste of both lines, then Enter, no confirm
+PASS  C: ledger fixture entry found by fuzzy query
+PASS  D: confirmation shown (sleep has bracketed paste off, so newlines would run)
+passed=21 failed=0
+```
+
+`scripts/smoke.sh` creates a throwaway Rex session called `rex-composer-smoke`, drives the real sidecar with `rex send` and `rex send-key`, reads results back with `rex capture`, and kills the session on exit. Set `SMOKE_SESSION` to change its label.
 
 ## Limitations and what is untested
 
@@ -165,7 +178,6 @@ Recorded lessons from review passes are in [docs/solutions/](docs/solutions/).
 ## Related projects
 
 - [rex-ledger](https://github.com/andrew-bierman/rex-ledger): command ledger for Rex. The composer reads it for history.
-- [rex-composer](https://github.com/andrew-bierman/rex-composer): this project.
 - [rex-blocks](https://github.com/andrew-bierman/rex-blocks)
 - [rex-status](https://github.com/andrew-bierman/rex-status)
 - [rex-broadcast](https://github.com/andrew-bierman/rex-broadcast)
