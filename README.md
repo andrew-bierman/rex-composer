@@ -217,3 +217,7 @@ Be careful with these claims; they are the honest edge of what was verified.
 - [CLI](https://www.superlogical.com/rex/docs/automate/cli.md) and [CLI reference](https://www.superlogical.com/rex/docs/reference/cli.md): `rex api call`, `rex send-key`, `rex capture`, `rex do`, `rex config check`
 
 See `docs/solutions/` for recorded lessons (send-path trust boundaries, confirm gaps, terminal restore, ledger drift).
+
+## License
+
+GPL-3.0-only (SPDX: `GPL-3.0-only`). See [LICENSE](LICENSE).
