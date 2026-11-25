@@ -3,6 +3,8 @@
 --   rex config check init.lua
 --   rex do init.lua --action composer_open        (in a pane: opens the composer)
 --
+-- The binary is taken from $REX_COMPOSER_BIN, else ~/.local/bin/rex-composer.
+--
 -- In your own config, install the binary (`mise run install`), put
 -- lua/rex_composer.lua beside your init.lua, and call setup{} there:
 --
@@ -15,4 +17,5 @@ if not ok then
   local dir = (debug and debug.getinfo and debug.getinfo(1, "S").source:match("^@(.*)/[^/]*$")) or "."
   mod = dofile(dir .. "/lua/rex_composer.lua")
 end
-return mod.setup{}
+-- No return value: `rex do` tries to print it, and the module holds functions.
+mod.setup{ bin = os.getenv("REX_COMPOSER_BIN") }

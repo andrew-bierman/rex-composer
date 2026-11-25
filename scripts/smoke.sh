@@ -118,5 +118,20 @@ wait_for "$COMP" 'compose' && cap "$COMP" | grep -q '^│b' && ok "D: declining 
 sk "$COMP" escape; sk "$COMP" escape; sleep 0.5
 sk "$ORIGIN" ctrl+c; sleep 0.3
 
+# --- E: the repo's own init.lua works with `rex do` ---------------------------
+# Regression: init.lua used to return the module, and `rex do` failed to print it.
+if REX_COMPOSER_BIN="$BIN" rex do "$ROOT/init.lua" --action composer_open -s "$SID" -b "$ORIGIN" >/dev/null 2>"$WORK/e.err"; then
+  ok "E: rex do init.lua --action composer_open exits 0"
+else
+  bad "E: rex do init.lua failed: $(cat "$WORK/e.err")"
+fi
+COMP=""
+for _ in $(seq 40); do
+  for b in $(blocks); do [ "$b" != "$ORIGIN" ] && COMP=$b; done
+  [ -n "$COMP" ] && break; sleep 0.25
+done
+[ -n "$COMP" ] && wait_for "$COMP" 'compose' 40 && ok "E: init.lua opened the composer" || bad "E: no composer from init.lua"
+[ -n "$COMP" ] && { sk "$COMP" escape; sleep 0.5; }
+
 echo; echo "passed=$pass failed=$fail"
 [ "$fail" = 0 ]

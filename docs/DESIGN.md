@@ -32,10 +32,10 @@ no `env` option. It travels as argv.
 
 ## Observed Rex behaviour that shaped the build
 
-All observed against Rex 0.1.0-preview.22 (API revision 19) in throwaway sessions while prototyping.
+All observed against Rex 0.1.0-preview.22 (API revision 19) in throwaway sessions.
 **These are observations, not documented behaviour.** The Rex docs and the
 `block.event` schema only say a paste payload is `{"text"}`; the encoding rules
-below come from that prototyping and could change in another version. Only the
+below come from those sessions and could change in another version. Only the
 bracketed case was verified end to end (smoke test B, a fake agent that logs
 bytes). The non-bracketed path (newlines sent as `\r`) was never sent and read
 back, and neither was the claim that `rex send` and `block.method write` do not
@@ -66,20 +66,10 @@ bracket. Smoke D only checks that a confirmation appears and can be declined.
   fails ("is a block ID, not a session"). The sidecar always passes a real
   `session:<uuid>`. Cross-session needs an explicit session too.
 
-### Corrections found while building
-
-- The prototype assumed `modes` as having a flat `bracketed_paste` field. The real
-  reply is `{"screen":..,"modes":[{"name":"bracketed_paste","set":true,..}]}`.
-  The first smoke run caught it: every multi-line send asked for confirmation.
-  The parser now reads the list, and an absent mode counts as off so the sender
-  asks first. Fixtures `tests/fixtures/modes_*.json` keep the real shape.
-- Confirmation is shown for a multi-line send to `sleep` because the target has
-  bracketed paste off, which is the more precise reason than "not a shell".
-
 ## Decisions
 
 - **Rust, ratatui 0.30, crossterm 0.29.** Same stack and edition (2024) as
-  rex-rune's `tui`. Nothing found a concrete reason to prefer Go and Bubble Tea.
+  rex-rune's `tui` client (see [history/BUILD-NOTES.md](history/BUILD-NOTES.md)). There was no concrete reason to prefer Go and Bubble Tea.
 - **One paste event for every send**, single line or not. One code path.
 - **Confirmation only where it protects.** A send to a shell or a known agent
   (multi-line only with bracketed paste on) is the normal case and does not nag. Everything else
@@ -108,14 +98,14 @@ Preferred existing, maintained crates. Versions are from crates.io at build time
 
 | Need | Used | Why / alternatives |
 | --- | --- | --- |
-| TUI | `ratatui` 0.30, `crossterm` 0.29 | Same as rex-tui. |
+| TUI | `ratatui` 0.30, `crossterm` 0.29 | Same as rex-rune's `tui`. |
 | Multi-line editor, undo | `ratatui-textarea` 0.9.4 (MIT) | Maintained under the ratatui org, built on ratatui 0.30 (`tui-textarea` 0.7.0 was last released Oct 2024 for older ratatui). Gives cursor movement, undo/redo, selection, paste. |
 | Fuzzy match | `nucleo-matcher` 0.3.1 | Matcher behind helix pickers, fzf-like syntax. `fuzzy-matcher` last released 2020. |
 | CLI flags | `clap` 4 (derive) | Standard. |
 | XDG paths | `directories` 6 | Standard. |
 | File watching | `notify` 9 | Marks history stale when the ledger or our file changes; reload is lazy. |
 | JSON | `serde`, `serde_json` | Standard. |
-| Errors | `anyhow` | As in rex-tui. |
+| Errors | `anyhow` | As in rex-rune's `tui`. |
 
 Not used, deliberately:
 
@@ -129,27 +119,18 @@ Not used, deliberately:
 
 Hand-rolled, and why: the bash, zsh and fish history parsers (about 70 lines;
 no small maintained crate for just reading the file formats), the `rex` CLI
-wrapper (no Rust client for Rex was found; rex-tui has none we could reuse), and
+wrapper (no Rust client for Rex was found), and
 the send/confirm planning, which is the plugin's actual logic.
-
-Existing work read for conventions, nothing copied (rex-rune is MIT):
-
-- rex-rune's `tui` (rex-tui): Cargo edition, crate set, module layout. It
-  has an opt-in input composer (`tui/src/composer.rs`, a separate worktree
-  commit). That one lives inside the rex-tui client, is single-line (tabs and
-  newlines become spaces), and pastes without Enter. This plugin is
-  client-independent, multi-line, and can press Enter, so the two do not overlap.
-- No third-party Rex community Lua plugins were found to follow.
 
 ## Ledger integration
 
 The ledger is read through `src/ledger.rs` only, against the v1 schema in
-[LEDGER-SCHEMA.md](LEDGER-SCHEMA.md). When the composer was first built,
-rex-ledger did not exist, so the schema was a guess. rex-ledger now exists
-(`docs/DESIGN.md`, `hooks/ledger.sh`) and two mismatches were found and fixed in
-the adapter: records live in a `commands/` subdirectory, and `ts` is in
-milliseconds. Remaining differences (sibling `cwd` is the directory after the
-command; the sibling schema is not final) are listed in LEDGER-SCHEMA.md.
+[LEDGER-SCHEMA.md](LEDGER-SCHEMA.md). The schema is based on
+[rex-ledger](https://github.com/andrew-bierman/rex-ledger)'s `docs/DESIGN.md` and
+`hooks/ledger.sh`. Two details differ from a naive reading and the adapter
+handles them: records live in a `commands/` subdirectory, and `ts` is in
+milliseconds. Remaining differences (rex-ledger's `cwd` is the directory after the
+command; its schema is not final) are listed in LEDGER-SCHEMA.md.
 Reading output of a real running hook is UNTESTED.
 
 ## Rex docs alignment
@@ -166,17 +147,3 @@ Reading output of a real running hook is UNTESTED.
 - API methods used, all confirmed with `rex api describe`: `block.event`,
   `block.method` (`process`, `modes`), `session.focus_block`; plus
   `rex send-key`.
-
-## Roadmap
-
-Only things with a reason, not yet built:
-
-1. Verify against real agents and a real client keyboard; tune `enter_delay_ms`.
-2. Test `src/ledger.rs` against a ledger written by a real running hook, and
-   re-check it when rex-ledger's schema is final; add a `block` field boost so
-   history from the target pane ranks first.
-3. If Rex documents a block-plugin protocol, evaluate an in-pane overlay instead
-   of a split.
-4. Draft persistence across `after = "close"` runs, if losing a cancelled draft
-   proves annoying.
-5. A wheel-scroll or click-to-position story, only if someone asks for it.
