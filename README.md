@@ -19,7 +19,7 @@ A terminal prompt is a poor place to write a long prompt for Claude Code or Code
 
 You need:
 
-- Rex 0.1.0-preview.22 (the version this was built and tested on)
+- Rex 0.1.0-preview.22, the version this was built and tested on. Check yours with `rex version`.
 - [mise](https://mise.jdx.dev), which installs the pinned Rust toolchain
 
 ```sh
@@ -29,7 +29,7 @@ mise install
 mise run install        # builds a release binary, copies it to ~/.local/bin/rex-composer
 ```
 
-`mise run install` copies the binary to `$PREFIX/bin`. `PREFIX` defaults to `~/.local`. Make sure `~/.local/bin` is on the PATH of the Rex server, or set `bin` below.
+`mise run install` copies the binary to `$PREFIX/bin`. `PREFIX` defaults to `~/.local`. The plugin looks for `~/.local/bin/rex-composer`. If you use another `PREFIX`, set `bin` below.
 
 Add this to your Rex `init.lua`. Nothing edits it for you.
 
@@ -38,11 +38,13 @@ dofile(os.getenv("HOME") .. "/.local/share/rex-plugins/rex-composer/lua/rex_comp
   .setup{ key = "ctrl+alt+e" }   -- key is optional
 ```
 
-Check it:
+Check the file you just edited:
 
 ```sh
 rex config check
 ```
+
+With `key` set, the output should include `bindings: 1` and `actions: 1`. `actions: 0` means the snippet is not in the config Rex reads.
 
 ## Quick start
 
@@ -54,9 +56,11 @@ To try it without touching your config, run this from inside a pane:
 rex do ~/.local/share/rex-plugins/rex-composer/init.lua --action composer_open
 ```
 
-## Keys and action
+This uses the binary at `~/.local/bin/rex-composer`. For another location, set `REX_COMPOSER_BIN=/path/to/rex-composer` in the same command.
 
-The Rex action is `composer_open`. It takes `ratio=0.6` and `after=stay` arguments, for example `rex do composer_open after=stay`.
+## Action and keys
+
+The Rex action is `composer_open`. It takes two arguments: `ratio` (the share of the space the original pane keeps, for example `ratio=0.6`) and `after` (`close` or `stay`). Example: `rex do composer_open after=stay`.
 
 | Key | Does |
 | --- | --- |
@@ -82,7 +86,7 @@ Sidecar-only flags: `--shell-history FILE` (repeatable, replaces the default bas
 | --- | --- | --- |
 | `action` | `"composer_open"` | Action name (lowercase letters, digits, underscores). |
 | `key` | none | Key to bind to the action with `rex.bind`. |
-| `bin` | `~/.local/bin/rex-composer` | Sidecar binary. The server looks it up in its own `PATH`. |
+| `bin` | `~/.local/bin/rex-composer` | Sidecar binary. A bare name such as `rex-composer` is looked up in the Rex server's `PATH`. |
 | `ratio` | `0.75` | Share of the space the original pane keeps. |
 | `after` | `"close"` | `"close"`: refocus the origin and exit. `"stay"`: clear and wait for the next command. |
 | `confirm` | `"auto"` | `"auto"`, `"always"` or `"never"`. See How it works. |
@@ -121,7 +125,7 @@ Agent detection is exact: the foreground executable name (or argv0) is an agent 
 
 ### History
 
-`Ctrl+R` searches newest first, with the target's cwd ranked higher. Sources: the composer's own history (`c`), rex-ledger command records (`l`, schema in [docs/LEDGER-SCHEMA.md](docs/LEDGER-SCHEMA.md)), and bash, zsh (extended format) and fish history files (`s`). Duplicates are dropped.
+`Ctrl+R` searches newest first, with the target's cwd ranked higher. Sources: the composer's own history (`c`), [rex-ledger](https://github.com/andrew-bierman/rex-ledger) command records (`l`, schema in [docs/LEDGER-SCHEMA.md](docs/LEDGER-SCHEMA.md)), and bash, zsh (extended format) and fish history files (`s`). Duplicates are dropped.
 
 Sends are saved in **plaintext** in `history.jsonl`, like a shell history file.
 
@@ -140,7 +144,9 @@ mise run check          # fmt, clippy, unit tests, rex config check
 mise run build && scripts/smoke.sh   # live-server smoke test
 ```
 
-Output of the smoke test from a clean clone on Rex 0.1.0-preview.22 (7 of the 21 checks shown):
+The smoke test needs `python3` and writes under `~/.cache/rex-composer`. `mise run check` validates the config but does not open the composer. The smoke test does that.
+
+Output of the smoke test from a clean clone on Rex 0.1.0-preview.22 (7 of the 23 checks shown):
 
 ```
 PASS  A: action opened a split running the composer
@@ -150,40 +156,45 @@ PASS  A: submission saved to composer history
 PASS  B: agent received ONE bracketed paste of both lines, then Enter, no confirm
 PASS  C: ledger fixture entry found by fuzzy query
 PASS  D: confirmation shown (sleep has bracketed paste off, so newlines would run)
-passed=21 failed=0
+passed=23 failed=0
 ```
 
 `scripts/smoke.sh` creates a throwaway Rex session called `rex-composer-smoke`, drives the real sidecar with `rex send` and `rex send-key`, reads results back with `rex capture`, and kills the session on exit. Set `SMOKE_SESSION` to change its label.
 
 ## Limitations and what is untested
 
-- **Untested: a real GUI keyboard.** The smoke test sends keys with `rex send-key`, which Rex encodes for the pane's keyboard mode. Shift+Enter worked that way. A physical keyboard through a Rex client was not tried. Without the kitty protocol the sidecar drops Shift+Enter (crossterm does not parse the `ESC[27;2;13~` form). Use Alt+Enter or Ctrl+J.
-- **Untested: the newline fallbacks and extra redo keys in a real terminal.** `Alt+Enter`, `Ctrl+J`, `Alt+Z` and `Ctrl+Shift+Z` are covered by unit tests only.
-- **Untested: the non-bracketed send path.** The smoke test covers bracketed paste on. Sending to a target with it off, and reading back the bytes, was not done. The claim that `rex send` and `block.method write` do not bracket text was observed once and is not in the Rex docs.
-- **Untested: terminal restore after a panic or signal**, nested-composer refusal, and the Enter-only retry against a real server. Unit tests use a mock.
-- **Untested: real agents.** Only `tests/smoke/claude`, a fake that logs the bytes it receives, was used. It confirmed one bracketed paste plus Enter. How Claude Code, Codex, Gemini CLI or opencode treat that (paste folding, Enter timing, `enter_delay_ms`) is unknown. The node-script agent fixture is synthetic.
-- **Untested: resizing and split sizing.** The throwaway session has no client, so every pane was 80x24 and `ratio` had no visible effect. Layout is checked only by a unit render at 60x8.
-- **Untested: focus with a real client.** Closing refocuses the origin pane. In the smoke session focus returned, but no client was attached.
-- **Untested: zsh and fish files, and the real ledger.** Only fixtures. One ledger line is copied from rex-ledger's docs. rex-ledger's schema is not final, and no ledger written by a running hook was read. The adapter reads `<dir>/commands/*.jsonl` with millisecond `ts`.
-- **Untested: the file watcher** that marks history stale when the ledger changes.
-- **Untested: `rex.bind` through `key`.** `rex config check` accepts it. The smoke test only used `rex do`. A key-bound function gets 5 seconds; this one needs well under 1.
+All unit tests use a fake `rex` and fake pane output. Only `scripts/smoke.sh` talks to a real Rex server, and only in a throwaway session with no client attached.
+
+### Untested
+
+- **a real GUI keyboard.** The smoke test sends keys with `rex send-key`, which Rex encodes for the pane's keyboard mode. Shift+Enter worked that way. A physical keyboard through a Rex client was not tried. Without the kitty protocol the sidecar drops Shift+Enter (crossterm does not parse the `ESC[27;2;13~` form). Use Alt+Enter or Ctrl+J.
+- **the newline fallbacks and extra redo keys in a real terminal.** `Alt+Enter`, `Ctrl+J`, `Alt+Z` and `Ctrl+Shift+Z` are covered by unit tests only.
+- **the non-bracketed send path.** The smoke test covers bracketed paste on. Sending to a target with it off, and reading back the bytes, was not done. The claim that `rex send` and `block.method write` do not bracket text was observed once and is not in the Rex docs.
+- **terminal restore after a panic or signal**, nested-composer refusal, and the Enter-only retry against a real server. Unit tests use a mock.
+- **real agents.** Only `tests/smoke/claude`, a fake that logs the bytes it receives, was used. It confirmed one bracketed paste plus Enter. How Claude Code, Codex, Gemini CLI or opencode treat that (paste folding, Enter timing, `enter_delay_ms`) is unknown. The node-script agent fixture is synthetic.
+- **resizing and split sizing.** The throwaway session has no client, so every pane was 80x24 and `ratio` had no visible effect. Layout is checked only by a unit render at 60x8.
+- **focus with a real client.** Closing refocuses the origin pane. In the smoke session focus returned, but no client was attached.
+- **zsh and fish files, and the real ledger.** Only fixtures. One ledger line is copied from rex-ledger's docs. rex-ledger's schema is not final, and no ledger written by a running hook was read. The adapter reads `<dir>/commands/*.jsonl` with millisecond `ts`.
+- **the file watcher** that marks history stale when the ledger changes.
+- **`rex.bind` through `key`.** `rex config check` accepts it. The smoke test only used `rex do`. A key-bound function gets 5 seconds; this one needs well under 1.
+
+### Known limits
+
 - **Mouse is not used.** Mouse capture stays off so terminal selection and copy work.
 - Same session only. The sidecar talks to the server it started on. Remote servers (`-S`) and cross-session targets are not handled.
 - A paste lands after anything already typed at the target's prompt.
 - bash stores multi-line commands as separate lines, so those cannot be rebuilt.
 - Built and tested only on Linux with Rex 0.1.0-preview.22. The encoding rules in docs/DESIGN.md are observations of that version, not documented behaviour.
 
-Recorded lessons from review passes are in [docs/solutions/](docs/solutions/).
-
 ## Related projects
 
 - [rex-ledger](https://github.com/andrew-bierman/rex-ledger): command ledger for Rex. The composer reads it for history.
-- [rex-blocks](https://github.com/andrew-bierman/rex-blocks)
-- [rex-status](https://github.com/andrew-bierman/rex-status)
-- [rex-broadcast](https://github.com/andrew-bierman/rex-broadcast)
-- [rex-worktree-ops](https://github.com/andrew-bierman/rex-worktree-ops)
-- [rex-fleet](https://github.com/andrew-bierman/rex-fleet)
-- [rex-markdown](https://github.com/andrew-bierman/rex-markdown)
+- [rex-blocks](https://github.com/andrew-bierman/rex-blocks): command blocks shown in a small terminal UI next to the pane.
+- [rex-status](https://github.com/andrew-bierman/rex-status): shell wrappers that report progress for long-running tools to your Rex tab.
+- [rex-broadcast](https://github.com/andrew-bierman/rex-broadcast): send text or a command to several panes at once.
+- [rex-worktree-ops](https://github.com/andrew-bierman/rex-worktree-ops): per-worktree ports, database name and Redis namespace.
+- [rex-fleet](https://github.com/andrew-bierman/rex-fleet): run one command on all your Rex hosts.
+- [rex-markdown](https://github.com/andrew-bierman/rex-markdown): show a Markdown file in a split and keep it updated.
 
 ## License
 
