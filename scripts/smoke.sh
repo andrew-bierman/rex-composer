@@ -38,8 +38,14 @@ d=json.load(sys.stdin)
 w=[w for w in d["windows"] if w["window_id"]==d["active_window_id"]][0]
 print(w["focused_block_id"])'; }
 cap() { rex capture -s "$SID" -b "$1" --trim 2>/dev/null; }
+screen_has() {
+  local screen
+  # Waiting for capture to finish avoids a SIGPIPE when grep finds an early match.
+  screen=$(cap "$1") || return 1
+  grep -qE -- "$2" <<<"$screen"
+}
 wait_for() { # block pattern [tries]
-  for _ in $(seq "${3:-40}"); do cap "$1" | grep -qE -- "$2" && return 0; sleep 0.25; done; return 1; }
+  for _ in $(seq "${3:-40}"); do screen_has "$1" "$2" && return 0; sleep 0.25; done; return 1; }
 sk() { rex send-key -s "$SID" -b "$1" "${@:2}"; }
 tx() { rex send -s "$SID" -b "$1" "$2"; }
 
@@ -68,9 +74,9 @@ if open_composer; then ok "A: action opened a split running the composer"; else 
 wait_for "$COMP" '\[shell\]' && ok "A: header shows target is a shell" || bad "A: header: $(cap "$COMP" | head -1)"
 tx "$COMP" 'echo one'; sk "$COMP" shift+enter; tx "$COMP" 'echo two'
 sleep 0.5
-cap "$COMP" | grep -q 'echo two' && cap "$COMP" | grep -q 'echo one' && ok "A: shift+enter produced a two-line draft" || { bad "A: draft: $(cap "$COMP")"; }
+screen_has "$COMP" 'echo two' && screen_has "$COMP" 'echo one' && ok "A: shift+enter produced a two-line draft" || { bad "A: draft: $(cap "$COMP")"; }
 sk "$COMP" enter
-wait_for "$ORIGIN" '^two$' 40 && cap "$ORIGIN" | grep -q '^one$' && ok "A: both lines ran in the origin pane" || bad "A: origin: $(cap "$ORIGIN")"
+wait_for "$ORIGIN" '^two$' && wait_for "$ORIGIN" '^one$' && ok "A: both lines ran in the origin pane" || bad "A: origin: $(cap "$ORIGIN")"
 sleep 0.5
 [ "$(blocks)" = "$ORIGIN" ] && ok "A: composer pane closed itself" || bad "A: blocks: $(blocks)"
 [ "$(focused)" = "$ORIGIN" ] && ok "A: focus returned to origin" || bad "A: focus: $(focused)"
@@ -93,7 +99,7 @@ sys.exit(0 if want in data else (print(repr(data)) or 1))
 PY
 then ok "B: agent received ONE bracketed paste of both lines, then Enter, no confirm"; else bad "B: bytes at agent"; fi
 [ "$(blocks | wc -w)" = 2 ] && ok "B: composer stayed open" || bad "B: stay mode"
-cap "$COMP" | grep -q 'Sent 2 line' && ok "B: status says sent" || bad "B: status: $(cap "$COMP" | tail -2)"
+wait_for "$COMP" 'Sent 2 line' && ok "B: status says sent" || bad "B: status: $(cap "$COMP" | tail -2)"
 
 # --- C: history search (own history + ledger fixture) -----------------------
 sk "$COMP" ctrl+r
@@ -114,7 +120,7 @@ wait_for "$COMP" '\[running\]' && ok "D: header shows a running non-shell proces
 tx "$COMP" 'a'; sk "$COMP" shift+enter; tx "$COMP" 'b'; sk "$COMP" enter
 wait_for "$COMP" 'Send 2 lines and press Enter' && ok "D: confirmation shown (sleep has bracketed paste off, so newlines would run)" || bad "D: confirm: $(cap "$COMP")"
 sk "$COMP" n
-wait_for "$COMP" 'compose' && cap "$COMP" | grep -q '^│b' && ok "D: declining keeps the draft" || bad "D: after n"
+wait_for "$COMP" 'compose' && wait_for "$COMP" '^│b' && ok "D: declining keeps the draft" || bad "D: after n: $(cap "$COMP")"
 sk "$COMP" escape; sk "$COMP" escape; sleep 0.5
 sk "$ORIGIN" ctrl+c; sleep 0.3
 
