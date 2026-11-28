@@ -8,23 +8,23 @@ TMPDIR = "{{env.HOME}}/.cache/rex-composer/tmp"
 
 [tasks.build]
 description = "Build the sidecar (release)"
-run = "cargo build --release"
+run = 'mkdir -p "$TMPDIR" && cargo build --locked --release'
 
 [tasks.test]
 description = "Run unit and integration tests"
-run = ["mkdir -p \"$TMPDIR\"", "cargo test"]
+run = ["mkdir -p \"$TMPDIR\"", "cargo test --locked"]
 
 [tasks.check]
 description = "fmt, clippy, tests, and rex config check on the Lua entrypoint"
 run = [
   "mkdir -p \"$TMPDIR\"",
   "cargo fmt --check",
-  "cargo clippy --all-targets -- -D warnings",
-  "cargo test",
+  "cargo clippy --locked --all-targets -- -D warnings",
+  "cargo test --locked",
   "rex config check init.lua",
 ]
 
 [tasks.install]
 description = "Install rex-composer into $PREFIX/bin (default ~/.local/bin)"
 depends = ["build"]
-run = 'install -Dm755 target/release/rex-composer "${PREFIX:-$HOME/.local}/bin/rex-composer"'
+run = 'mkdir -p "${PREFIX:-$HOME/.local}/bin" && install -m 755 target/release/rex-composer "${PREFIX:-$HOME/.local}/bin/rex-composer"'
