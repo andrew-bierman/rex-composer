@@ -19,17 +19,20 @@ A terminal prompt is a poor place to write a long prompt for Claude Code or Code
 
 You need:
 
-- Rex 0.1.0-preview.22, the version this was built and tested on. Check yours with `rex version`.
-- [mise](https://mise.jdx.dev), which installs the pinned Rust toolchain
+- Linux with Rex 0.1.0-preview.22. Check your Rex version with `rex version`.
+- Git and [mise](https://mise.jdx.dev), which installs the pinned Rust toolchain.
 
 ```sh
 git clone https://github.com/andrew-bierman/rex-composer ~/.local/share/rex-plugins/rex-composer
 cd ~/.local/share/rex-plugins/rex-composer
+mise trust
 mise install
 mise run install        # builds a release binary, copies it to ~/.local/bin/rex-composer
 ```
 
 `mise run install` copies the binary to `$PREFIX/bin`. `PREFIX` defaults to `~/.local`. The plugin looks for `~/.local/bin/rex-composer`. If you use another `PREFIX`, set `bin` below.
+
+Run `rex-composer --version` to check the installed binary. Run `git rev-parse --short HEAD` in the clone to identify the Lua plugin and the source used for the build.
 
 Add this to your Rex `init.lua`. Nothing edits it for you.
 
@@ -38,13 +41,14 @@ dofile(os.getenv("HOME") .. "/.local/share/rex-plugins/rex-composer/lua/rex_comp
   .setup{ key = "ctrl+alt+e" }   -- key is optional
 ```
 
-Check the file you just edited:
+Check and reload the file you just edited:
 
 ```sh
 rex config check
+rex config reload
 ```
 
-With `key` set, the output should include `bindings: 1` and `actions: 1`. `actions: 0` means the snippet is not in the config Rex reads.
+The snippet adds one binding and one action when you set `key`. Run `rex actions | grep composer_open` to confirm the running server loaded the action.
 
 ## Quick start
 
@@ -184,7 +188,7 @@ All unit tests use a fake `rex` and fake pane output. Only `scripts/smoke.sh` ta
 - Same session only. The sidecar talks to the server it started on. Remote servers (`-S`) and cross-session targets are not handled.
 - A paste lands after anything already typed at the target's prompt.
 - bash stores multi-line commands as separate lines, so those cannot be rebuilt.
-- Built and tested only on Linux with Rex 0.1.0-preview.22. The encoding rules in docs/DESIGN.md are observations of that version, not documented behaviour.
+- The live smoke passed on Linux with Rex 0.1.0-preview.22. The encoding rules in [DESIGN.md](docs/DESIGN.md) reflect that version. The Mac arm64 build and unit tests also passed. Live macOS and Windows integration still needs testing.
 
 ## Related projects
 
