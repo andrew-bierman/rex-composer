@@ -408,12 +408,21 @@ mod tests {
     use anyhow::{Result, anyhow};
     use std::cell::RefCell;
 
+    /// In-memory transport for tests. `calls` holds successful calls in
+    /// order; `failed_calls` records every failed transport call with its
+    /// error so tests can assert "nothing reached the target" instead of
+    /// inferring it; `probes` records the `process`/`modes` probes so
+    /// `calls()` keeps meaning "successful transport writes, in order".
     struct Mock {
         process: &'static str,
         bracketed: bool,
         calls: RefCell<Vec<String>>,
-        fail_paste: bool,
+        failed_calls: RefCell<Vec<String>>,
+        probes: RefCell<Vec<String>>,
+        fail_paste: std::cell::Cell<bool>,
         fail_enter: std::cell::Cell<bool>,
+        fail_process: std::cell::Cell<bool>,
+        fail_modes: std::cell::Cell<bool>,
     }
 
     impl Mock {
@@ -422,32 +431,61 @@ mod tests {
                 process,
                 bracketed,
                 calls: RefCell::new(vec![]),
-                fail_paste: false,
+                failed_calls: RefCell::new(vec![]),
+                probes: RefCell::new(vec![]),
+                fail_paste: std::cell::Cell::new(false),
                 fail_enter: std::cell::Cell::new(false),
+                fail_process: std::cell::Cell::new(false),
+                fail_modes: std::cell::Cell::new(false),
             }
         }
         fn calls(&self) -> Vec<String> {
             self.calls.borrow().clone()
         }
+        fn failed_calls(&self) -> Vec<String> {
+            self.failed_calls.borrow().clone()
+        }
+        fn probes(&self) -> Vec<String> {
+            self.probes.borrow().clone()
+        }
+        fn fail(&self, call: String, e: &anyhow::Error) {
+            self.failed_calls.borrow_mut().push(format!("{call} (error: {e})"));
+        }
     }
 
     impl Rex for Mock {
         fn process(&self) -> Result<ProcessReply> {
+            self.probes.borrow_mut().push("process".into());
+            if self.fail_process.get() {
+                let e = anyhow!("probe down");
+                self.fail("process".into(), &e);
+                return Err(e);
+            }
             Ok(serde_json::from_str(self.process)?)
         }
         fn modes(&self) -> Result<Modes> {
+            self.probes.borrow_mut().push("modes".into());
+            if self.fail_modes.get() {
+                let e = anyhow!("modes down");
+                self.fail("modes".into(), &e);
+                return Err(e);
+            }
             Ok(Modes { bracketed_paste: self.bracketed })
         }
         fn paste(&self, text: &str) -> Result<()> {
-            if self.fail_paste {
-                return Err(anyhow!("boom"));
+            if self.fail_paste.get() {
+                let e = anyhow!("boom");
+                self.fail(format!("paste:{text}"), &e);
+                return Err(e);
             }
             self.calls.borrow_mut().push(format!("paste:{text}"));
             Ok(())
         }
         fn press_enter(&self) -> Result<()> {
             if self.fail_enter.get() {
-                return Err(anyhow!("pane closed"));
+                let e = anyhow!("pane closed");
+                self.fail("enter".into(), &e);
+                return Err(e);
             }
             self.calls.borrow_mut().push("enter".into());
             Ok(())
@@ -626,13 +664,77 @@ mod tests {
     #[test]
     fn failed_send_keeps_draft_and_stays_open() {
         let (mut a, _d) = app(After::Close);
-        let mut rex = Mock::new(BASH, true);
-        rex.fail_paste = true;
+        let rex = Mock::new(BASH, true);
+        rex.fail_paste.set(true);
         type_str(&mut a, &rex, "ls");
         a.on_key(key(KeyCode::Enter, NONE), &rex);
         assert!(!a.quit);
         assert_eq!(a.text(), "ls");
         assert!(a.status.as_deref().unwrap().contains("draft kept"));
+    }
+
+    #[test]
+    fn fail_process_flag_fails_probe_and_recovers_mid_test() {
+        let (mut a, _d) = app(After::Close);
+        let rex = Mock::new(BASH, true);
+        rex.fail_process.set(true);
+        type_str(&mut a, &rex, "ls");
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert!(a.status.as_deref().unwrap().contains("Target unreachable"));
+        assert!(rex.calls().is_empty(), "a failed probe never writes to the target");
+        assert_eq!(rex.failed_calls(), ["process (error: probe down)"]);
+        assert_eq!(rex.probes(), ["process"]);
+        rex.fail_process.set(false);
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert_eq!(rex.calls(), ["paste:ls", "enter", "focus"]);
+    }
+
+    #[test]
+    fn fail_modes_flag_fails_probe_and_recovers_mid_test() {
+        let (mut a, _d) = app(After::Close);
+        let rex = Mock::new(BASH, true);
+        rex.fail_modes.set(true);
+        type_str(&mut a, &rex, "ls");
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert!(a.status.as_deref().unwrap().contains("Target unreachable"));
+        assert!(rex.calls().is_empty());
+        assert_eq!(rex.failed_calls(), ["modes (error: modes down)"]);
+        assert_eq!(rex.probes(), ["process", "modes"]);
+        rex.fail_modes.set(false);
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert_eq!(rex.calls(), ["paste:ls", "enter", "focus"]);
+    }
+
+    #[test]
+    fn fail_paste_flag_fails_paste_and_recovers_mid_test() {
+        let (mut a, _d) = app(After::Close);
+        let rex = Mock::new(BASH, true);
+        rex.fail_paste.set(true);
+        type_str(&mut a, &rex, "ls");
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert!(a.status.as_deref().unwrap().contains("Send failed"));
+        assert!(rex.calls().is_empty());
+        assert_eq!(rex.failed_calls(), ["paste:ls (error: boom)"]);
+        assert!(history::read_own(&a.paths().own).is_empty());
+        rex.fail_paste.set(false);
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert_eq!(rex.calls(), ["paste:ls", "enter", "focus"]);
+    }
+
+    #[test]
+    fn fail_enter_flag_fails_enter_and_recovers_mid_retry() {
+        let (mut a, _d) = app(After::Close);
+        let rex = Mock::new(BASH, true);
+        rex.fail_enter.set(true);
+        type_str(&mut a, &rex, "ls");
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert!(matches!(a.mode, Mode::EnterRetry(_)));
+        assert_eq!(rex.calls(), ["paste:ls"], "the paste landed before the enter failure");
+        assert_eq!(rex.failed_calls(), ["enter (error: pane closed)"]);
+        rex.fail_enter.set(false);
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert_eq!(rex.calls(), ["paste:ls", "enter", "focus"]);
+        assert!(a.quit);
     }
 
     #[test]
