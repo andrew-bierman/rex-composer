@@ -638,9 +638,24 @@ mod tests {
         assert!(a.status.as_deref().unwrap().contains("Pasted, but Enter failed"));
         assert_eq!(history::read_own(&a.paths().own)[0].text, "ls", "the paste landed, so it is recorded");
         assert!(!a.quit);
-        // still failing: stays in retry mode, never pastes again
-        a.on_key(key(KeyCode::Enter, NONE), &rex);
-        assert!(matches!(a.mode, Mode::EnterRetry(_)));
+        // While Enter keeps failing, repeated Enter retries press_enter only:
+        // the single landed paste is never attempted again, the mode stays
+        // EnterRetry, and the history entry written at dispatch time is not
+        // duplicated.
+        for retries in 1..=3 {
+            a.on_key(key(KeyCode::Enter, NONE), &rex);
+            assert!(matches!(a.mode, Mode::EnterRetry(_)));
+            assert!(a.status.as_deref().unwrap().contains("Enter failed again"));
+            assert_eq!(rex.calls(), ["paste:ls"], "exactly one paste ever; retries touch Enter only");
+            assert_eq!(rex.failed_calls().len(), 1 + retries, "every failed retry is recorded");
+            assert_eq!(history::read_own(&a.paths().own).len(), 1);
+        }
+        assert_eq!(
+            rex.failed_calls(),
+            ["enter (error: pane closed)"; 4],
+            "only Enter attempts failed, every retry recorded"
+        );
+        assert!(!a.quit);
         rex.fail_enter.set(false);
         a.on_key(key(KeyCode::Enter, NONE), &rex);
         assert_eq!(rex.calls(), ["paste:ls", "enter", "focus"]);
@@ -659,6 +674,61 @@ mod tests {
         assert!(matches!(a.mode, Mode::Compose));
         assert_eq!(a.text(), "ls");
         assert_eq!(rex.calls(), ["paste:ls"]);
+    }
+
+    #[test]
+    fn enter_retry_ignores_other_keys_and_paste() {
+        let (mut a, _d) = app(After::Close);
+        let rex = Mock::new(BASH, true);
+        rex.fail_enter.set(true);
+        type_str(&mut a, &rex, "ls");
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert!(matches!(a.mode, Mode::EnterRetry(_)));
+        let status = a.status.clone();
+        // While retrying, only two keys mean anything: Enter retries and Esc
+        // gives up. Editing keys, Ctrl+C, and a bracketed paste event are all
+        // ignored - on_paste is a no-op here by design, because the text is
+        // already in the target and a second paste would send it twice.
+        a.on_key(key(KeyCode::Char('x'), NONE), &rex);
+        a.on_key(key(KeyCode::Backspace, NONE), &rex);
+        a.on_key(key(KeyCode::Tab, NONE), &rex);
+        a.on_key(key(KeyCode::Up, NONE), &rex);
+        a.on_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &rex);
+        a.on_paste("rm -rf /");
+        assert!(matches!(a.mode, Mode::EnterRetry(_)));
+        assert_eq!(a.text(), "ls", "the draft is untouched while retrying");
+        assert_eq!(a.status, status, "ignored keys keep the retry status");
+        assert_eq!(rex.calls(), ["paste:ls"], "no second paste, no other transport call");
+        assert_eq!(rex.failed_calls(), ["enter (error: pane closed)"]);
+        assert_eq!(history::read_own(&a.paths().own).len(), 1);
+        assert!(!a.quit);
+        // the retry path still works afterwards
+        rex.fail_enter.set(false);
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert_eq!(rex.calls(), ["paste:ls", "enter", "focus"]);
+        assert!(a.quit);
+    }
+
+    #[test]
+    fn successful_retry_sends_exactly_one_paste() {
+        let (mut a, _d) = app(After::Close);
+        let rex = Mock::new(BASH, true);
+        rex.fail_enter.set(true);
+        type_str(&mut a, &rex, "git status");
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert!(matches!(a.mode, Mode::EnterRetry(_)));
+        assert_eq!(rex.calls(), ["paste:git status"]);
+        assert_eq!(rex.failed_calls(), ["enter (error: pane closed)"]);
+        rex.fail_enter.set(false);
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        // After recovery the whole transcript is paste, enter, focus: one
+        // paste total across the entire exchange, failed attempt included.
+        assert_eq!(rex.calls(), ["paste:git status", "enter", "focus"]);
+        assert_eq!(rex.calls().iter().filter(|c| c.starts_with("paste:")).count(), 1);
+        assert_eq!(rex.failed_calls().len(), 1, "the failed enter stays on the failed list");
+        assert_eq!(history::read_own(&a.paths().own).len(), 1);
+        assert_eq!(history::read_own(&a.paths().own)[0].text, "git status");
+        assert!(a.quit);
     }
 
     #[test]
