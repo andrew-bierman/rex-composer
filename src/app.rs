@@ -738,6 +738,100 @@ mod tests {
     }
 
     #[test]
+    fn probe_failure_keeps_draft_and_cursor() {
+        let (mut a, _d) = app(After::Close);
+        let rex = Mock::new(BASH, true);
+        rex.fail_process.set(true);
+        type_str(&mut a, &rex, "ls -la");
+        a.on_key(key(KeyCode::Left, NONE), &rex);
+        let cursor = a.editor.cursor();
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert_eq!(a.text(), "ls -la");
+        assert_eq!(a.editor.cursor(), cursor, "the cursor stays where the user left it");
+        assert!(matches!(a.mode, Mode::Compose));
+        let status = a.status.as_deref().unwrap();
+        assert!(status.contains("draft kept"));
+        assert!(status.contains("Target unreachable"), "the probe is the failing call");
+        assert!(!a.quit);
+        // Nothing reached the target: no successful call at all, and the only
+        // failed one is the process probe (no paste, enter, or focus).
+        assert!(rex.calls().is_empty());
+        assert_eq!(rex.failed_calls(), ["process (error: probe down)"]);
+        assert!(history::read_own(&a.paths().own).is_empty());
+        rex.fail_process.set(false);
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert_eq!(rex.calls(), ["paste:ls -la", "enter", "focus"]);
+        assert!(a.quit);
+        assert_eq!(history::read_own(&a.paths().own)[0].text, "ls -la");
+    }
+
+    #[test]
+    fn paste_failure_keeps_draft_after_confirmed_send() {
+        let (mut a, _d) = app(After::Close);
+        let rex = Mock::new(SLEEP, true);
+        rex.fail_paste.set(true);
+        type_str(&mut a, &rex, "sleep 5");
+        let cursor = a.editor.cursor();
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert!(matches!(a.mode, Mode::Confirm(_)), "sleep is not a shell, so the send asks first");
+        a.on_key(key(KeyCode::Char('y'), NONE), &rex);
+        assert_eq!(a.text(), "sleep 5");
+        assert_eq!(a.editor.cursor(), cursor, "the cursor stays where the user left it");
+        assert!(matches!(a.mode, Mode::Compose), "confirm mode is left before dispatch");
+        let status = a.status.as_deref().unwrap();
+        assert!(status.contains("draft kept"));
+        assert!(status.contains("Send failed"), "the paste is the failing call");
+        assert!(!a.quit);
+        assert!(rex.calls().is_empty(), "no paste, enter, or focus ever succeeded");
+        assert_eq!(rex.failed_calls(), ["paste:sleep 5 (error: boom)"]);
+        assert!(history::read_own(&a.paths().own).is_empty());
+    }
+
+    #[test]
+    fn paste_failure_keeps_multiline_draft() {
+        let (mut a, _d) = app(After::Close);
+        let rex = Mock::new(BASH, true);
+        rex.fail_paste.set(true);
+        type_str(&mut a, &rex, "ls -la");
+        a.on_key(key(KeyCode::Enter, KeyModifiers::SHIFT), &rex);
+        type_str(&mut a, &rex, "echo done");
+        let cursor = a.editor.cursor();
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert_eq!(a.text(), "ls -la\necho done");
+        assert_eq!(a.editor.cursor(), cursor, "the cursor stays where the user left it");
+        assert!(matches!(a.mode, Mode::Compose), "a shell with bracketed paste sends without confirming");
+        let status = a.status.as_deref().unwrap();
+        assert!(status.contains("draft kept"));
+        assert!(status.contains("Send failed"));
+        assert!(!a.quit);
+        assert!(rex.calls().is_empty(), "no paste, enter, or focus ever succeeded");
+        assert_eq!(rex.failed_calls(), ["paste:ls -la\necho done (error: boom)"]);
+        assert!(history::read_own(&a.paths().own).is_empty());
+    }
+
+    #[test]
+    fn ctrl_o_paste_failure_keeps_draft_and_never_enters() {
+        let (mut a, _d) = app(After::Close);
+        let rex = Mock::new(BASH, true);
+        rex.fail_paste.set(true);
+        type_str(&mut a, &rex, "ls");
+        let cursor = a.editor.cursor();
+        a.on_key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &rex);
+        assert_eq!(a.text(), "ls");
+        assert_eq!(a.editor.cursor(), cursor, "the cursor stays where the user left it");
+        assert!(matches!(a.mode, Mode::Compose));
+        let status = a.status.as_deref().unwrap();
+        assert!(status.contains("draft kept"));
+        assert!(status.contains("Send failed"));
+        assert!(!a.quit);
+        // press_enter was never attempted, not even a failed one: the only
+        // failed call is the paste, and no call of any kind succeeded.
+        assert!(rex.calls().is_empty());
+        assert_eq!(rex.failed_calls(), ["paste:ls (error: boom)"]);
+        assert!(history::read_own(&a.paths().own).is_empty());
+    }
+
+    #[test]
     fn esc_needs_two_presses_when_draft_is_not_empty() {
         let (mut a, _d) = app(After::Close);
         let rex = Mock::new(BASH, true);
