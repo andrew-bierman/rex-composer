@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Smoke tests against a live Rex server, in a THROWAWAY session labelled
-# "rex-composer-smoke" that is killed on exit. Never touches other sessions.
+# Smoke tests against a disposable local Rex instance with fixture panes.
 #
 #   mise run build && scripts/smoke.sh
 #
@@ -10,10 +9,32 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-BIN=${REX_COMPOSER_BIN:-$ROOT/target/release/rex-composer}
-WORK=$HOME/.cache/rex-composer/smoke
+if [[ ${1:-} != --fixture ]]; then
+  binary=${REX_COMPOSER_BIN:-$ROOT/target/release/rex-composer}
+  if [[ ! -x "$binary" ]]; then
+    echo "Build Composer or set REX_COMPOSER_BIN to the executable sidecar" >&2
+    exit 2
+  fi
+  binary=$(cd "$(dirname "$binary")" && printf '%s/%s\n' "$PWD" "$(basename "$binary")")
+  exec python3 -I "$ROOT/tests/isolated-rex.py" bash "$ROOT/scripts/smoke.sh" --fixture "$binary"
+fi
+if [[ ${REX_TEST_SOCKET:-} != "$HOME/rex.sock" || ! -S "$HOME/rex.sock" ||
+      $(command -v rex) != "$HOME/bin/rex" ]]; then
+  echo "Missing isolated Rex fixture" >&2
+  exit 2
+fi
+SIDECAR=$2
+WORK=$HOME/smoke
 export TMPDIR=$WORK/tmp
-rm -rf "$WORK"; mkdir -p "$TMPDIR" "$WORK/ledger"
+mkdir -p "$TMPDIR" "$WORK/ledger"
+BIN=$WORK/rex-composer
+# Rex prepends its own executable directory to pane PATH. Restore the socket-pinned shim.
+{
+  printf '#!/usr/bin/env bash\n'
+  printf 'export PATH=%q:"$PATH"\n' "$HOME/bin"
+  printf 'exec %q "$@"\n' "$SIDECAR"
+} > "$BIN"
+chmod +x "$BIN"
 cp "$ROOT/tests/fixtures/ledger.jsonl" "$WORK/ledger/ledger.jsonl"
 mkdir -p "$WORK/ledger/commands" && cp "$ROOT/tests/fixtures/ledger_real.jsonl" "$WORK/ledger/commands/2026-11-24.jsonl"
 export FAKE_AGENT_LOG=$WORK/agent.log
@@ -53,7 +74,7 @@ ORIGIN=$(blocks)
 cat > "$WORK/init.lua" <<LUA
 dofile("$ROOT/lua/rex_composer.lua").setup{
   bin = "$BIN", history_file = "$WORK/history.jsonl", ledger_dir = "$WORK/ledger",
-  enter_delay_ms = 150,
+  enter_delay_ms = 150, agents = { "python", "python3" },
 }
 LUA
 rex config check "$WORK/init.lua" >/dev/null && ok "rex config check on generated init" || bad "rex config check"
@@ -83,22 +104,22 @@ sleep 0.5
 grep -q 'echo one\\necho two' "$WORK/history.jsonl" && ok "A: submission saved to composer history" || bad "A: history file"
 
 # --- B: agent pane, stay-open mode ------------------------------------------
-# The fake sets argv0 to "claude" (as real agents set their process title).
-# Detection is exact: `python3 claude` alone is a lookalike and is not an agent.
+# macOS Rex reports the interpreter rather than exec -a argv0. The generated
+# config allowlists Python only for this isolated fake-agent fixture.
 tx "$ORIGIN" "FAKE_AGENT_LOG=$FAKE_AGENT_LOG bash -c 'exec -a claude python3 $ROOT/tests/smoke/claude'"; sk "$ORIGIN" enter
 wait_for "$ORIGIN" 'FAKE-AGENT-READY' && ok "B: fake agent running" || bad "B: fake agent"
 open_composer after=stay || bad "B: composer did not start"
-wait_for "$COMP" 'agent:claude' && ok "B: header recognises the agent" || bad "B: header: $(cap "$COMP" | head -1)"
+wait_for "$COMP" 'agent:(claude|python3?)' && ok "B: header recognises the agent" || bad "B: header: $(cap "$COMP" | head -1)"
 tx "$COMP" 'fix the bug'; sk "$COMP" shift+enter; tx "$COMP" 'then add a test'; sk "$COMP" enter
 sleep 1.2
 if python3 -I - "$FAKE_AGENT_LOG" <<'PY'
 import json,sys
 data=b"".join(bytes.fromhex(json.loads(l)["hex"]) for l in open(sys.argv[1]))
 want=b"\x1b[200~fix the bug\nthen add a test\x1b[201~\r"
-sys.exit(0 if want in data else (print(repr(data)) or 1))
+sys.exit(0 if want == data else (print(repr(data)) or 1))
 PY
 then ok "B: agent received ONE bracketed paste of both lines, then Enter, no confirm"; else bad "B: bytes at agent"; fi
-[ "$(blocks | wc -w)" = 2 ] && ok "B: composer stayed open" || bad "B: stay mode"
+[ "$(blocks | wc -w)" -eq 2 ] && ok "B: composer stayed open" || bad "B: stay mode"
 wait_for "$COMP" 'Sent 2 line' && ok "B: status says sent" || bad "B: status: $(cap "$COMP" | tail -2)"
 
 # --- C: history search (own history + ledger fixture) -----------------------
@@ -113,16 +134,66 @@ sleep 0.6
 [ "$(blocks)" = "$ORIGIN" ] && ok "C: double Esc discarded the draft and closed" || bad "C: close: $(blocks)"
 sk "$ORIGIN" ctrl+d; sleep 0.3
 
-# --- D: multi-line to a non-shell foreground asks for confirmation ----------
-tx "$ORIGIN" 'sleep 30'; sk "$ORIGIN" enter; sleep 0.5
+# --- D: mode-off cancellation and confirmed paste without a trailing Enter ---
+export FAKE_AGENT_LOG=$WORK/mode-off.log
+: > "$FAKE_AGENT_LOG"
+printf -v recorder '%q' "$ROOT/tests/smoke/claude"
+printf -v recorder_log '%q' "$FAKE_AGENT_LOG"
+tx "$ORIGIN" "FAKE_AGENT_LOG=$recorder_log FAKE_AGENT_PASTE=off python3 -I $recorder"; sk "$ORIGIN" enter
+wait_for "$ORIGIN" 'FAKE-AGENT-READY off' && ok "D: mode-off recorder ready" || bad "D: recorder did not start"
+if rex block call -s "$SID" -b "$ORIGIN" modes | python3 -I -c '
+import json, sys
+modes = json.load(sys.stdin)["modes"]
+assert [m["set"] for m in modes if m["name"] == "bracketed_paste"] == [False]
+'; then ok "D: Rex reports bracketed paste off"; else bad "D: unexpected terminal modes"; fi
+
+# A marker proves the recorder read past earlier delivery before asserting the exact bytes.
+assert_recorded() {
+  local marker=$1 want=$2
+  rex block call -s "$SID" -b "$ORIGIN" write "{\"data\":\"$marker\"}" >/dev/null
+  python3 -I - "$FAKE_AGENT_LOG" "$marker" "$want" <<'PYFIXTURE'
+import json
+from pathlib import Path
+import sys
+import time
+
+log, marker, expected = Path(sys.argv[1]), sys.argv[2].encode(), sys.argv[3].encode()
+deadline = time.monotonic() + 5
+while time.monotonic() < deadline:
+    lines = log.read_text().splitlines(keepends=True)
+    data = b"".join(bytes.fromhex(json.loads(line)["hex"]) for line in lines if line.endswith("\n"))
+    if marker in data:
+        if data != expected:
+            raise SystemExit(f"expected {expected!r}, received {data!r}")
+        break
+    time.sleep(0.05)
+else:
+    raise SystemExit(f"recorder did not receive {marker!r}")
+PYFIXTURE
+}
+
 open_composer || bad "D: composer did not start"
-wait_for "$COMP" '\[running\]' && ok "D: header shows a running non-shell process" || bad "D: header: $(cap "$COMP" | head -1)"
-tx "$COMP" 'a'; sk "$COMP" shift+enter; tx "$COMP" 'b'; sk "$COMP" enter
-wait_for "$COMP" 'Send 2 lines and press Enter' && ok "D: confirmation shown (sleep has bracketed paste off, so newlines would run)" || bad "D: confirm: $(cap "$COMP")"
+tx "$COMP" 'off-one'; sk "$COMP" shift+enter; tx "$COMP" 'off-two'; sk "$COMP" enter
+wait_for "$COMP" 'Send 2 lines and press Enter' && ok "D: confirmation shown with bracketed paste off" || bad "D: confirm: $(cap "$COMP")"
 sk "$COMP" n
-wait_for "$COMP" 'compose' && wait_for "$COMP" '^│b' && ok "D: declining keeps the draft" || bad "D: after n: $(cap "$COMP")"
-sk "$COMP" escape; sk "$COMP" escape; sleep 0.5
-sk "$ORIGIN" ctrl+c; sleep 0.3
+if wait_for "$COMP" 'compose' && screen_has "$COMP" 'off-one' && screen_has "$COMP" 'off-two'; then
+  ok "D: declining keeps both lines of the draft"
+else
+  bad "D: after n: $(cap "$COMP")"
+fi
+assert_recorded CANCEL-BARRIER CANCEL-BARRIER && ok "D: no bytes arrived before or after declining" || bad "D: cancelled send wrote to target"
+
+sk "$COMP" ctrl+o
+wait_for "$COMP" 'Send 2 lines[?]' && ok "D: submit without trailing Enter still asks for confirmation" || bad "D: no-Enter confirm: $(cap "$COMP")"
+sk "$COMP" y
+for _ in $(seq 40); do
+  [ "$(blocks)" = "$ORIGIN" ] && break
+  sleep 0.25
+done
+[ "$(blocks)" = "$ORIGIN" ] && ok "D: confirmed composer closed after delivery" || bad "D: composer did not close"
+assert_recorded SEND-BARRIER $'CANCEL-BARRIERoff-one\roff-twoSEND-BARRIER' &&
+  ok "D: confirmed paste delivered once, without a trailing Enter" || bad "D: wrong bytes on confirmed send"
+sk "$ORIGIN" ctrl+d; sleep 0.3
 
 # --- E: the repo's own init.lua works with `rex do` ---------------------------
 # Regression: init.lua used to return the module, and `rex do` failed to print it.
