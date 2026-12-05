@@ -148,7 +148,7 @@ mise run check          # fmt, clippy, unit tests, rex config check
 mise run build && scripts/smoke.sh   # live-server smoke test
 ```
 
-The smoke test needs `python3` and writes under `~/.cache/rex-composer`. `mise run check` validates the config but does not open the composer. The smoke test does that.
+The smoke test needs Python 3.9+, Rex on PATH, and a built sidecar. Set `REX_COMPOSER_BIN` to use an executable other than `target/release/rex-composer`. With Rex preview.25 (API 24) on macOS, the mode-off fixture observed zero bytes on cancellation and exactly one confirmed paste without a trailing Enter.
 
 Output of the smoke test from a clean clone on Rex 0.1.0-preview.22 (7 of the 23 checks shown):
 
@@ -163,7 +163,7 @@ PASS  D: confirmation shown (sleep has bracketed paste off, so newlines would ru
 passed=23 failed=0
 ```
 
-`scripts/smoke.sh` creates a throwaway Rex session called `rex-composer-smoke`, drives the real sidecar with `rex send` and `rex send-key`, reads results back with `rex capture`, and kills the session on exit. Set `SMOKE_SESSION` to change its label.
+`scripts/smoke.sh` starts a fresh local Rex server with a private Unix socket, temporary home, explicit config, and restore disabled. It drives the real sidecar in fake terminal panes, checks the status screens and recorded bytes, and verifies session and server cleanup.
 
 ## Limitations and what is untested
 
@@ -173,7 +173,7 @@ All unit tests use a fake `rex` and fake pane output. Only `scripts/smoke.sh` ta
 
 - **a real GUI keyboard.** The smoke test sends keys with `rex send-key`, which Rex encodes for the pane's keyboard mode. Shift+Enter worked that way. A physical keyboard through a Rex client was not tried. Without the kitty protocol the sidecar drops Shift+Enter (crossterm does not parse the `ESC[27;2;13~` form). Use Alt+Enter or Ctrl+J.
 - **the newline fallbacks and extra redo keys in a real terminal.** `Alt+Enter`, `Ctrl+J`, `Alt+Z` and `Ctrl+Shift+Z` are covered by unit tests only.
-- **the non-bracketed send path.** The smoke test covers bracketed paste on. Sending to a target with it off, and reading back the bytes, was not done. The claim that `rex send` and `block.method write` do not bracket text was observed once and is not in the Rex docs.
+- **mode-off send with trailing Enter.** The macOS preview.25 smoke verifies the confirmed paste without a trailing Enter. It captures the carriage return Rex emits for the embedded newline and checks for duplicate bytes.
 - **terminal restore after a panic or signal**, nested-composer refusal, and the Enter-only retry against a real server. Unit tests use a mock.
 - **real agents.** Only `tests/smoke/claude`, a fake that logs the bytes it receives, was used. It confirmed one bracketed paste plus Enter. How Claude Code, Codex, Gemini CLI or opencode treat that (paste folding, Enter timing, `enter_delay_ms`) is unknown. The node-script agent fixture is synthetic.
 - **resizing and split sizing.** The throwaway session has no client, so every pane was 80x24 and `ratio` had no visible effect. Layout is checked only by a unit render at 60x8.
@@ -188,7 +188,7 @@ All unit tests use a fake `rex` and fake pane output. Only `scripts/smoke.sh` ta
 - Same session only. The sidecar talks to the server it started on. Remote servers (`-S`) and cross-session targets are not handled.
 - A paste lands after anything already typed at the target's prompt.
 - bash stores multi-line commands as separate lines, so those cannot be rebuilt.
-- The live smoke passed on Linux with Rex 0.1.0-preview.22. The encoding rules in [DESIGN.md](docs/DESIGN.md) reflect that version. The Mac arm64 build and unit tests also passed. Live macOS and Windows integration still needs testing.
+- The live smoke passed on Linux with Rex 0.1.0-preview.22 and on macOS ARM64 with preview.25. The encoding rules in [DESIGN.md](docs/DESIGN.md) reflect preview.22. Windows integration still needs testing.
 
 ## Related projects
 
