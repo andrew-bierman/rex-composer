@@ -19,7 +19,7 @@ A terminal prompt is a poor place to write a long prompt for Claude Code or Code
 
 You need:
 
-- Linux with Rex 0.1.0-preview.22. Check your Rex version with `rex version`.
+- Linux with Rex 1.0.1 (API 31), the version used for source-install verification. Check your Rex version with `rex version`.
 - Git and [mise](https://mise.jdx.dev), which installs the pinned Rust toolchain.
 
 ```sh
@@ -150,22 +150,9 @@ mkdir -p "$HOME/.cache/rex-composer/tmp"
 TMPDIR="$HOME/.cache/rex-composer/tmp" scripts/smoke.sh
 ```
 
-The smoke test needs Python 3.9+, a built sidecar, and a Rex executable on PATH whose `server run --help` lists `--no-fs`. Rex preview.22, used for the original integration, lacks that fixture option. With `TMPDIR` unset, the fixture creates `$HOME/.cache/rex-composer/tmp` and uses it for scratch space. Set `TMPDIR` to a short, existing SSD-backed directory when your cache is on another filesystem or the socket path would be too long. The fixture checks the full socket path before invoking Rex. Set `REX_COMPOSER_BIN` to test an installed binary.
+The smoke test needs Python 3.9+, a built sidecar, and a Rex executable on PATH whose `server run --help` lists `--no-fs`. Use Rex 1.0.1 (API 31) to reproduce the Linux x86-64 run, which passed all 28 assertions. With `TMPDIR` unset, the fixture creates `$HOME/.cache/rex-composer/tmp` and uses it for scratch space. Set `TMPDIR` to a short, existing SSD-backed directory when your cache is on another filesystem or the socket path would be too long. The fixture checks the full socket path before invoking Rex. Set `REX_COMPOSER_BIN` to test an installed binary.
 
-The fixture passed all 28 assertions with Rex 1.0.1 (API 31) on Linux x86-64. With Rex preview.25 (API 24) on macOS, the mode-off fixture observed zero bytes on cancellation and exactly one confirmed paste without a trailing Enter.
-
-Output of the smoke test from a clean clone on Rex 0.1.0-preview.22 (7 of the 23 checks shown):
-
-```
-PASS  A: action opened a split running the composer
-PASS  A: shift+enter produced a two-line draft
-PASS  A: both lines ran in the origin pane
-PASS  A: submission saved to composer history
-PASS  B: agent received ONE bracketed paste of both lines, then Enter, no confirm
-PASS  C: ledger fixture entry found by fuzzy query
-PASS  D: confirmation shown (sleep has bracketed paste off, so newlines would run)
-passed=23 failed=0
-```
+In earlier macOS verification with Rex preview.25 (API 24), the mode-off fixture observed zero bytes on cancellation and exactly one confirmed paste without a trailing Enter.
 
 `scripts/smoke.sh` starts a fresh local Rex server with a private Unix socket, temporary home, explicit config, and restore disabled. It drives the real sidecar in fake terminal panes, checks the status screens and recorded bytes, and verifies session and server cleanup.
 
@@ -192,7 +179,7 @@ All unit tests use a fake `rex` and fake pane output. Only `scripts/smoke.sh` ta
 - Same session only. The sidecar talks to the server it started on. Remote servers (`-S`) and cross-session targets are not handled.
 - A paste lands after anything already typed at the target's prompt.
 - bash stores multi-line commands as separate lines, so those cannot be rebuilt.
-- The live smoke passed on Linux with Rex 0.1.0-preview.22 and on macOS ARM64 with preview.25. The encoding rules in [DESIGN.md](docs/DESIGN.md) reflect preview.22. Windows integration still needs testing.
+- Current live-smoke verification covers Linux x86-64 with Rex 1.0.1 (API 31). The encoding rules in [DESIGN.md](docs/DESIGN.md) reflect the original preview.22 integration. Windows integration still needs testing.
 
 ## Related projects
 

@@ -106,7 +106,10 @@ grep -q 'echo one\\necho two' "$WORK/history.jsonl" && ok "A: submission saved t
 # --- B: agent pane, stay-open mode ------------------------------------------
 # macOS Rex reports the interpreter rather than exec -a argv0. The generated
 # config allowlists Python only for this isolated fake-agent fixture.
-tx "$ORIGIN" "FAKE_AGENT_LOG=$FAKE_AGENT_LOG bash -c 'exec -a claude python3 $ROOT/tests/smoke/claude'"; sk "$ORIGIN" enter
+printf -v recorder '%q' "$ROOT/tests/smoke/claude"
+printf -v recorder_log '%q' "$FAKE_AGENT_LOG"
+printf -v agent_command '%q' "exec -a claude python3 $recorder"
+tx "$ORIGIN" "FAKE_AGENT_LOG=$recorder_log bash -c $agent_command"; sk "$ORIGIN" enter
 wait_for "$ORIGIN" 'FAKE-AGENT-READY' && ok "B: fake agent running" || bad "B: fake agent"
 open_composer after=stay || bad "B: composer did not start"
 wait_for "$COMP" 'agent:(claude|python3?)' && ok "B: header recognises the agent" || bad "B: header: $(cap "$COMP" | head -1)"
@@ -137,7 +140,6 @@ sk "$ORIGIN" ctrl+d; sleep 0.3
 # --- D: mode-off cancellation and confirmed paste without a trailing Enter ---
 export FAKE_AGENT_LOG=$WORK/mode-off.log
 : > "$FAKE_AGENT_LOG"
-printf -v recorder '%q' "$ROOT/tests/smoke/claude"
 printf -v recorder_log '%q' "$FAKE_AGENT_LOG"
 tx "$ORIGIN" "FAKE_AGENT_LOG=$recorder_log FAKE_AGENT_PASTE=off python3 -I $recorder"; sk "$ORIGIN" enter
 wait_for "$ORIGIN" 'FAKE-AGENT-READY off' && ok "D: mode-off recorder ready" || bad "D: recorder did not start"
