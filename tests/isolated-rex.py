@@ -81,7 +81,7 @@ def run(root, binary, fixture):
             if (identity.get("endpoint"), identity.get("pid"), identity.get("session_count"),
                     identity.get("tailscale", {}).get("state")) != (endpoint, server.pid, 0, "disabled"):
                 raise RuntimeError(f"Unexpected Rex fixture identity: {identity}")
-            print(f"Isolated Rex {identity['rex_version']} (API {identity['api_revision']})", flush=True)
+            print(f"Isolated Rex {identity['rex_version']} (API {identity['api_revision']}) at {endpoint}", flush=True)
             process = subprocess.Popen(
                 fixture, env=env, stdin=subprocess.DEVNULL, start_new_session=True,
             )
@@ -111,6 +111,24 @@ if __name__ == "__main__":
     rex = shutil.which("rex")
     if rex is None:
         raise SystemExit("Rex is required on PATH (verified with preview.25 / API 24)")
-    # A short path leaves space under Unix socket pathname limits on macOS and Linux.
-    with tempfile.TemporaryDirectory(prefix="rex-test-", dir="/tmp") as tmp:
-        raise SystemExit(run(Path(tmp), os.path.abspath(rex), sys.argv[1:]))
+    override = os.environ.get("TMPDIR")
+    if override:
+        scratch = Path(override).resolve()
+        if not scratch.is_dir():
+            raise SystemExit(f"Create the TMPDIR directory before running the smoke test: {scratch}")
+    else:
+        scratch = (Path.home() / ".cache" / "rex-composer" / "tmp").resolve()
+        scratch.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="rex-test-", dir=scratch) as tmp:
+        root = Path(tmp)
+        socket_path = root / "rex.sock"
+        # Leave one byte in sockaddr_un.sun_path for the terminating NUL.
+        limit = 107 if sys.platform.startswith("linux") else 103
+        length = len(os.fsencode(socket_path))
+        if length > limit:
+            raise SystemExit(
+                f"Rex smoke socket path is {length} bytes (limit {limit}): {socket_path}\n"
+                "Set TMPDIR to a shorter existing SSD-backed directory."
+            )
+        raise SystemExit(run(root, os.path.abspath(rex), sys.argv[1:]))

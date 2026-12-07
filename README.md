@@ -145,10 +145,14 @@ Search also **shows** your shell history files and the ledger. An old `export TO
 ```sh
 mise run test           # unit tests
 mise run check          # fmt, clippy, unit tests, rex config check
-mise run build && scripts/smoke.sh   # live-server smoke test
+mise run build
+mkdir -p "$HOME/.cache/rex-composer/tmp"
+TMPDIR="$HOME/.cache/rex-composer/tmp" scripts/smoke.sh
 ```
 
-The smoke test needs Python 3.9+, Rex on PATH, and a built sidecar. Set `REX_COMPOSER_BIN` to use an executable other than `target/release/rex-composer`. With Rex preview.25 (API 24) on macOS, the mode-off fixture observed zero bytes on cancellation and exactly one confirmed paste without a trailing Enter.
+The smoke test needs Python 3.9+, a built sidecar, and a Rex executable on PATH whose `server run --help` lists `--no-fs`. Rex preview.22, used for the original integration, lacks that fixture option. With `TMPDIR` unset, the fixture creates `$HOME/.cache/rex-composer/tmp` and uses it for scratch space. Set `TMPDIR` to a short, existing SSD-backed directory when your cache is on another filesystem or the socket path would be too long. The fixture checks the full socket path before invoking Rex. Set `REX_COMPOSER_BIN` to test an installed binary.
+
+The fixture passed all 28 assertions with Rex 1.0.1 (API 31) on Linux x86-64. With Rex preview.25 (API 24) on macOS, the mode-off fixture observed zero bytes on cancellation and exactly one confirmed paste without a trailing Enter.
 
 Output of the smoke test from a clean clone on Rex 0.1.0-preview.22 (7 of the 23 checks shown):
 
