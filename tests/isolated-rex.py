@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import quote_from_bytes, unquote_to_bytes
 
 
 def stop(process):
@@ -27,13 +28,14 @@ def interrupted(signum, _frame):
 
 
 def run(root, binary, fixture):
-    endpoint = f"unix://{root}/rex.sock"
+    socket_path = root / "rex.sock"
+    endpoint = f"unix://{quote_from_bytes(os.fsencode(socket_path), safe='/')}"
     config = root / "init.lua"
     config.write_text("-- Empty smoke configuration.\n")
     (root / "bin").mkdir()
     env = {
         "HOME": str(root),
-        "REX_TEST_SOCKET": str(root / "rex.sock"),
+        "REX_TEST_SOCKET": str(socket_path),
         "PATH": f"{root}/bin:{os.environ.get('PATH', os.defpath)}",
         "SHELL": "/bin/sh",
         "TMPDIR": str(root),
@@ -46,7 +48,7 @@ def run(root, binary, fixture):
 
     cli = [binary, "--server", endpoint, "--autostart=false", "--timeout=5s"]
     shim = root / "bin/rex"
-    guard = shlex.quote(str(root / "rex.sock"))
+    guard = shlex.quote(str(socket_path))
     shim.write_text(f'#!/bin/sh\n[ -S {guard} ] || exit 4\nexec {shlex.join(cli)} "$@"\n')
     shim.chmod(0o700)
 
@@ -58,7 +60,7 @@ def run(root, binary, fixture):
 
     def require_unreachable():
         result = request("whoami", "--json", check=False)
-        if result.returncode == 0 or endpoint.removeprefix("unix://") not in result.stderr:
+        if result.returncode == 0 or str(socket_path) not in result.stderr:
             raise RuntimeError("Rex did not refuse the missing fixture endpoint")
 
     require_unreachable()
@@ -73,15 +75,25 @@ def run(root, binary, fixture):
         )
         try:
             deadline = time.monotonic() + 5
-            while not (root / "rex.sock").is_socket():
+            while not socket_path.is_socket():
                 if server.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError("Disposable Rex server did not start")
                 time.sleep(0.05)
             identity = json.loads(request("whoami", "--json").stdout)
-            if (identity.get("endpoint"), identity.get("pid"), identity.get("session_count"),
-                    identity.get("tailscale", {}).get("state")) != (endpoint, server.pid, 0, "disabled"):
+            reported_endpoint = identity.get("endpoint")
+            if (
+                not isinstance(reported_endpoint, str)
+                or not reported_endpoint.startswith("unix://")
+                or unquote_to_bytes(reported_endpoint.removeprefix("unix://")) != os.fsencode(socket_path)
+                or identity.get("pid") != server.pid
+                or identity.get("session_count") != 0
+                or identity.get("tailscale", {}).get("state") != "disabled"
+            ):
                 raise RuntimeError(f"Unexpected Rex fixture identity: {identity}")
-            print(f"Isolated Rex {identity['rex_version']} (API {identity['api_revision']})", flush=True)
+            print(
+                f"Isolated Rex {identity['rex_version']} (API {identity['api_revision']}) at unix://{socket_path}",
+                flush=True,
+            )
             process = subprocess.Popen(
                 fixture, env=env, stdin=subprocess.DEVNULL, start_new_session=True,
             )
@@ -110,7 +122,30 @@ if __name__ == "__main__":
         signal.signal(signum, interrupted)
     rex = shutil.which("rex")
     if rex is None:
-        raise SystemExit("Rex is required on PATH (verified with preview.25 / API 24)")
-    # A short path leaves space under Unix socket pathname limits on macOS and Linux.
-    with tempfile.TemporaryDirectory(prefix="rex-test-", dir="/tmp") as tmp:
-        raise SystemExit(run(Path(tmp), os.path.abspath(rex), sys.argv[1:]))
+        raise SystemExit("Rex is required on PATH (verified on Linux with Rex 1.0.1 / API 31)")
+    override = os.environ.get("TMPDIR")
+    scratch = Path(override) if override else Path.home() / ".cache" / "rex-composer" / "tmp"
+    scratch = scratch.resolve()
+    if ":" in str(scratch):
+        raise SystemExit(
+            f"Rex smoke scratch path contains a colon: {scratch}\n"
+            "Set TMPDIR to a short, existing SSD-backed directory whose resolved path contains no colon."
+        )
+    if override:
+        if not scratch.is_dir():
+            raise SystemExit(f"Create the TMPDIR directory before running the smoke test: {scratch}")
+    else:
+        scratch.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="rex-test-", dir=scratch) as tmp:
+        root = Path(tmp)
+        socket_path = root / "rex.sock"
+        # Leave one byte in sockaddr_un.sun_path for the terminating NUL.
+        limit = 107 if sys.platform.startswith("linux") else 103
+        length = len(os.fsencode(socket_path))
+        if length > limit:
+            raise SystemExit(
+                f"Rex smoke socket path is {length} bytes (limit {limit}): {socket_path}\n"
+                "Set TMPDIR to a shorter existing SSD-backed directory."
+            )
+        raise SystemExit(run(root, os.path.abspath(rex), sys.argv[1:]))
