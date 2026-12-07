@@ -124,12 +124,17 @@ if __name__ == "__main__":
     if rex is None:
         raise SystemExit("Rex is required on PATH (verified on Linux with Rex 1.0.1 / API 31)")
     override = os.environ.get("TMPDIR")
+    scratch = Path(override) if override else Path.home() / ".cache" / "rex-composer" / "tmp"
+    scratch = scratch.resolve()
+    if ":" in str(scratch):
+        raise SystemExit(
+            f"Rex smoke scratch path contains a colon: {scratch}\n"
+            "Set TMPDIR to a short, existing SSD-backed directory whose resolved path contains no colon."
+        )
     if override:
-        scratch = Path(override).resolve()
         if not scratch.is_dir():
             raise SystemExit(f"Create the TMPDIR directory before running the smoke test: {scratch}")
     else:
-        scratch = (Path.home() / ".cache" / "rex-composer" / "tmp").resolve()
         scratch.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="rex-test-", dir=scratch) as tmp:

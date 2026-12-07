@@ -21,7 +21,7 @@ TMPDIR="$scratch" scripts/smoke.sh
 env -u TMPDIR scripts/smoke.sh
 ```
 
-When changing fixture paths, also run with an existing SSD directory whose absolute socket pathname exceeds the platform limit. Expect a message naming the byte limit and asking for a shorter `TMPDIR`. Confirm rejection happens before any Rex invocation.
+When changing fixture paths, also try an existing SSD directory with a colon in its resolved path and one whose absolute socket pathname exceeds the platform limit. Expect an error asking for a short, existing SSD-backed `TMPDIR` whose resolved path contains no colon, or an error naming the socket byte limit and asking for a shorter `TMPDIR`. Confirm both errors occur before any Rex invocation.
 
 ## Verify the installed source distribution
 
