@@ -71,12 +71,26 @@ sk() { rex send-key -s "$SID" -b "$1" "${@:2}"; }
 tx() { rex send -s "$SID" -b "$1" "$2"; }
 
 ORIGIN=$(blocks)
-cat > "$WORK/init.lua" <<LUA
-dofile("$ROOT/lua/rex_composer.lua").setup{
-  bin = "$BIN", history_file = "$WORK/history.jsonl", ledger_dir = "$WORK/ledger",
-  enter_delay_ms = 150, agents = { "python", "python3" },
-}
-LUA
+python3 -I - "$ROOT/lua/rex_composer.lua" "$BIN" "$WORK/history.jsonl" "$WORK/ledger" > "$WORK/init.lua" <<'PY'
+import os
+import sys
+
+
+def lua_string(path):
+    # Lua decimal escapes preserve the original filesystem bytes.
+    escaped = "".join(
+        chr(byte) if 32 <= byte <= 126 and byte not in b'"\\' else f"\\{byte:03d}"
+        for byte in os.fsencode(path)
+    )
+    return f'"{escaped}"'
+
+
+module, binary, history, ledger = map(lua_string, sys.argv[1:])
+print(f"""dofile({module}).setup{{
+  bin = {binary}, history_file = {history}, ledger_dir = {ledger},
+  enter_delay_ms = 150, agents = {{ "python", "python3" }},
+}}""")
+PY
 rex config check "$WORK/init.lua" >/dev/null && ok "rex config check on generated init" || bad "rex config check"
 
 open_composer() { # extra action args

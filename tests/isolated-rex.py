@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import unquote_to_bytes
+from urllib.parse import quote_from_bytes, unquote_to_bytes
 
 
 def stop(process):
@@ -29,7 +29,7 @@ def interrupted(signum, _frame):
 
 def run(root, binary, fixture):
     socket_path = root / "rex.sock"
-    endpoint = f"unix://{socket_path}"
+    endpoint = f"unix://{quote_from_bytes(os.fsencode(socket_path), safe='/')}"
     config = root / "init.lua"
     config.write_text("-- Empty smoke configuration.\n")
     (root / "bin").mkdir()
@@ -90,7 +90,10 @@ def run(root, binary, fixture):
                 or identity.get("tailscale", {}).get("state") != "disabled"
             ):
                 raise RuntimeError(f"Unexpected Rex fixture identity: {identity}")
-            print(f"Isolated Rex {identity['rex_version']} (API {identity['api_revision']}) at {endpoint}", flush=True)
+            print(
+                f"Isolated Rex {identity['rex_version']} (API {identity['api_revision']}) at unix://{socket_path}",
+                flush=True,
+            )
             process = subprocess.Popen(
                 fixture, env=env, stdin=subprocess.DEVNULL, start_new_session=True,
             )
