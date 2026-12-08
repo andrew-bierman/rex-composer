@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Install or update rex-composer: clone the plugin, build the sidecar, print the init.lua snippet.
+# Idempotent. Never edits init.lua (the README promises that); it prints the snippet instead.
+#   bash install.sh                  # latest v* tag, else the default branch
+#   REF=v0.1.0 bash install.sh       # a specific tag/branch/commit
+#   NO_BUILD=1 bash install.sh       # skip `mise install && mise run install`
+# Env: REPO_URL (GitHub repo), REF, REX_COMPOSER_DIR (default ~/.local/share/rex-plugins/rex-composer),
+#      PREFIX (binary goes to $PREFIX/bin, default ~/.local), NO_BUILD, REX_CONFIG_DIR (default ~/.config/rex).
+set -euo pipefail
+
+case "${1:-}" in
+  -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  "") ;;
+  *) echo "unknown argument: $1 (try --help)" >&2; exit 2 ;;
+esac
+
+REPO_URL="${REPO_URL:-https://github.com/andrew-bierman/rex-composer}"
+PLUGIN_DIR="${REX_COMPOSER_DIR:-$HOME/.local/share/rex-plugins/rex-composer}"
+CONFIG_DIR="${REX_CONFIG_DIR:-$HOME/.config/rex}"
+PREFIX="${PREFIX:-$HOME/.local}"
+
+command -v git >/dev/null || { echo "git is required" >&2; exit 1; }
+
+mkdir -p "$(dirname "$PLUGIN_DIR")"
+if [ -d "$PLUGIN_DIR/.git" ]; then
+  git -C "$PLUGIN_DIR" fetch -q --tags origin
+else
+  git clone -q "$REPO_URL" "$PLUGIN_DIR"
+fi
+
+REF="${REF:-$(git -C "$PLUGIN_DIR" -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname | head -n1)}"
+[ -n "$REF" ] || REF="$(git -C "$PLUGIN_DIR" symbolic-ref --short -q refs/remotes/origin/HEAD | sed 's#^origin/##')"
+# A branch name resolves to the remote tip so re-runs pick up new commits.
+if git -C "$PLUGIN_DIR" rev-parse -q --verify "refs/remotes/origin/$REF" >/dev/null; then
+  git -C "$PLUGIN_DIR" -c advice.detachedHead=false checkout -q --detach "origin/$REF"
+else
+  git -C "$PLUGIN_DIR" -c advice.detachedHead=false checkout -q "$REF"
+fi
+echo "==> installed rex-composer $REF ($(git -C "$PLUGIN_DIR" rev-parse --short HEAD)) in $PLUGIN_DIR"
+
+if [ "${NO_BUILD:-}" = 1 ]; then
+  echo "==> NO_BUILD=1: skipped the build. To build later:"
+  echo "    cd $PLUGIN_DIR && mise trust && mise install && mise run install"
+elif command -v mise >/dev/null; then
+  echo "==> building the sidecar (mise install && mise run install, PREFIX=$PREFIX)"
+  (cd "$PLUGIN_DIR" && mise trust -q && mise install && PREFIX="$PREFIX" mise run install)
+else
+  echo "==> mise not found on PATH; build the sidecar yourself (https://mise.jdx.dev):"
+  echo "    cd $PLUGIN_DIR && mise trust && mise install && mise run install"
+fi
+
+if [ "$PREFIX" != "$HOME/.local" ]; then
+  echo "==> note: PREFIX is not ~/.local, so the binary is $PREFIX/bin/rex-composer."
+  echo "    The plugin looks in ~/.local/bin; set bin = \"$PREFIX/bin/rex-composer\" in setup{} below."
+fi
+case ":$PATH:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) echo "warning: ~/.local/bin is not on PATH (the plugin finds its binary by full path, but 'rex-composer --version' needs it)" >&2 ;;
+esac
+
+case "$PLUGIN_DIR" in
+  "$HOME"/*) LUA_PATH_EXPR="os.getenv(\"HOME\") .. \"${PLUGIN_DIR#"$HOME"}/lua/rex_composer.lua\"" ;;
+  *) LUA_PATH_EXPR="\"$PLUGIN_DIR/lua/rex_composer.lua\"" ;;
+esac
+echo "==> add this to $CONFIG_DIR/init.lua (the installer does not edit it):"
+printf '\n    dofile(%s)\n      .setup{ key = "ctrl+alt+e" }   -- key is optional\n\n' "$LUA_PATH_EXPR"
+
+if command -v rex >/dev/null && [ "$CONFIG_DIR" = "$HOME/.config/rex" ]; then
+  echo "==> rex config check"
+  rex config check >/dev/null && echo "    ok."
+fi
+echo "Next: rex config reload"
