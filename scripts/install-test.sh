@@ -24,7 +24,8 @@ UNTAGGED=$(git -C "$SRC" rev-parse --short HEAD)
 
 CFG="$WORK/cfg"; PLUG="$WORK/home/plugins/rex-composer"
 mkdir -p "$CFG"; printf -- '-- user line\n' > "$CFG/init.lua"
-run() { HOME="$WORK/home" REX_CONFIG_DIR="$CFG" REX_COMPOSER_DIR="$PLUG" REPO_URL="$SRC" NO_BUILD=1 bash "$ROOT/install.sh" "$@"; }
+run() { HOME="$WORK/home" REX_CONFIG_DIR="$CFG" REX_COMPOSER_DIR="$PLUG" REPO_URL="$SRC" NO_BUILD="${NO_BUILD-1}" bash "$ROOT/install.sh" "$@"; }
+commit() { git -C "$SRC" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m "$1"; }
 
 bash -n "$ROOT/install.sh"
 run --help | grep -q 'NO_BUILD' || fail "--help missing"
@@ -49,5 +50,30 @@ rm "$CFG/init.lua"; run >/dev/null
 # Non-default PREFIX prints the bin note.
 OUT4=$(PREFIX="$WORK/p" run 2>&1)
 grep -q 'set bin = ' <<<"$OUT4" || fail "PREFIX note missing"
+
+# Upstream moves: a branch REF picks up a new commit; an unset REF moves to a newer v* tag.
+commit three
+THREE=$(git -C "$SRC" rev-parse HEAD)
+REF=main run >/dev/null 2>&1
+[ "$(git -C "$PLUG" rev-parse HEAD)" = "$THREE" ] || fail "branch REF re-run did not pick up new commit"
+commit four; git -C "$SRC" tag v0.0.2
+run >/dev/null 2>&1
+[ "$(git -C "$PLUG" describe --tags --exact-match)" = v0.0.2 ] || fail "unset REF did not move to the newest tag"
+
+# Build path with a stub mise: PREFIX is passed through and the build runs in the plugin dir.
+mkdir -p "$WORK/bin"
+cat > "$WORK/bin/mise" <<'STUB'
+#!/usr/bin/env bash
+echo "$* PREFIX=${PREFIX-} PWD=$PWD" >> "$MISE_LOG"
+STUB
+chmod +x "$WORK/bin/mise"
+MISE_LOG="$WORK/mise.log" PATH="$WORK/bin:$PATH" PREFIX="$WORK/p" NO_BUILD='' run >/dev/null 2>&1
+grep -q "^run install PREFIX=$WORK/p PWD=.*install-test.*/rex-composer$" "$WORK/mise.log" || fail "build did not run with PREFIX in plugin dir: $(cat "$WORK/mise.log")"
+grep -q '^install ' "$WORK/mise.log" || fail "mise install not run"
+
+# Piped execution (curl | bash): main() wrapping works, including --help.
+PIPED=$(HOME="$WORK/home" REX_CONFIG_DIR="$CFG" REX_COMPOSER_DIR="$PLUG" REPO_URL="$SRC" NO_BUILD=1 bash < "$ROOT/install.sh" 2>/dev/null)
+grep -q 'Next: rex config reload' <<<"$PIPED" || fail "piped run failed"
+bash -s -- --help < "$ROOT/install.sh" | grep -q 'NO_BUILD' || fail "piped --help failed"
 
 echo INSTALL_SH_OK
