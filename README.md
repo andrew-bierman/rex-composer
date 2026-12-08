@@ -22,6 +22,17 @@ You need:
 - Linux with Rex 1.0.1 (API 31), the version used for source-install verification. Check your Rex version with `rex version`.
 - Git and [mise](https://mise.jdx.dev), which installs the pinned Rust toolchain.
 
+One command clones the plugin into `~/.local/share/rex-plugins/rex-composer` (latest `v*` tag, else the default branch), builds and installs the sidecar when `mise` is on your `PATH`, and prints the `init.lua` snippet. It never edits `init.lua`.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/andrew-bierman/rex-composer/main/install.sh | bash
+```
+
+Or, from a clone: `bash install.sh`. Re-running it updates the checkout. Pin a version with `REF=v0.1.0 bash install.sh`. Skip the Rust build with `NO_BUILD=1 bash install.sh` (it then prints the build commands). Other overrides: `REX_COMPOSER_DIR`, `REPO_URL`, `PREFIX`. The `curl` one-liner has not been tested yet.
+
+<details>
+<summary>Manual install</summary>
+
 ```sh
 git clone https://github.com/andrew-bierman/rex-composer ~/.local/share/rex-plugins/rex-composer
 cd ~/.local/share/rex-plugins/rex-composer
@@ -32,9 +43,11 @@ mise run install        # builds a release binary, copies it to ~/.local/bin/rex
 
 `mise run install` copies the binary to `$PREFIX/bin`. `PREFIX` defaults to `~/.local`. The plugin looks for `~/.local/bin/rex-composer`. If you use another `PREFIX`, set `bin` below.
 
+</details>
+
 Run `rex-composer --version` to check the installed binary. Run `git rev-parse --short HEAD` in the clone to identify the Lua plugin and the source used for the build.
 
-Add this to your Rex `init.lua`. Nothing edits it for you.
+Add this to your Rex `init.lua`. Nothing edits it for you (the installer prints it).
 
 ```lua
 dofile(os.getenv("HOME") .. "/.local/share/rex-plugins/rex-composer/lua/rex_composer.lua")
