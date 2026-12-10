@@ -57,7 +57,9 @@ bracket. Smoke D only checks that a confirmation appears and can be declined.
   default mode they arrive as xterm `modifyOtherKeys` sequences that crossterm
   does not parse. The kitty keyboard protocol is supported and, once pushed,
   delivers Shift+Enter as `CSI 13;2u`, which crossterm reads correctly.
-- Mouse and focus events can reach a pane; the sidecar does not need them.
+- Mouse (SGR 1006 press, motion, release, wheel) and focus events reach a pane that asks for
+  them with DECSET 1000/1002/1006; verified with `rex api call block.event` in a throwaway
+  server. Rex also captures OSC 52 from a pane (`clipboard_read`).
 - The sidecar can focus the origin and close its own pane; exiting the process
   also closes the pane and focus falls back to the origin.
 - A split opened with `focus = false` leaves the composer without the keyboard,
@@ -86,8 +88,9 @@ bracket. Smoke D only checks that a confirmation appears and can be declined.
 - **Kitty keyboard flag `DISAMBIGUATE_ESCAPE_CODES` only.** Requesting
   more flags was considered, including event types; that only adds release events we would discard.
   Alt+Enter and Ctrl+J stay as fallbacks.
-- **No mouse capture**, so terminal selection and copy keep working. Nothing in
-  the editor needs a mouse.
+- **Mouse capture on by default** (`--no-mouse` / `mouse = false` turns it off) so click,
+  drag and word/line select work in the editor. The cost: terminal-native selection needs
+  Shift (Option on macOS) held.
 - **No config file.** The Lua `setup{}` passes flags. One place to configure.
 - **Own history file.** Prompts to agents are in no shell history or command
   ledger.

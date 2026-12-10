@@ -1,16 +1,20 @@
 //! Composer state and key handling. No terminal I/O here: everything goes
 //! through the `Rex` trait so the behaviour is unit-testable.
 
+use crate::clipboard::{Clipboard, NullClipboard};
 use crate::history::{self, Entry, History, Paths};
 use crate::rex::Rex;
 use crate::send::{self, ConfirmMode, Plan};
 use crate::target::{self, TargetInfo};
 use clap::ValueEnum;
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect};
+use ratatui::style::{Color, Style};
 use ratatui_textarea::{CursorMove, TextArea};
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum After {
@@ -62,11 +66,26 @@ pub struct App {
     /// Position while browsing with Up/Down, and the draft to restore.
     browse: Option<(usize, String)>,
     discard_armed: bool,
+    /// Where copy, cut and paste go. `main` installs the system clipboard.
+    pub clipboard: Box<dyn Clipboard>,
+    /// The editor's text area (inside the border) as drawn last frame.
+    pub editor_area: Cell<Rect>,
+    /// A left-button drag that started in the editor is in progress.
+    dragging: bool,
+    /// Time, cell and run length of the last left press, for double/triple click.
+    last_click: Option<(Instant, u16, u16, u8)>,
 }
+
+/// Rows and columns per mouse-wheel notch in the editor.
+const WHEEL_ROWS: i16 = 3;
+const MULTI_CLICK: Duration = Duration::from_millis(400);
 
 pub fn new_editor() -> TextArea<'static> {
     let mut ed = TextArea::default();
-    ed.set_cursor_line_style(ratatui::style::Style::default());
+    ed.set_cursor_line_style(Style::default());
+    ed.set_block(crate::ui::editor_block());
+    // Fixed fg and bg so the highlight reads on dark and light terminals alike.
+    ed.set_selection_style(Style::new().fg(Color::White).bg(Color::Indexed(25)));
     ed.set_placeholder_text("Type a command or prompt. Enter sends, Shift+Enter adds a line, Ctrl+R searches history.");
     ed
 }
@@ -84,6 +103,10 @@ impl App {
             cfg,
             browse: None,
             discard_armed: false,
+            clipboard: Box::new(NullClipboard),
+            editor_area: Cell::new(Rect::default()),
+            dragging: false,
+            last_click: None,
         }
     }
 
@@ -136,7 +159,13 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        let discard = matches!(key.code, KeyCode::Esc) || (ctrl && key.code == KeyCode::Char('c'));
+        let letter = match key.code {
+            KeyCode::Char(c) => Some(c.to_ascii_lowercase()),
+            _ => None,
+        };
+        // Ctrl+C copies when text is selected (or with Shift); otherwise it discards.
+        let copy = ctrl && letter == Some('c') && (shift || self.has_selection());
+        let discard = matches!(key.code, KeyCode::Esc) || (ctrl && letter == Some('c') && !copy);
         if !discard {
             self.discard_armed = false;
         }
@@ -150,6 +179,16 @@ impl App {
                     self.status = Some("Draft not empty: press Esc again to discard it".into());
                 }
             }
+            _ if copy => {
+                if !self.copy_selection() {
+                    self.status = Some("Nothing selected to copy".into());
+                }
+            }
+            KeyCode::Char('x' | 'X') if ctrl => {
+                self.cut_selection();
+            }
+            KeyCode::Char('v' | 'V') if ctrl => self.paste_clipboard(),
+            KeyCode::Char('a' | 'A') if alt || (ctrl && shift) => self.editor.select_all(),
             // Newline: shift+enter arrives as a kitty-protocol key; alt+enter and
             // ctrl+j are the fallbacks that every terminal can send.
             KeyCode::Enter if shift || alt => self.newline(),
@@ -166,10 +205,11 @@ impl App {
             KeyCode::Char('z' | 'Z') if (ctrl && shift) || alt => {
                 self.editor.redo();
             }
-            KeyCode::Up if !ctrl && !alt && self.editor.cursor().0 == 0 => self.browse_older(),
+            KeyCode::Up if !ctrl && !alt && !shift && self.editor.cursor().0 == 0 => self.browse_older(),
             KeyCode::Down
                 if !ctrl
                     && !alt
+                    && !shift
                     && self.browse.is_some()
                     && self.editor.cursor().0 + 1 == self.editor.lines().len() =>
             {
@@ -178,6 +218,142 @@ impl App {
             _ => {
                 self.editor.input(key);
             }
+        }
+    }
+
+    // ---- selection and clipboard ------------------------------------------
+
+    fn has_selection(&self) -> bool {
+        self.editor.selection_range().is_some_and(|(a, b)| a != b)
+    }
+
+    /// Copy the selection to the system clipboard. Returns false when nothing
+    /// is selected. The editor drops the selection after a copy.
+    fn copy_selection(&mut self) -> bool {
+        if !self.has_selection() {
+            return false;
+        }
+        self.editor.copy();
+        let text = self.editor.yank_text();
+        self.clipboard.write(&text);
+        self.status = Some(format!("Copied {} characters", text.chars().count()));
+        true
+    }
+
+    fn cut_selection(&mut self) -> bool {
+        if !self.has_selection() {
+            return false;
+        }
+        self.editor.cut();
+        let text = self.editor.yank_text();
+        self.clipboard.write(&text);
+        self.status = Some(format!("Cut {} characters", text.chars().count()));
+        true
+    }
+
+    /// System clipboard when a helper can read it, else the editor's own yank buffer.
+    fn paste_clipboard(&mut self) {
+        let text = self.clipboard.read().filter(|t| !t.is_empty()).unwrap_or_else(|| self.editor.yank_text());
+        if text.is_empty() {
+            self.status = Some("Clipboard is empty".into());
+        } else {
+            self.on_paste(&text);
+        }
+    }
+
+    // ---- mouse -------------------------------------------------------------
+
+    pub fn on_mouse(&mut self, m: MouseEvent) {
+        match self.mode {
+            Mode::Compose => self.compose_mouse(m),
+            Mode::Search(_) => match m.kind {
+                MouseEventKind::ScrollUp => self.move_selection(-1),
+                MouseEventKind::ScrollDown => self.move_selection(1),
+                _ => {}
+            },
+            // Clicks must never change the draft while a confirmation is up.
+            Mode::Confirm(_) | Mode::EnterRetry(_) => {}
+        }
+    }
+
+    /// The text position under a screen cell, clamped into the editor so a
+    /// drag past an edge still extends the selection.
+    fn data_at(&self, col: u16, row: u16) -> (u16, u16) {
+        let a = self.editor_area.get();
+        // max(a.x) keeps min <= max: clamp panics otherwise, and a resize can leave a zero-size area mid-drag.
+        let x = col.clamp(a.x, a.right().saturating_sub(1).max(a.x));
+        let y = row.clamp(a.y, a.bottom().saturating_sub(1).max(a.y));
+        let (top, left) = self.editor.scroll_offset();
+        let d = self.editor.screen_to_data(usize::from(y - a.y + top), usize::from(x - a.x + left));
+        (d.0 as u16, d.1 as u16)
+    }
+
+    fn jump(&mut self, (row, col): (u16, u16)) {
+        self.editor.move_cursor(CursorMove::Jump(row, col));
+    }
+
+    /// Select `from..to` on one row, leaving the cursor at `to`.
+    fn select_span(&mut self, row: u16, from: u16, to: u16) {
+        self.editor.cancel_selection();
+        self.jump((row, from));
+        self.editor.start_selection();
+        self.jump((row, to));
+    }
+
+    fn compose_mouse(&mut self, m: MouseEvent) {
+        let area = self.editor_area.get();
+        let inside = area.contains(Position::new(m.column, m.row));
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) if inside => {
+                let pos = self.data_at(m.column, m.row);
+                let now = Instant::now();
+                let run = match self.last_click {
+                    Some((t, c, r, n)) if n < 3 && c == m.column && r == m.row && now - t <= MULTI_CLICK => n + 1,
+                    _ => 1,
+                };
+                self.last_click = Some((now, m.column, m.row, run));
+                self.dragging = false;
+                let line: Vec<char> = self.editor.lines()[usize::from(pos.0)].chars().collect();
+                let len = line.len() as u16;
+                match run {
+                    1 if m.modifiers.contains(KeyModifiers::SHIFT) => {
+                        if !self.editor.is_selecting() {
+                            self.editor.start_selection();
+                        }
+                        self.jump(pos);
+                        self.dragging = true;
+                    }
+                    1 => {
+                        self.editor.cancel_selection();
+                        self.jump(pos);
+                        self.editor.start_selection();
+                        self.dragging = true;
+                    }
+                    2 if len > 0 => {
+                        let i = usize::from(pos.1).min(line.len() - 1);
+                        let class = |c: char| (c.is_alphanumeric() || c == '_', c.is_whitespace());
+                        let k = class(line[i]);
+                        let start = line[..i].iter().rposition(|&c| class(c) != k).map_or(0, |p| p + 1);
+                        let end = line[i..].iter().position(|&c| class(c) != k).map_or(line.len(), |p| i + p);
+                        self.select_span(pos.0, start as u16, end as u16);
+                    }
+                    2 => {}
+                    _ => self.select_span(pos.0, 0, len),
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
+                let pos = self.data_at(m.column, m.row);
+                self.jump(pos);
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.dragging => {
+                self.dragging = false;
+                if !self.has_selection() {
+                    self.editor.cancel_selection();
+                }
+            }
+            MouseEventKind::ScrollUp if inside => self.editor.scroll((-WHEEL_ROWS, 0)),
+            MouseEventKind::ScrollDown if inside => self.editor.scroll((WHEEL_ROWS, 0)),
+            _ => {}
         }
     }
 
@@ -1150,5 +1326,341 @@ mod tests {
         assert_eq!(a.text(), "second");
         a.on_key(key(KeyCode::Down, NONE), &rex);
         assert_eq!(a.text(), "draft");
+    }
+
+    // ---- mouse, selection, clipboard ----------------------------------------
+
+    use std::rc::Rc;
+
+    /// Records writes and serves `read`, standing in for the system clipboard.
+    struct Clip {
+        written: Rc<RefCell<Vec<String>>>,
+        content: Option<String>,
+    }
+    impl Clipboard for Clip {
+        fn write(&self, text: &str) {
+            self.written.borrow_mut().push(text.to_string());
+        }
+        fn read(&self) -> Option<String> {
+            self.content.clone()
+        }
+    }
+
+    /// An app with a two-line draft, the editor drawn at (1,1) 40x10, and a recording clipboard.
+    fn mouse_app(read: Option<&str>) -> (App, Rc<RefCell<Vec<String>>>, tempfile::TempDir) {
+        let (mut a, d) = app(After::Stay);
+        let written = Rc::new(RefCell::new(vec![]));
+        a.clipboard = Box::new(Clip { written: written.clone(), content: read.map(str::to_string) });
+        a.editor_area.set(Rect::new(1, 1, 40, 10));
+        a.on_paste("hello world\nsecond line");
+        (a, written, d)
+    }
+
+    fn mouse(kind: MouseEventKind, col: u16, row: u16) -> MouseEvent {
+        MouseEvent { kind, column: col, row, modifiers: KeyModifiers::NONE }
+    }
+    const LEFT: MouseButton = MouseButton::Left;
+    /// Screen cell of text position (row, col) given the editor area above.
+    fn at(row: u16, col: u16) -> (u16, u16) {
+        (col + 1, row + 1)
+    }
+    fn click(a: &mut App, (col, row): (u16, u16)) {
+        a.on_mouse(mouse(MouseEventKind::Down(LEFT), col, row));
+        a.on_mouse(mouse(MouseEventKind::Up(LEFT), col, row));
+    }
+    fn selected(a: &mut App) -> String {
+        let (s, _) = (a.editor.selection_range(), ());
+        let Some(((r0, c0), (r1, c1))) = s else { return String::new() };
+        let lines = a.editor.lines();
+        if r0 == r1 {
+            return lines[r0].chars().skip(c0).take(c1 - c0).collect();
+        }
+        let mut out: Vec<String> = vec![lines[r0].chars().skip(c0).collect()];
+        out.extend(lines[r0 + 1..r1].iter().cloned());
+        out.push(lines[r1].chars().take(c1).collect());
+        out.join("\n")
+    }
+
+    #[test]
+    fn click_places_the_cursor() {
+        let (mut a, _w, _d) = mouse_app(None);
+        click(&mut a, at(0, 6));
+        assert_eq!(a.editor.cursor(), (0, 6));
+        assert!(!a.editor.is_selecting(), "a plain click leaves no selection");
+        click(&mut a, at(1, 3));
+        assert_eq!(a.editor.cursor(), (1, 3));
+    }
+
+    #[test]
+    fn click_past_the_end_of_text_lands_at_the_end() {
+        let (mut a, _w, _d) = mouse_app(None);
+        click(&mut a, at(0, 30));
+        assert_eq!(a.editor.cursor(), (0, 11));
+        click(&mut a, at(8, 0)); // below the last line
+        assert_eq!(a.editor.cursor().0, 1);
+    }
+
+    #[test]
+    fn clicks_outside_the_editor_are_ignored() {
+        let (mut a, _w, _d) = mouse_app(None);
+        click(&mut a, at(0, 2));
+        click(&mut a, (5, 0)); // header row
+        click(&mut a, (5, 11)); // footer row, below the area
+        assert_eq!(a.editor.cursor(), (0, 2));
+        assert_eq!(a.text(), "hello world\nsecond line");
+    }
+
+    #[test]
+    fn drag_selects_and_copy_reaches_the_clipboard() {
+        let (mut a, written, _d) = mouse_app(None);
+        let (c0, r0) = at(0, 0);
+        let (c1, r1) = at(0, 5);
+        a.on_mouse(mouse(MouseEventKind::Down(LEFT), c0, r0));
+        a.on_mouse(mouse(MouseEventKind::Drag(LEFT), c1, r1));
+        a.on_mouse(mouse(MouseEventKind::Up(LEFT), c1, r1));
+        assert_eq!(a.editor.selection_range(), Some(((0, 0), (0, 5))));
+        a.on_key(key(KeyCode::Char('C'), KeyModifiers::CONTROL | KeyModifiers::SHIFT), &Mock::new(BASH, true));
+        assert_eq!(*written.borrow(), ["hello"]);
+        assert_eq!(a.text(), "hello world\nsecond line", "copy leaves the text alone");
+    }
+
+    #[test]
+    fn dragging_across_lines_and_past_the_edge_selects_through() {
+        let (mut a, _w, _d) = mouse_app(None);
+        let (c0, r0) = at(0, 6);
+        a.on_mouse(mouse(MouseEventKind::Down(LEFT), c0, r0));
+        a.on_mouse(mouse(MouseEventKind::Drag(LEFT), 200, 200)); // far outside: clamps to the last cell
+        assert_eq!(selected(&mut a), "world\nsecond line");
+    }
+
+    #[test]
+    fn shift_click_extends_the_selection() {
+        let (mut a, _w, _d) = mouse_app(None);
+        click(&mut a, at(0, 2));
+        let (c, r) = at(0, 7);
+        a.on_mouse(MouseEvent { kind: MouseEventKind::Down(LEFT), column: c, row: r, modifiers: KeyModifiers::SHIFT });
+        assert_eq!(a.editor.selection_range(), Some(((0, 2), (0, 7))));
+    }
+
+    #[test]
+    fn double_click_selects_a_word_and_triple_click_the_line() {
+        let (mut a, _w, _d) = mouse_app(None);
+        let (c, r) = at(0, 8); // inside "world"
+        a.on_mouse(mouse(MouseEventKind::Down(LEFT), c, r));
+        a.on_mouse(mouse(MouseEventKind::Up(LEFT), c, r));
+        a.on_mouse(mouse(MouseEventKind::Down(LEFT), c, r));
+        assert_eq!(selected(&mut a), "world");
+        a.on_mouse(mouse(MouseEventKind::Up(LEFT), c, r));
+        a.on_mouse(mouse(MouseEventKind::Down(LEFT), c, r));
+        assert_eq!(selected(&mut a), "hello world");
+    }
+
+    #[test]
+    fn clicks_at_different_cells_are_not_a_double_click() {
+        let (mut a, _w, _d) = mouse_app(None);
+        click(&mut a, at(0, 2));
+        click(&mut a, at(0, 8));
+        assert!(!a.has_selection());
+        assert_eq!(a.editor.cursor(), (0, 8));
+    }
+
+    #[test]
+    fn shift_arrows_select_and_typing_replaces_the_selection() {
+        let (mut a, _w, _d) = mouse_app(None);
+        let rex = Mock::new(BASH, true);
+        a.on_key(key(KeyCode::Up, NONE), &rex); // history is empty: stays put
+        a.status = None;
+        click(&mut a, at(0, 0));
+        for _ in 0..5 {
+            a.on_key(key(KeyCode::Right, KeyModifiers::SHIFT), &rex);
+        }
+        assert_eq!(selected(&mut a), "hello");
+        a.on_key(key(KeyCode::Char('J'), KeyModifiers::SHIFT), &rex);
+        assert_eq!(a.text(), "J world\nsecond line");
+    }
+
+    #[test]
+    fn shift_up_at_the_first_line_selects_instead_of_browsing_history() {
+        let (mut a, _w, _d) = mouse_app(None);
+        let rex = Mock::new(BASH, true);
+        click(&mut a, at(0, 4));
+        a.on_key(key(KeyCode::Up, KeyModifiers::SHIFT), &rex);
+        assert!(a.status.is_none(), "{:?}", a.status);
+        assert_eq!(a.text(), "hello world\nsecond line");
+    }
+
+    #[test]
+    fn shift_home_and_end_select_to_the_line_edges() {
+        let (mut a, _w, _d) = mouse_app(None);
+        let rex = Mock::new(BASH, true);
+        click(&mut a, at(0, 5));
+        a.on_key(key(KeyCode::End, KeyModifiers::SHIFT), &rex);
+        assert_eq!(selected(&mut a), " world");
+        click(&mut a, at(0, 5));
+        a.on_key(key(KeyCode::Home, KeyModifiers::SHIFT), &rex);
+        assert_eq!(selected(&mut a), "hello");
+    }
+
+    #[test]
+    fn ctrl_shift_right_selects_a_word() {
+        let (mut a, _w, _d) = mouse_app(None);
+        let rex = Mock::new(BASH, true);
+        click(&mut a, at(0, 0));
+        a.on_key(key(KeyCode::Right, KeyModifiers::CONTROL | KeyModifiers::SHIFT), &rex);
+        let s = selected(&mut a);
+        assert!(s.starts_with("hello") && !s.contains("world"), "{s:?}");
+    }
+
+    #[test]
+    fn backspace_deletes_the_selection() {
+        let (mut a, _w, _d) = mouse_app(None);
+        let rex = Mock::new(BASH, true);
+        click(&mut a, at(0, 0));
+        for _ in 0..6 {
+            a.on_key(key(KeyCode::Right, KeyModifiers::SHIFT), &rex);
+        }
+        a.on_key(key(KeyCode::Backspace, NONE), &rex);
+        assert_eq!(a.text(), "world\nsecond line");
+    }
+
+    #[test]
+    fn select_all_then_cut_empties_the_draft_and_fills_the_clipboard() {
+        let (mut a, written, _d) = mouse_app(None);
+        let rex = Mock::new(BASH, true);
+        a.on_key(key(KeyCode::Char('a'), KeyModifiers::ALT), &rex);
+        a.on_key(key(KeyCode::Char('X'), KeyModifiers::CONTROL | KeyModifiers::SHIFT), &rex);
+        assert_eq!(a.text(), "");
+        assert_eq!(*written.borrow(), ["hello world\nsecond line"]);
+    }
+
+    #[test]
+    fn plain_ctrl_x_cuts_and_ctrl_a_still_goes_to_line_start() {
+        let (mut a, written, _d) = mouse_app(None);
+        let rex = Mock::new(BASH, true);
+        a.on_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL), &rex);
+        assert_eq!(a.editor.cursor(), (1, 0), "ctrl+a is not select-all");
+        assert!(!a.has_selection());
+        click(&mut a, at(0, 0));
+        a.on_key(key(KeyCode::End, KeyModifiers::SHIFT), &rex);
+        a.on_key(key(KeyCode::Char('x'), KeyModifiers::CONTROL), &rex);
+        assert_eq!(a.text(), "\nsecond line");
+        assert_eq!(*written.borrow(), ["hello world"]);
+    }
+
+    #[test]
+    fn ctrl_c_copies_a_selection_but_still_discards_without_one() {
+        let (mut a, written, _d) = mouse_app(None);
+        let rex = Mock::new(BASH, true);
+        click(&mut a, at(0, 0));
+        a.on_key(key(KeyCode::End, KeyModifiers::SHIFT), &rex);
+        a.on_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &rex);
+        assert_eq!(*written.borrow(), ["hello world"]);
+        assert!(!a.quit);
+        assert!(!a.discard_armed, "copying is not the first half of a discard");
+        a.on_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &rex);
+        assert!(a.discard_armed, "no selection: the documented discard behavior");
+        a.on_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &rex);
+        assert!(a.quit);
+    }
+
+    #[test]
+    fn copy_with_nothing_selected_does_not_touch_the_clipboard() {
+        let (mut a, written, _d) = mouse_app(None);
+        a.on_key(key(KeyCode::Char('C'), KeyModifiers::CONTROL | KeyModifiers::SHIFT), &Mock::new(BASH, true));
+        assert!(written.borrow().is_empty());
+        assert!(!a.quit);
+    }
+
+    #[test]
+    fn ctrl_v_pastes_the_system_clipboard_over_the_selection() {
+        let (mut a, _w, _d) = mouse_app(Some("SYS"));
+        let rex = Mock::new(BASH, true);
+        click(&mut a, at(0, 0));
+        for _ in 0..5 {
+            a.on_key(key(KeyCode::Right, KeyModifiers::SHIFT), &rex);
+        }
+        a.on_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL), &rex);
+        assert_eq!(a.text(), "SYS world\nsecond line");
+    }
+
+    #[test]
+    fn ctrl_v_falls_back_to_the_internal_buffer_when_no_helper_reads() {
+        let (mut a, _w, _d) = mouse_app(None);
+        let rex = Mock::new(BASH, true);
+        a.on_key(key(KeyCode::Char('a'), KeyModifiers::ALT), &rex);
+        a.on_key(key(KeyCode::Char('x'), KeyModifiers::CONTROL), &rex);
+        a.on_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL), &rex);
+        assert_eq!(a.text(), "hello world\nsecond line");
+    }
+
+    #[test]
+    fn terminal_paste_event_still_inserts_text() {
+        let (mut a, _w, _d) = mouse_app(Some("ignored"));
+        a.on_paste("X\r\nY");
+        assert_eq!(a.text(), "hello world\nsecond lineX\nY");
+    }
+
+    #[test]
+    fn mouse_does_nothing_while_confirming_a_send() {
+        let (mut a, _w, _d) = mouse_app(None);
+        let rex = Mock::new(SLEEP, true); // unknown program: asks first
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert!(matches!(a.mode, Mode::Confirm(_)));
+        let before = (a.text(), a.editor.cursor());
+        click(&mut a, at(0, 3));
+        a.on_mouse(mouse(MouseEventKind::Down(LEFT), 3, 3));
+        a.on_mouse(mouse(MouseEventKind::Drag(LEFT), 9, 3));
+        a.on_mouse(mouse(MouseEventKind::ScrollDown, 3, 3));
+        assert!(matches!(a.mode, Mode::Confirm(_)));
+        assert_eq!((a.text(), a.editor.cursor()), before);
+        assert!(!a.has_selection());
+        assert!(rex.calls().is_empty());
+    }
+
+    #[test]
+    fn mouse_wheel_moves_the_history_selection_in_search() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let own = dir.path().join("history.jsonl");
+        for t in ["one", "two", "three"] {
+            history::append_own(&own, t, None).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut a = app_in(&dir, After::Stay);
+        a.on_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL), &Mock::new(BASH, true));
+        let sel = |a: &App| match &a.mode {
+            Mode::Search(s) => (s.selected, s.results.len()),
+            _ => panic!("not searching"),
+        };
+        assert_eq!(sel(&a), (0, 3));
+        a.on_mouse(mouse(MouseEventKind::ScrollDown, 5, 5));
+        a.on_mouse(mouse(MouseEventKind::ScrollDown, 5, 5));
+        a.on_mouse(mouse(MouseEventKind::ScrollDown, 5, 5));
+        assert_eq!(sel(&a), (2, 3), "stops at the last result");
+        a.on_mouse(mouse(MouseEventKind::ScrollUp, 5, 5));
+        assert_eq!(sel(&a), (1, 3));
+        assert!(a.text().is_empty(), "wheel in search never edits the draft");
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_the_editor() {
+        let (mut a, _w, _d) = mouse_app(None);
+        a.on_paste(&(0..40).map(|i| format!("\nline {i}")).collect::<String>());
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(50, 14)).unwrap();
+        t.draw(|f| crate::ui::draw(f, &a)).unwrap();
+        let top = a.editor.scroll_offset().0;
+        assert!(top > 0, "the cursor at the end scrolled the view");
+        let (c, r) = (a.editor_area.get().x + 2, a.editor_area.get().y + 1);
+        a.on_mouse(mouse(MouseEventKind::ScrollUp, c, r));
+        assert_eq!(a.editor.scroll_offset().0, top - WHEEL_ROWS as u16);
+        assert!(a.text().starts_with("hello world"), "scrolling never edits");
+    }
+
+    #[test]
+    fn drag_after_the_editor_area_shrinks_to_nothing_does_not_panic() {
+        let (mut a, _w, _d) = mouse_app(None);
+        a.on_mouse(mouse(MouseEventKind::Down(LEFT), 3, 2));
+        a.editor_area.set(Rect::new(5, 5, 0, 0)); // pane resized away mid-drag
+        a.on_mouse(mouse(MouseEventKind::Drag(LEFT), 9, 9));
+        a.on_mouse(mouse(MouseEventKind::Up(LEFT), 9, 9));
     }
 }

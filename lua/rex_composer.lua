@@ -26,6 +26,7 @@ local defaults = {
   ledger_dir = nil,
   history_file = nil,
   no_history = false,       -- true: never write the composer's own history
+  mouse = true,             -- false: leave mouse capture off (terminal-native selection)
   editor = "auto",          -- "auto", "builtin", "edit", "msedit", "micro", "fresh", or custom command
 }
 
@@ -85,6 +86,7 @@ function M.command(o, ctx)
   for _, a in ipairs(o.agents) do cmd[#cmd + 1] = "--agent"; cmd[#cmd + 1] = a end
   if o.ledger_dir and o.ledger_dir ~= "" then cmd[#cmd + 1] = "--ledger-dir"; cmd[#cmd + 1] = expand_home(o.ledger_dir) end
   if o.no_history then cmd[#cmd + 1] = "--no-history" end
+  if o.mouse == false then cmd[#cmd + 1] = "--no-mouse" end
   if o.history_file and o.history_file ~= "" then cmd[#cmd + 1] = "--history-file"; cmd[#cmd + 1] = expand_home(o.history_file) end
   if o.editor and o.editor ~= "" then
     local ed = expand_home(o.editor)

@@ -279,11 +279,7 @@ impl History {
                 .collect()
         };
         let bonus = |e: &Entry| if same_cwd(e) { 40u32 } else { 0 };
-        scored.sort_by(|a, b| {
-            b.0.saturating_add(bonus(b.2))
-                .cmp(&a.0.saturating_add(bonus(a.2)))
-                .then(a.1.cmp(&b.1))
-        });
+        scored.sort_by(|a, b| b.0.saturating_add(bonus(b.2)).cmp(&a.0.saturating_add(bonus(a.2))).then(a.1.cmp(&b.1)));
         scored.into_iter().map(|(_, _, e)| e).collect()
     }
 }

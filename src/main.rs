@@ -2,6 +2,7 @@
 //! See README.md and docs/DESIGN.md.
 
 mod app;
+mod clipboard;
 mod editor;
 mod history;
 mod ledger;
@@ -14,8 +15,8 @@ use anyhow::Result;
 use app::{After, App, Config};
 use clap::Parser;
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use history::Paths;
@@ -70,6 +71,9 @@ struct Args {
     /// Do not read shell history files at all.
     #[arg(long)]
     no_shell_history: bool,
+    /// Leave mouse capture off, so the terminal's own selection and copy work.
+    #[arg(long)]
+    no_mouse: bool,
     /// Editor mode: "auto", "builtin", "edit", "msedit", "micro", "fresh", or a custom command.
     #[arg(long, default_value = "auto")]
     editor: String,
@@ -163,7 +167,8 @@ fn main() -> Result<()> {
     // Mark history stale when the ledger or our own file changes.
     let _watcher = watch(&app);
 
-    run(&mut app, &rex, &rx, &poller_handle)
+    app.clipboard = Box::new(clipboard::SystemClipboard);
+    run(&mut app, &rex, &rx, &poller_handle, !args.no_mouse)
 }
 
 /// Refuse to start. The split closes as soon as we exit, so keep the message
@@ -201,7 +206,7 @@ fn restore_extras() {
     if ENHANCED.swap(false, Ordering::SeqCst) {
         let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
     }
-    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
 }
 
 /// Owns the terminal modes. Dropping it restores raw mode, the alternate
@@ -237,6 +242,7 @@ fn run(
     rex: &dyn Rex,
     rx: &mpsc::Receiver<Result<TargetInfo, String>>,
     poller: &JoinHandle<()>,
+    mouse: bool,
 ) -> Result<()> {
     // SIGTERM and SIGHUP (pane closed, process killed) end the loop normally so
     // the guard can restore the terminal. SIGKILL cannot be handled.
@@ -246,6 +252,9 @@ fn run(
     }
     let (_guard, mut terminal) = TerminalGuard::enter();
     execute!(std::io::stdout(), EnableBracketedPaste)?;
+    if mouse {
+        execute!(std::io::stdout(), EnableMouseCapture)?;
+    }
     // UNTESTED on a real GUI keyboard: asks for the kitty keyboard protocol so
     // Shift+Enter is distinguishable from Enter. Rex answered the query during
     // prototyping; Alt+Enter and Ctrl+J remain as fallbacks.
@@ -260,6 +269,7 @@ fn run(
             match event::read()? {
                 Event::Key(k) => app.on_key(k, rex),
                 Event::Paste(s) => app.on_paste(&s),
+                Event::Mouse(m) => app.on_mouse(m),
                 _ => {}
             }
         }
