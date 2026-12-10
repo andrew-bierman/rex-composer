@@ -28,6 +28,53 @@ local defaults = {
   no_history = false,       -- true: never write the composer's own history
 }
 
+local function expand_home(path, home)
+  if type(path) ~= "string" then return path end
+  home = home or (os.getenv and os.getenv("HOME"))
+  if home and path:sub(1, 2) == "~/" then return home .. path:sub(2) end
+  return path
+end
+
+local function default_exists(path)
+  local f = io.open(path, "rb")
+  if f then
+    f:close()
+    return true
+  end
+  return false
+end
+
+-- Resolve a bare binary name (e.g. "rex-composer") under minimal launchd/systemd
+-- PATH (/usr/bin:/bin). Checks PATH first, then standard user/package bin dirs.
+function M.resolve_binary(bin, env)
+  if type(bin) ~= "string" or bin == "" then return bin end
+  env = env or {}
+  local home = env.home
+  if home == nil then home = os.getenv and os.getenv("HOME") end
+  local expanded = expand_home(bin, home)
+  if expanded:find("/", 1, true) then return expanded end
+
+  local exists = env.exists or default_exists
+  local path_env = env.path
+  if path_env == nil then path_env = (os.getenv and os.getenv("PATH")) or "" end
+  for dir in path_env:gmatch("[^:]+") do
+    local candidate = dir .. "/" .. expanded
+    if exists(candidate) then return candidate end
+  end
+
+  local fallbacks = {}
+  if home and home ~= "" then
+    fallbacks[#fallbacks + 1] = home .. "/.local/bin/" .. expanded
+    fallbacks[#fallbacks + 1] = home .. "/.cargo/bin/" .. expanded
+  end
+  fallbacks[#fallbacks + 1] = "/opt/homebrew/bin/" .. expanded
+  fallbacks[#fallbacks + 1] = "/usr/local/bin/" .. expanded
+  for _, candidate in ipairs(fallbacks) do
+    if exists(candidate) then return candidate end
+  end
+  return expanded
+end
+
 -- Command line for the sidecar. Pure, so it can be checked without a server.
 function M.command(o, ctx)
   local cmd = { o.bin, "--target", ctx.block_id, "--session", ctx.session_id,
@@ -35,9 +82,9 @@ function M.command(o, ctx)
     "--enter-delay-ms", tostring(o.enter_delay_ms) }
   if not o.enter then cmd[#cmd + 1] = "--no-enter" end
   for _, a in ipairs(o.agents) do cmd[#cmd + 1] = "--agent"; cmd[#cmd + 1] = a end
-  if o.ledger_dir then cmd[#cmd + 1] = "--ledger-dir"; cmd[#cmd + 1] = o.ledger_dir end
+  if o.ledger_dir then cmd[#cmd + 1] = "--ledger-dir"; cmd[#cmd + 1] = expand_home(o.ledger_dir) end
   if o.no_history then cmd[#cmd + 1] = "--no-history" end
-  if o.history_file then cmd[#cmd + 1] = "--history-file"; cmd[#cmd + 1] = o.history_file end
+  if o.history_file then cmd[#cmd + 1] = "--history-file"; cmd[#cmd + 1] = expand_home(o.history_file) end
   return cmd
 end
 
@@ -45,10 +92,7 @@ function M.setup(opts)
   local o = {}
   for k, v in pairs(defaults) do o[k] = v end
   for k, v in pairs(opts or {}) do o[k] = v end
-  if not o.bin then
-    local home = os.getenv and os.getenv("HOME")
-    o.bin = home and (home .. "/.local/bin/rex-composer") or "rex-composer"
-  end
+  o.bin = M.resolve_binary(o.bin or "rex-composer")
 
   rex.action{ -- customize/actions.md, "Defining an Action"
     name = o.action,
