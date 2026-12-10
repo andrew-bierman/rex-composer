@@ -82,9 +82,9 @@ function M.command(o, ctx)
     "--enter-delay-ms", tostring(o.enter_delay_ms) }
   if not o.enter then cmd[#cmd + 1] = "--no-enter" end
   for _, a in ipairs(o.agents) do cmd[#cmd + 1] = "--agent"; cmd[#cmd + 1] = a end
-  if o.ledger_dir then cmd[#cmd + 1] = "--ledger-dir"; cmd[#cmd + 1] = expand_home(o.ledger_dir) end
+  if o.ledger_dir and o.ledger_dir ~= "" then cmd[#cmd + 1] = "--ledger-dir"; cmd[#cmd + 1] = expand_home(o.ledger_dir) end
   if o.no_history then cmd[#cmd + 1] = "--no-history" end
-  if o.history_file then cmd[#cmd + 1] = "--history-file"; cmd[#cmd + 1] = expand_home(o.history_file) end
+  if o.history_file and o.history_file ~= "" then cmd[#cmd + 1] = "--history-file"; cmd[#cmd + 1] = expand_home(o.history_file) end
   return cmd
 end
 
@@ -126,6 +126,13 @@ function M.setup(opts)
       local run_opts = {}
       for k, v in pairs(o) do run_opts[k] = v end
       run_opts.after = args.after or o.after
+      if run_opts.after ~= "close" and run_opts.after ~= "stay" then
+        error("composer_open: invalid after=" .. tostring(run_opts.after) .. " (expected 'close' or 'stay')", 0)
+      end
+      local ratio = args.ratio or o.ratio
+      if type(ratio) ~= "number" or ratio <= 0 or ratio >= 1 then
+        error("composer_open: ratio must be between 0 and 1, got " .. tostring(ratio), 0)
+      end
 
       -- Fail with a readable message instead of a split that closes at once.
       -- rex.exec: reference/lua.md. Bounded well under the 30 s action limit.
@@ -142,7 +149,7 @@ function M.setup(opts)
         anchor_id = ctx.block_id,
         direction = "vertical", -- one above the other
         side = "after",         -- composer goes below the origin
-        ratio = args.ratio or o.ratio,
+        ratio = ratio,
         focus = true,
         layout = rex.layout.block{ -- reference/lua.md, "rex.layout"
           flavor = TERMINAL,

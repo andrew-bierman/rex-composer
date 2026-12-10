@@ -278,8 +278,12 @@ impl History {
                 .filter_map(|(i, e)| pat.score(Utf32Str::new(&e.text, &mut buf), &mut matcher).map(|s| (s, i, e)))
                 .collect()
         };
-        let bonus = |e: &Entry| if same_cwd(e) { 40 } else { 0 };
-        scored.sort_by(|a, b| (b.0 + bonus(b.2)).cmp(&(a.0 + bonus(a.2))).then(a.1.cmp(&b.1)));
+        let bonus = |e: &Entry| if same_cwd(e) { 40u32 } else { 0 };
+        scored.sort_by(|a, b| {
+            b.0.saturating_add(bonus(b.2))
+                .cmp(&a.0.saturating_add(bonus(a.2)))
+                .then(a.1.cmp(&b.1))
+        });
         scored.into_iter().map(|(_, _, e)| e).collect()
     }
 }
@@ -422,5 +426,21 @@ mod tests {
         let custom_xdg = xdg_data_home_with(Some(OsStr::new("/xdg/data")), home, Some(mac_app_support));
         assert_eq!(custom_xdg, PathBuf::from("/xdg/data"));
         assert_eq!(default_ledger_dir_with(None, &custom_xdg), PathBuf::from("/xdg/data/rex-ledger"));
+    }
+
+    #[test]
+    fn load_tolerates_corrupt_own_history_non_utf8_shell_and_spaced_quoted_paths() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let weird = dir.path().join("dir with 'spaces' & \"quotes\"");
+        std::fs::create_dir_all(&weird).unwrap();
+        let own = weird.join("history.jsonl");
+        let zsh = weird.join(".zsh_history");
+        std::fs::write(&own, "not json\n{\"v\":1,\"ts\":10.0,\"text\":\"ok-own\",\"cwd\":null}\n").unwrap();
+        std::fs::write(&zsh, b": 20:0;echo \xff\xfe\n: 30:0;echo valid-zsh\n").unwrap();
+        let paths = Paths { own, ledger_dir: weird.join("missing-ledger"), shell_files: vec![zsh] };
+        let h = History::load(&paths);
+        assert!(h.entries.iter().any(|e| e.text == "ok-own"));
+        assert!(h.entries.iter().any(|e| e.text == "echo valid-zsh"));
+        assert!(!h.search("valid-zsh", Some(&weird.to_string_lossy())).is_empty());
     }
 }

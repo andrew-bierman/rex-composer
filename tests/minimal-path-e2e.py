@@ -50,11 +50,24 @@ def run_test(repo_root: Path, rex_bin: str, sidecar_bin: Path):
         os.symlink(sidecar_bin, local_bin / "rex-composer")
         os.symlink(rex_bin, local_bin / "rex")
 
+        weird_dir = root / "non git 'dir' with \"quotes\""
+        weird_cmds = weird_dir / "ledger/commands"
+        weird_cmds.mkdir(parents=True)
+        (weird_cmds / "2026-12-10.jsonl").write_text(
+            "not-json\n{\"v\":99,\"cmd\":\"future\"}\n"
+            + json.dumps({"v": 1, "kind": "command", "ts": 1796874000000, "cmd": "echo from-corrupt-ledger", "cwd": str(weird_dir)})
+            + "\n"
+        )
+        weird_history = weird_dir / "history.jsonl"
+        weird_history.write_text("bad-json-line\n\xff\xfe\n")
+
         init_lua = root / "init.lua"
         init_lua.write_text(
             f'local M = dofile("{repo_root}/lua/rex_composer.lua")\n'
             'M.setup{}\n'
             'M.setup{ action = "composer_open_bare", bin = "rex-composer" }\n'
+            'M.setup{ action = "composer_open_missing", bin = "/nonexistent/rex-composer-missing" }\n'
+            f'M.setup{{ action = "composer_open_weird", bin = "rex-composer", after = "stay", ledger_dir = {json.dumps(str(weird_dir / "ledger"))}, history_file = {json.dumps(str(weird_history))} }}\n'
         )
 
         # True minimal launchd/systemd environment: PATH=/usr/bin:/bin ONLY.
@@ -135,7 +148,7 @@ def run_test(repo_root: Path, rex_bin: str, sidecar_bin: Path):
             cap = rex_cmd("capture", "-s", sid, "-b", comp_bid, "--trim").stdout
             assert "Cannot reach target" not in cap, f"composer failed to reach target:\n{cap}"
             assert "[shell]" in cap, f"composer did not classify target shell:\n{cap}"
-            print("PASS 1/3: composer_open (default setup{}, minimal PATH) -> TUI connected & classified [shell]")
+            print("PASS 1/7: composer_open (default setup{}, minimal PATH) -> TUI connected & classified [shell]")
 
             # 2. Type into composer and press Enter -> pastes into origin pane and closes.
             rex_cmd("send", "-s", sid, "-b", comp_bid, "echo composer-e2e-ok")
@@ -144,7 +157,7 @@ def run_test(repo_root: Path, rex_bin: str, sidecar_bin: Path):
             time.sleep(0.6)
             origin_cap = rex_cmd("capture", "-s", sid, "-b", bid, "--trim").stdout
             assert "composer-e2e-ok" in origin_cap, f"origin pane did not receive composer text:\n{origin_cap}"
-            print("PASS 2/3: composer_open -> typed & sent command to origin pane")
+            print("PASS 2/7: composer_open -> typed & sent command to origin pane")
 
             # 3. composer_open_bare (explicit bare bin = "rex-composer" under minimal PATH).
             opened2 = json.loads(
@@ -155,7 +168,48 @@ def run_test(repo_root: Path, rex_bin: str, sidecar_bin: Path):
             cap2 = rex_cmd("capture", "-s", sid, "-b", comp_bid2, "--trim").stdout
             assert "Cannot reach target" not in cap2, f"bare-bin composer failed to reach target:\n{cap2}"
             assert "[shell]" in cap2, f"bare-bin composer did not classify target shell:\n{cap2}"
-            print("PASS 3/3: composer_open (bare bin='rex-composer', minimal PATH) -> resolved & connected")
+            print("PASS 3/7: composer_open (bare bin='rex-composer', minimal PATH) -> resolved & connected")
+
+            # 4. composer_open_missing & invalid args fail cleanly before new_split.
+            r_miss = rex_cmd("do", "composer_open_missing", "-s", sid, "-b", bid, "--json", check=False)
+            r_bad_after = rex_cmd("do", "composer_open", "-s", sid, "-b", bid, "--json", "after=bogus", check=False)
+            r_bad_ratio = rex_cmd("do", "composer_open", "-s", sid, "-b", bid, "--json", "ratio=1.5", check=False)
+            assert r_miss.returncode != 0 and r_bad_after.returncode != 0 and r_bad_ratio.returncode != 0
+            print("PASS 4/7: composer_open rejects missing binary and invalid after/ratio before new_split")
+
+            # 5. Targeting another rex-composer pane refuses instead of opening a nested composer.
+            nested = json.loads(
+                rex_cmd("do", "composer_open", "-s", sid, "-b", comp_bid2, "--json").stdout
+            )
+            nested_bid = nested["block_ids"][0]
+            time.sleep(0.6)
+            nested_cap = rex_cmd("capture", "-s", sid, "-b", nested_bid, "--trim").stdout
+            assert "another rex-composer" in "".join(nested_cap.splitlines()), f"expected self-guard refusal, got:\n{nested_cap}"
+            print("PASS 5/7: composer_open targeting another rex-composer refuses cleanly")
+
+            # 6. Spaced/quoted non-git dir + corrupted ledger/history + after=stay + Ctrl+R search.
+            opened_w = json.loads(
+                rex_cmd("do", "composer_open_weird", "-s", sid, "-b", bid, "--json").stdout
+            )
+            comp_w = opened_w["block_ids"][0]
+            time.sleep(0.8)
+            cap_w = rex_cmd("capture", "-s", sid, "-b", comp_w, "--trim").stdout
+            assert "[shell]" in cap_w, f"weird-dir composer failed:\n{cap_w}"
+            rex_cmd("send-key", "-s", sid, "-b", comp_w, "ctrl+r")
+            time.sleep(0.3)
+            search_cap = rex_cmd("capture", "-s", sid, "-b", comp_w, "--trim").stdout
+            assert "echo from-corrupt-ledger" in search_cap, f"Ctrl+R search missing ledger entry:\n{search_cap}"
+            rex_cmd("send-key", "-s", sid, "-b", comp_w, "esc")
+            time.sleep(0.2)
+            rex_cmd("send", "-s", sid, "-b", comp_w, "echo 'stay-ok'")
+            time.sleep(0.2)
+            rex_cmd("send-key", "-s", sid, "-b", comp_w, "enter")
+            time.sleep(0.6)
+            origin_cap2 = rex_cmd("capture", "-s", sid, "-b", bid, "--trim").stdout
+            assert "stay-ok" in origin_cap2, f"origin missing stay-ok:\n{origin_cap2}"
+            cap_after_stay = rex_cmd("capture", "-s", sid, "-b", comp_w, "--trim").stdout
+            assert "Sent 1 line(s)" in cap_after_stay, f"expected composer to stay open with status:\n{cap_after_stay}"
+            print("PASS 6/7 & 7/7: spaced/quoted corrupt ledger/history + Ctrl+R search + after=stay verified")
 
             rex_cmd("kill", sid)
         finally:
