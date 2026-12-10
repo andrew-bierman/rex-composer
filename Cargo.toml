@@ -8,6 +8,7 @@ description = "Warp-style multi-line composer sidecar for Rex"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
 directories = "6"

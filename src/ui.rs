@@ -56,10 +56,15 @@ fn footer_line(app: &App) -> Line<'static> {
     Line::styled(hints, DIM)
 }
 
+pub fn editor_block() -> Block<'static> {
+    Block::default().borders(Borders::ALL).title(" compose ")
+}
+
 fn draw_editor(f: &mut Frame, area: Rect, app: &App) {
-    let mut ed = app.editor.clone();
-    ed.set_block(Block::default().borders(Borders::ALL).title(" compose "));
-    f.render_widget(&ed, area);
+    // Render the real editor, not a clone: it records the scroll offset that
+    // mouse positions are converted with.
+    app.editor_area.set(editor_block().inner(area));
+    f.render_widget(&app.editor, area);
 }
 
 fn first_line(e: &Entry) -> String {
@@ -170,5 +175,24 @@ mod tests {
         assert!(out.contains("echo hi"), "{out}");
         assert!(out.contains("second"), "{out}");
         assert!(out.contains("Enter send"), "{out}");
+    }
+
+    #[test]
+    fn records_the_text_area_inside_the_border() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let paths = Paths { own: dir.path().join("h.jsonl"), ledger_dir: dir.path().join("none"), shell_files: vec![] };
+        let cfg = Config {
+            after: After::Close,
+            confirm: ConfirmMode::Auto,
+            enter: true,
+            enter_delay: Duration::ZERO,
+            agents: vec![],
+            paths,
+            record_history: true,
+        };
+        let app = App::new(cfg, TargetInfo::unknown());
+        render(&app, 60, 8);
+        // Header takes row 0 and the footer row 7; the border takes one cell on each side.
+        assert_eq!(app.editor_area.get(), Rect::new(1, 2, 58, 4));
     }
 }

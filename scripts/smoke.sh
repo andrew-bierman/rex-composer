@@ -5,7 +5,8 @@
 #
 # Drives the real sidecar through `rex send` / `rex send-key` and reads results
 # back with `rex capture`. It cannot test a real GUI keyboard, mouse or window
-# resize: the throwaway session has no attached client.
+# resize: the throwaway session has no attached client. Mouse events are
+# injected with `block.event` (section F), not from a physical mouse.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -210,6 +211,41 @@ done
 assert_recorded SEND-BARRIER $'CANCEL-BARRIERoff-one\roff-twoSEND-BARRIER' &&
   ok "D: confirmed paste delivered once, without a trailing Enter" || bad "D: wrong bytes on confirmed send"
 sk "$ORIGIN" ctrl+d; sleep 0.3
+
+# --- F: mouse, selection and clipboard ---------------------------------------
+# Mouse events are injected with block.event (the same path a Rex client uses);
+# a physical mouse through a GUI client is NOT covered. pbcopy/pbpaste are fakes
+# first on the sidecar's PATH so the smoke run never touches a real clipboard.
+printf '#!/bin/sh\ncat > "%s"\n' "$WORK/clip.txt" > "$HOME/bin/pbcopy"
+printf '#!/bin/sh\ncat "%s"\n' "$WORK/clip.txt" > "$HOME/bin/pbpaste"
+chmod +x "$HOME/bin/pbcopy" "$HOME/bin/pbpaste"
+: > "$WORK/clip.txt"
+mev() { # action x y [button]
+  rex api call block.event "{\"session_id\":\"$SID\",\"block_id\":\"$COMP\",\"event\":{\"type\":\"mouse\",\"payload\":{\"action\":\"$1\",\"button\":\"${4:-left}\",\"x\":$2,\"y\":$3}}}" >/dev/null
+}
+if open_composer after=stay; then ok "F: composer opened"; else bad "F: composer did not start"; fi
+rex block call -s "$SID" -b "$COMP" modes | python3 -I -c '
+import json, sys
+on = {m["name"] for m in json.load(sys.stdin)["modes"] if m["set"]}
+assert {"mouse_event_button", "mouse_format_sgr"} <= on, on
+' && ok "F: composer asked Rex for button-event mouse reporting (SGR)" || bad "F: mouse modes not set"
+tx "$COMP" 'echo hello world'
+wait_for "$COMP" 'echo hello world' || bad "F: typed text: $(cap "$COMP")"
+# Text starts at column 1, row 2 (header, then the border).
+mev press 6 2; mev release 6 2; tx "$COMP" 'X'
+wait_for "$COMP" 'echo Xhello world' && ok "F: click placed the cursor between 'echo ' and 'hello'" || bad "F: click: $(cap "$COMP")"
+mev press 1 2; mev motion 5 2; mev release 5 2; tx "$COMP" 'Z'
+wait_for "$COMP" 'Z Xhello world' && ok "F: drag selected 'echo' and typing replaced it" || bad "F: drag: $(cap "$COMP")"
+mev press 5 2; mev release 5 2; mev press 5 2; mev release 5 2   # double click on the word
+sk "$COMP" ctrl+shift+c
+for _ in $(seq 20); do [ "$(cat "$WORK/clip.txt")" = "Xhello" ] && break; sleep 0.25; done
+[ "$(cat "$WORK/clip.txt")" = "Xhello" ] && ok "F: double-click selected the word; Ctrl+Shift+C reached the clipboard helper" || bad "F: clipboard helper got: $(cat "$WORK/clip.txt")"
+rex api call com.superlogical.terminal.clipboard_read "{\"session_id\":\"$SID\",\"block_id\":\"$COMP\"}" |
+  python3 -I -c 'import json,sys; assert json.load(sys.stdin)["data"] == "Xhello"' && ok "F: Rex captured the OSC 52 copy" || bad "F: no OSC 52 clipboard in Rex"
+printf 'FROM-SYSTEM' > "$WORK/clip.txt"
+sk "$COMP" ctrl+v
+wait_for "$COMP" 'FROM-SYSTEM' && ok "F: Ctrl+V pasted the system clipboard" || bad "F: ctrl+v: $(cap "$COMP")"
+sk "$COMP" escape; sk "$COMP" escape; sleep 0.6
 
 # --- E: the repo's own init.lua works with `rex do` ---------------------------
 # Regression: init.lua used to return the module, and `rex do` failed to print it.

@@ -88,10 +88,36 @@ The Rex action is `composer_open`. It takes two arguments: `ratio` (the share of
 | `Ctrl+R` | Fuzzy history search. Enter loads the pick into the editor. It never sends. |
 | `Up` on the first line, `Down` on the last | Browse history, then return to your draft. |
 | `Ctrl+Z`, `Ctrl+Y` | Undo, redo. |
-| `Esc`, `Ctrl+C` | Cancel. With an unsent draft, press twice. |
-| Paste | Multi-line paste goes in as written. |
+| `Esc` | Cancel. With an unsent draft, press twice. |
+| `Ctrl+C` | With text selected, copy it. With nothing selected, cancel (an unsent draft needs two presses). |
+| `Ctrl+Shift+C` | Copy the selection. Needs the kitty keyboard protocol; without it the terminal sends plain `Ctrl+C`, which also copies when text is selected. |
+| `Ctrl+Shift+X`, `Ctrl+X` | Cut the selection. |
+| `Ctrl+V`, `Ctrl+Shift+V` | Paste the system clipboard over the selection. Falls back to the editor's own cut/copy buffer when no clipboard tool can be read. `Ctrl+V` replaces the editor's page-down; `Alt+V` still pages up. |
+| `Alt+A`, `Ctrl+Shift+A` | Select all. `Ctrl+A` stays "start of line". `Alt+A` needs Option set to send Escape on macOS terminals. |
+| `Shift+Arrows`, `Shift+Home/End`, `Ctrl+Shift+Left/Right`, `Alt+Shift+Left/Right` | Extend the selection by character, line edge or word. Typing, Enter, Backspace or Delete replaces or removes it. |
+| Paste | Multi-line paste goes in as written. The terminal's own paste (`Cmd+V`, `Ctrl+Shift+V` in most terminals) arrives as bracketed paste and works as before. |
 
 Everything else is the editor default (arrows, Home/End, word moves, `Ctrl+W`, `Ctrl+K`) from [ratatui-textarea](https://crates.io/crates/ratatui-textarea).
+
+### Mouse
+
+The editor takes the mouse, like a normal text field:
+
+| Mouse | Does |
+| --- | --- |
+| Click | Place the cursor. |
+| Drag | Select. Dragging past the edge of the box keeps extending. |
+| `Shift`+click | Extend the selection to the click. |
+| Double-click, triple-click | Select the word, the line. |
+| Wheel | Scroll the editor; in `Ctrl+R` history, move the selection. |
+
+Clicks outside the text box (header, footer, border) are ignored, and clicks do nothing while a send confirmation is showing.
+
+Because the sidecar now captures the mouse, **terminal-native selection needs `Shift` held while dragging** (`Option` in macOS terminals such as Terminal.app and iTerm2; Rex's own client is untested). That also means a terminal may keep `Shift`+click for itself, so the sidecar may never see it. Set `mouse = false` in `setup{}` (or pass `--no-mouse`) to leave capture off and get the old behaviour.
+
+### Clipboard
+
+Copy and cut write to the **system clipboard** two ways at once: an OSC 52 escape (base64, `ST` terminator), which travels through Rex and SSH when the terminal client honours it, and the first of `pbcopy`, `wl-copy`, `xclip -selection clipboard` or `xsel -ib` found on `PATH`. Paste reads `pbpaste`, `wl-paste -n`, `xclip -o` or `xsel -ob`, whichever works first. A copy clears the selection (an editor-library behaviour).
 
 Sidecar-only flags: `--shell-history FILE` (repeatable, replaces the default bash, zsh and fish history files) and `--no-shell-history`.
 
@@ -113,6 +139,7 @@ Sidecar-only flags: `--shell-history FILE` (repeatable, replaces the default bas
 | `ledger_dir` | `~/.local/share/rex-ledger` | rex-ledger data directory. |
 | `history_file` | `~/.local/share/rex-composer/history.jsonl` | The composer's own history. |
 | `no_history` | `false` | `true`: never write the composer's own history. |
+| `mouse` | `true` | `false`: leave mouse capture off, so the terminal's own selection works without `Shift`. |
 
 ## How it works
 
@@ -163,7 +190,9 @@ mkdir -p "$HOME/.cache/rex-composer/tmp"
 TMPDIR="$HOME/.cache/rex-composer/tmp" scripts/smoke.sh
 ```
 
-The smoke test needs Python 3.9+, a built sidecar, and a Rex executable on PATH whose `server run --help` lists `--no-fs`. Use Rex 1.0.1 (API 31) to reproduce the Linux x86-64 run, which passed all 28 assertions. With `TMPDIR` unset, the fixture creates `$HOME/.cache/rex-composer/tmp` and uses it for scratch space. Set `TMPDIR` to a short, existing SSD-backed directory when the cache is on another filesystem, its resolved path contains a colon, or the socket path would be too long. The fixture checks the resolved scratch path for colons and the full socket path for length before invoking Rex. Set `REX_COMPOSER_BIN` to test an installed binary.
+The smoke test needs Python 3.9+, a built sidecar, and a Rex executable on PATH whose `server run --help` lists `--no-fs`. Use Rex 1.0.1 (API 31) to reproduce the Linux x86-64 run, which passed all 28 assertions before the mouse and clipboard section was added. With `TMPDIR` unset, the fixture creates `$HOME/.cache/rex-composer/tmp` and uses it for scratch space. Set `TMPDIR` to a short, existing SSD-backed directory when the cache is on another filesystem, its resolved path contains a colon, or the socket path would be too long. The fixture checks the resolved scratch path for colons and the full socket path for length before invoking Rex. Set `REX_COMPOSER_BIN` to test an installed binary.
+
+On macOS the system `/bin/bash` is 3.2, which has no bracketed paste, so sections A and B of the smoke test fail there (the composer correctly asks before pasting). Put a newer bash first on `PATH` (for example `PATH=/opt/homebrew/bin:$PATH scripts/smoke.sh`). The final run of all 35 assertions, including section F (mouse, selection, clipboard), passed this way on macOS arm64 with Rex 1.0.1 (API 31) and a debug build.
 
 In earlier macOS verification with Rex preview.25 (API 24), the mode-off fixture observed zero bytes on cancellation and exactly one confirmed paste without a trailing Enter.
 
@@ -174,6 +203,10 @@ In earlier macOS verification with Rex preview.25 (API 24), the mode-off fixture
 All unit tests use a fake `rex` and fake pane output. Only `scripts/smoke.sh` talks to a real Rex server, and only in a throwaway session with no client attached.
 
 ### Untested
+
+- **a physical mouse through the Rex app.** The smoke test injects clicks, drags and wheel events with `rex api call block.event`, which is how a Rex client hands a mouse to a pane; Rex forwarded them to the sidecar as SGR (1006) reports and the sidecar acted on them. It was not run with a real mouse in the Rex macOS app, so whether that client forwards a click while this pane has mouse reporting on, and which modifier it keeps for its own selection, is unknown.
+- **whether the Rex client puts an OSC 52 copy on the real macOS clipboard.** Rex's server captured it (`clipboard_read` returned the text), but the client side was not exercised. The smoke test used fake `pbcopy`/`pbpaste` scripts so it never touched a real clipboard, so the real `pbcopy`, `wl-copy`, `xclip` and `xsel` paths are untested too.
+- **keys that depend on the terminal:** `Ctrl+Shift+C/X/A/V` need the kitty keyboard protocol (only `Ctrl+Shift+C` was sent, through `rex send-key`); `Alt+A` on macOS needs Option-as-Escape; the word-wise selection keys and `Shift`+click are covered by unit tests only.
 
 - **a real GUI keyboard.** The smoke test sends keys with `rex send-key`, which Rex encodes for the pane's keyboard mode. Shift+Enter worked that way. A physical keyboard through a Rex client was not tried. Without the kitty protocol the sidecar drops Shift+Enter (crossterm does not parse the `ESC[27;2;13~` form). Use Alt+Enter or Ctrl+J.
 - **the newline fallbacks and extra redo keys in a real terminal.** `Alt+Enter`, `Ctrl+J`, `Alt+Z` and `Ctrl+Shift+Z` are covered by unit tests only.
@@ -188,7 +221,7 @@ All unit tests use a fake `rex` and fake pane output. Only `scripts/smoke.sh` ta
 
 ### Known limits
 
-- **Mouse is not used.** Mouse capture stays off so terminal selection and copy work.
+- **The mouse is captured.** Terminal-native selection needs `Shift` (or `Option` on macOS terminals) held while dragging, or `mouse = false`. See Mouse above.
 - Same session only. The sidecar talks to the server it started on. Remote servers (`-S`) and cross-session targets are not handled.
 - A paste lands after anything already typed at the target's prompt.
 - bash stores multi-line commands as separate lines, so those cannot be rebuilt.
