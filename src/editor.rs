@@ -1,0 +1,552 @@
+//! External terminal editor resolution, draft lifecycle, and delivery.
+
+use crate::app::After;
+use crate::history::{self, Paths};
+use crate::rex::Rex;
+use crate::send::{self, ConfirmMode, SendError};
+use crate::target;
+use anyhow::{Context, Result};
+use std::ffi::OsStr;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const AUTO_EDITORS: &[&str] = &["edit", "msedit", "micro", "fresh"];
+static DRAFT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedEditor {
+    pub program: PathBuf,
+    pub extra_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorChoice {
+    Builtin,
+    External(ResolvedEditor),
+}
+
+pub struct ExternalConfig {
+    pub after: After,
+    pub confirm: ConfirmMode,
+    pub enter: bool,
+    pub enter_delay: Duration,
+    pub agents: Vec<String>,
+    pub paths: Paths,
+    pub record_history: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalOutcome {
+    Delivered(usize),
+    Cancelled,
+    Empty,
+}
+
+/// Resolve the `--editor` setting using `PATH` and standard user/Homebrew bin
+/// directories so it works under minimal launchd/systemd `PATH=/usr/bin:/bin`.
+pub fn resolve_editor(spec: &str) -> Result<EditorChoice, String> {
+    resolve_editor_with(
+        spec,
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("VISUAL").as_deref(),
+        std::env::var_os("EDITOR").as_deref(),
+    )
+}
+
+fn resolve_editor_with(
+    spec: &str,
+    path_env: Option<&OsStr>,
+    home: Option<&OsStr>,
+    visual: Option<&OsStr>,
+    editor_env: Option<&OsStr>,
+) -> Result<EditorChoice, String> {
+    let trimmed = spec.trim();
+    if trimmed.eq_ignore_ascii_case("builtin") {
+        return Ok(EditorChoice::Builtin);
+    }
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        for name in AUTO_EDITORS {
+            if let Some(resolved) = resolve_command(name, path_env, home) {
+                return Ok(EditorChoice::External(resolved));
+            }
+        }
+        for env_val in [visual, editor_env].into_iter().flatten() {
+            let s = env_val.to_string_lossy();
+            if let Some(resolved) = resolve_command(&s, path_env, home) {
+                return Ok(EditorChoice::External(resolved));
+            }
+        }
+        return Ok(EditorChoice::Builtin);
+    }
+    resolve_command(trimmed, path_env, home)
+        .map(EditorChoice::External)
+        .ok_or_else(|| format!("external editor `{trimmed}` not found"))
+}
+
+fn expand_home(raw: &str, home: Option<&OsStr>) -> String {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(h) = home.filter(|h| !h.is_empty())
+    {
+        return Path::new(h).join(rest).to_string_lossy().into_owned();
+    }
+    raw.to_owned()
+}
+
+fn has_path_sep(s: &str) -> bool {
+    s.contains('/') || s.contains(std::path::MAIN_SEPARATOR)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_command(cmd_spec: &str, path_env: Option<&OsStr>, home: Option<&OsStr>) -> Option<ResolvedEditor> {
+    let trimmed = cmd_spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let whole_expanded = expand_home(trimmed, home);
+    if has_path_sep(&whole_expanded) {
+        let whole_path = PathBuf::from(&whole_expanded);
+        if is_executable_file(&whole_path) {
+            return Some(ResolvedEditor { program: whole_path, extra_args: vec![] });
+        }
+    }
+
+    let mut parts = trimmed.split_whitespace();
+    let raw_prog = parts.next()?;
+    let extra_args: Vec<String> = parts.map(str::to_owned).collect();
+    let prog = expand_home(raw_prog, home);
+
+    if has_path_sep(&prog) {
+        let p = PathBuf::from(&prog);
+        return is_executable_file(&p).then_some(ResolvedEditor { program: p, extra_args });
+    }
+
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            let candidate = dir.join(&prog);
+            if is_executable_file(&candidate) {
+                return Some(ResolvedEditor { program: candidate, extra_args });
+            }
+        }
+    }
+
+    let mut fallbacks = Vec::new();
+    if let Some(h) = home.filter(|h| !h.is_empty()) {
+        let h = Path::new(h);
+        fallbacks.push(h.join(".local/bin"));
+        fallbacks.push(h.join(".cargo/bin"));
+    }
+    fallbacks.push(PathBuf::from("/opt/homebrew/bin"));
+    fallbacks.push(PathBuf::from("/usr/local/bin"));
+    fallbacks.push(PathBuf::from("/usr/bin"));
+    fallbacks.push(PathBuf::from("/bin"));
+
+    for dir in fallbacks {
+        let candidate = dir.join(&prog);
+        if is_executable_file(&candidate) {
+            return Some(ResolvedEditor { program: candidate, extra_args });
+        }
+    }
+    None
+}
+
+/// Cache directory for temporary external-editor drafts (`~/.cache/rex-composer/drafts`).
+pub fn drafts_dir() -> PathBuf {
+    drafts_dir_with(
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        directories::BaseDirs::new().as_ref().map(|b| b.cache_dir()),
+    )
+}
+
+fn drafts_dir_with(xdg_cache_home: Option<&OsStr>, home: Option<&OsStr>, platform_cache: Option<&Path>) -> PathBuf {
+    if let Some(d) = xdg_cache_home.filter(|d| !d.is_empty()) {
+        return PathBuf::from(d).join("rex-composer").join("drafts");
+    }
+    if let Some(h) = home.filter(|h| !h.is_empty()) {
+        return PathBuf::from(h).join(".cache").join("rex-composer").join("drafts");
+    }
+    platform_cache.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(".cache")).join("rex-composer").join("drafts")
+}
+
+/// Owned temporary draft file that is removed when dropped.
+pub struct DraftFile {
+    path: PathBuf,
+}
+
+impl DraftFile {
+    pub fn create_in(dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating drafts dir {}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let pid = std::process::id();
+        for _ in 0..16 {
+            let seq = DRAFT_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("draft-{pid}-{nanos}-{seq}.md"));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(_) => return Ok(Self { path }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).with_context(|| format!("creating draft file {}", path.display())),
+            }
+        }
+        anyhow::bail!("could not allocate unique draft file in {}", dir.display())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for DraftFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+pub fn deliver_draft<F>(raw: &str, cfg: &ExternalConfig, rex: &dyn Rex, mut confirm_fn: F) -> Result<ExternalOutcome>
+where
+    F: FnMut(&str) -> bool,
+{
+    if send::normalize(raw).is_none() {
+        return Ok(ExternalOutcome::Empty);
+    }
+    let reply = rex.process().context("probing target process")?;
+    let modes = rex.modes().context("probing target terminal modes")?;
+    let target_info = target::classify(&reply, &cfg.agents);
+    let Some(plan) = send::plan(raw, &target_info, &modes, cfg.confirm, cfg.enter) else {
+        return Ok(ExternalOutcome::Empty);
+    };
+    if let Some(reason) = &plan.confirm
+        && !confirm_fn(reason)
+    {
+        return Ok(ExternalOutcome::Cancelled);
+    }
+    match send::execute(rex, &plan, cfg.enter_delay) {
+        Ok(()) => {
+            if history::should_record(&plan.text, &target_info.kind, cfg.record_history) {
+                let _ = history::append_own(&cfg.paths.own, &plan.text, target_info.cwd.as_deref());
+            }
+            Ok(ExternalOutcome::Delivered(plan.text.lines().count()))
+        }
+        Err(SendError::Paste(e)) => Err(e).context("pasting draft to target pane"),
+        Err(SendError::Enter(e)) => {
+            if history::should_record(&plan.text, &target_info.kind, cfg.record_history) {
+                let _ = history::append_own(&cfg.paths.own, &plan.text, target_info.cwd.as_deref());
+            }
+            Err(e).context("pasted draft, but pressing Enter in target pane failed")
+        }
+    }
+}
+
+fn prompt_confirm(reason: &str) -> bool {
+    eprint!("rex-composer: {reason}. Send anyway? [y/N] ");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+pub fn run_external(editor: &ResolvedEditor, cfg: &ExternalConfig, rex: &dyn Rex) -> Result<()> {
+    run_external_in(editor, cfg, rex, &drafts_dir())
+}
+
+fn run_external_in(editor: &ResolvedEditor, cfg: &ExternalConfig, rex: &dyn Rex, dir: &Path) -> Result<()> {
+    loop {
+        let draft = DraftFile::create_in(dir)?;
+        let status = Command::new(&editor.program)
+            .args(&editor.extra_args)
+            .arg(draft.path())
+            .status()
+            .with_context(|| format!("launching editor `{}`", editor.program.display()))?;
+        if !status.success() {
+            let _ = rex.focus_origin();
+            return Ok(());
+        }
+        let raw = std::fs::read_to_string(draft.path())
+            .with_context(|| format!("reading draft file {}", draft.path().display()))?;
+        drop(draft);
+        match deliver_draft(&raw, cfg, rex, prompt_confirm)? {
+            ExternalOutcome::Delivered(_) => {
+                if cfg.after == After::Close {
+                    let _ = rex.focus_origin();
+                    return Ok(());
+                }
+            }
+            ExternalOutcome::Empty | ExternalOutcome::Cancelled => {
+                let _ = rex.focus_origin();
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::target::{Kind, Modes, Proc, ProcessReply};
+    use std::cell::RefCell;
+
+    fn make_exec(dir: &Path, name: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let p = dir.join(name);
+        std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    }
+
+    struct MockRex {
+        reply: ProcessReply,
+        modes: Modes,
+        pasted: RefCell<Vec<String>>,
+        enters: RefCell<usize>,
+    }
+
+    impl MockRex {
+        fn shell() -> Self {
+            Self {
+                reply: ProcessReply {
+                    foreground: Some(Proc {
+                        name: Some("bash".into()),
+                        cwd: Some("/work".into()),
+                        ..Default::default()
+                    }),
+                    child: None,
+                    home: None,
+                },
+                modes: Modes { bracketed_paste: true },
+                pasted: RefCell::new(vec![]),
+                enters: RefCell::new(0),
+            }
+        }
+    }
+
+    impl Rex for MockRex {
+        fn process(&self) -> Result<ProcessReply> {
+            Ok(self.reply.clone())
+        }
+        fn modes(&self) -> Result<Modes> {
+            Ok(self.modes.clone())
+        }
+        fn paste(&self, text: &str) -> Result<()> {
+            self.pasted.borrow_mut().push(text.to_string());
+            Ok(())
+        }
+        fn press_enter(&self) -> Result<()> {
+            *self.enters.borrow_mut() += 1;
+            Ok(())
+        }
+        fn focus_origin(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_cfg(root: &Path) -> ExternalConfig {
+        ExternalConfig {
+            after: After::Close,
+            confirm: ConfirmMode::Auto,
+            enter: true,
+            enter_delay: Duration::from_millis(0),
+            agents: vec![],
+            paths: Paths { own: root.join("history.jsonl"), ledger_dir: root.join("ledger"), shell_files: vec![] },
+            record_history: true,
+        }
+    }
+
+    #[test]
+    fn resolve_priority_prefers_edit_then_micro_then_fresh_then_visual_editor() {
+        let base = std::env::temp_dir();
+        let _ = base; // avoid /tmp in actual writes; use CARGO_TARGET_DIR or cache
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-editor-prio");
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join(".local/bin");
+        let fresh = make_exec(&bin, "fresh");
+        let nano = make_exec(&bin, "my-nano");
+
+        // Only fresh + EDITOR=my-nano -> picks fresh over EDITOR
+        let chosen = resolve_editor_with(
+            "auto",
+            Some(OsStr::new("/usr/bin:/bin")),
+            Some(root.as_os_str()),
+            None,
+            Some(nano.as_os_str()),
+        )
+        .unwrap();
+        assert_eq!(chosen, EditorChoice::External(ResolvedEditor { program: fresh, extra_args: vec![] }));
+
+        // Add micro -> picks micro over fresh
+        let micro = make_exec(&bin, "micro");
+        let chosen = resolve_editor_with(
+            "auto",
+            Some(OsStr::new("/usr/bin:/bin")),
+            Some(root.as_os_str()),
+            None,
+            Some(nano.as_os_str()),
+        )
+        .unwrap();
+        assert_eq!(chosen, EditorChoice::External(ResolvedEditor { program: micro, extra_args: vec![] }));
+
+        // Add edit -> picks edit over micro
+        let edit = make_exec(&bin, "edit");
+        let chosen = resolve_editor_with(
+            "auto",
+            Some(OsStr::new("/usr/bin:/bin")),
+            Some(root.as_os_str()),
+            None,
+            Some(nano.as_os_str()),
+        )
+        .unwrap();
+        assert_eq!(chosen, EditorChoice::External(ResolvedEditor { program: edit, extra_args: vec![] }));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_minimal_path_finds_local_bin_and_cargo_bin_and_builtin_override() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-editor-minpath");
+        let _ = std::fs::remove_dir_all(&root);
+        let cargo_bin = root.join(".cargo/bin");
+        let custom = make_exec(&cargo_bin, "custom-ed");
+
+        let chosen = resolve_editor_with(
+            "custom-ed --wait",
+            Some(OsStr::new("/usr/bin:/bin")),
+            Some(root.as_os_str()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            chosen,
+            EditorChoice::External(ResolvedEditor { program: custom, extra_args: vec!["--wait".into()] })
+        );
+
+        assert_eq!(
+            resolve_editor_with("builtin", Some(OsStr::new("/usr/bin:/bin")), Some(root.as_os_str()), None, None)
+                .unwrap(),
+            EditorChoice::Builtin
+        );
+
+        assert!(
+            resolve_editor_with(
+                "missing-editor-xyz",
+                Some(OsStr::new("/usr/bin:/bin")),
+                Some(root.as_os_str()),
+                None,
+                None
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn draft_file_created_in_cache_dir_and_cleaned_up_on_drop() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-editor-draft");
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = drafts_dir_with(None, Some(root.as_os_str()), None);
+        assert_eq!(dir, root.join(".cache/rex-composer/drafts"));
+
+        let created_path = {
+            let draft = DraftFile::create_in(&dir).unwrap();
+            assert!(draft.path().starts_with(&dir));
+            assert!(draft.path().is_file());
+            draft.path().to_path_buf()
+        };
+        assert!(!created_path.exists(), "draft file should be removed on drop");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_and_cancelled_drafts_are_noops_and_valid_draft_delivers() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-editor-deliver");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = test_cfg(&root);
+        let rex = MockRex::shell();
+
+        assert_eq!(deliver_draft("   \n\t ", &cfg, &rex, |_| true).unwrap(), ExternalOutcome::Empty);
+        assert!(rex.pasted.borrow().is_empty());
+
+        // Non-shell target triggers confirm; declining cancels delivery.
+        let mut other_rex = MockRex::shell();
+        other_rex.reply.foreground = Some(Proc { name: Some("python".into()), ..Default::default() });
+        assert_eq!(target::classify(&other_rex.reply, &[]).kind, Kind::Other);
+        assert_eq!(deliver_draft("print(1)", &cfg, &other_rex, |_| false).unwrap(), ExternalOutcome::Cancelled);
+        assert!(other_rex.pasted.borrow().is_empty());
+
+        // Valid multiline draft to shell delivers and records history.
+        let out = deliver_draft("echo one\necho two\n", &cfg, &rex, |_| true).unwrap();
+        assert_eq!(out, ExternalOutcome::Delivered(2));
+        assert_eq!(rex.pasted.borrow().as_slice(), &["echo one\necho two"]);
+        assert_eq!(*rex.enters.borrow(), 1);
+        assert!(cfg.paths.own.is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn external_editor_nonzero_exit_is_noop_and_cleans_draft() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-editor-nonzero");
+        let _ = std::fs::remove_dir_all(&root);
+        let drafts = root.join("drafts");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let failing = bin.join("fail-ed");
+        std::fs::write(&failing, "#!/bin/sh\necho 'unsaved' > \"$1\"\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let cfg = test_cfg(&root);
+        let rex = MockRex::shell();
+        let ed = ResolvedEditor { program: failing, extra_args: vec![] };
+        run_external_in(&ed, &cfg, &rex, &drafts).unwrap();
+        assert!(rex.pasted.borrow().is_empty());
+        assert_eq!(*rex.enters.borrow(), 0);
+        assert_eq!(std::fs::read_dir(&drafts).unwrap().count(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

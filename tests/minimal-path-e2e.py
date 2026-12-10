@@ -50,6 +50,21 @@ def run_test(repo_root: Path, rex_bin: str, sidecar_bin: Path):
         os.symlink(sidecar_bin, local_bin / "rex-composer")
         os.symlink(rex_bin, local_bin / "rex")
 
+        ext_editor = local_bin / "mock-ext-editor"
+        ext_editor.write_text(
+            "#!/bin/sh\n"
+            "printf 'echo ext-line-1\\necho ext-line-2\\n' > \"$1\"\n"
+        )
+        ext_editor.chmod(0o755)
+
+        empty_editor = local_bin / "mock-empty-editor"
+        empty_editor.write_text("#!/bin/sh\nprintf '   \\n' > \"$1\"\n")
+        empty_editor.chmod(0o755)
+
+        cancel_editor = local_bin / "mock-cancel-editor"
+        cancel_editor.write_text("#!/bin/sh\nprintf 'echo should-not-send\\n' > \"$1\"\nexit 1\n")
+        cancel_editor.chmod(0o755)
+
         weird_dir = root / "non git 'dir' with \"quotes\""
         weird_cmds = weird_dir / "ledger/commands"
         weird_cmds.mkdir(parents=True)
@@ -68,6 +83,7 @@ def run_test(repo_root: Path, rex_bin: str, sidecar_bin: Path):
             'M.setup{ action = "composer_open_bare", bin = "rex-composer" }\n'
             'M.setup{ action = "composer_open_missing", bin = "/nonexistent/rex-composer-missing" }\n'
             f'M.setup{{ action = "composer_open_weird", bin = "rex-composer", after = "stay", ledger_dir = {json.dumps(str(weird_dir / "ledger"))}, history_file = {json.dumps(str(weird_history))} }}\n'
+            'M.setup{ action = "composer_open_ext", bin = "rex-composer", confirm = "never" }\n'
         )
 
         # True minimal launchd/systemd environment: PATH=/usr/bin:/bin ONLY.
@@ -210,6 +226,49 @@ def run_test(repo_root: Path, rex_bin: str, sidecar_bin: Path):
             cap_after_stay = rex_cmd("capture", "-s", sid, "-b", comp_w, "--trim").stdout
             assert "Sent 1 line(s)" in cap_after_stay, f"expected composer to stay open with status:\n{cap_after_stay}"
             print("PASS 6/7 & 7/7: spaced/quoted corrupt ledger/history + Ctrl+R search + after=stay verified")
+
+            # 8. External editor mode under minimal PATH: resolves ~/.local/bin/mock-ext-editor,
+            #    delivers multiline draft to origin pane, and cleans up ~/.cache/rex-composer/drafts.
+            opened_ext = json.loads(
+                rex_cmd("do", "composer_open_ext", "-s", sid, "-b", bid, "--json", "editor=mock-ext-editor").stdout
+            )
+            comp_ext = opened_ext["block_ids"][0]
+            time.sleep(0.8)
+            origin_ext = rex_cmd("capture", "-s", sid, "-b", bid, "--trim").stdout
+            if not ("ext-line-1" in origin_ext and "ext-line-2" in origin_ext):
+                comp_cap = rex_cmd("capture", "-s", sid, "-b", comp_ext, "--trim", check=False).stdout
+                raise AssertionError(
+                    f"origin pane did not receive external editor multiline draft:\n{origin_ext}\n--- comp_ext ---\n{comp_cap}\n--- server.log ---\n{log_path.read_text()}"
+                )
+            drafts_dir = root / ".cache/rex-composer/drafts"
+            if not drafts_dir.exists():
+                drafts_dir = Path.home() / ".cache/rex-composer/drafts"
+            assert drafts_dir.is_dir() and list(drafts_dir.iterdir()) == [], (
+                f"drafts dir not cleaned up: {list(drafts_dir.iterdir()) if drafts_dir.exists() else 'missing'}"
+            )
+            print("PASS 8/10: external editor multiline draft delivered & draft file cleaned up")
+
+            # 9. Empty and cancelled external editor runs are no-ops and clean up drafts.
+            rex_cmd("do", "composer_open", "-s", sid, "-b", bid, "--json", "editor=mock-empty-editor")
+            time.sleep(0.6)
+            rex_cmd("do", "composer_open", "-s", sid, "-b", bid, "--json", "editor=mock-cancel-editor")
+            time.sleep(0.6)
+            origin_noop = rex_cmd("capture", "-s", sid, "-b", bid, "--trim").stdout
+            assert "should-not-send" not in origin_noop, f"cancelled editor unexpectedly delivered:\n{origin_noop}"
+            assert list(drafts_dir.iterdir()) == [], f"drafts dir not empty after noop: {list(drafts_dir.iterdir())}"
+            print("PASS 9/10: empty and cancelled external editor runs are no-ops")
+
+            # 10. Explicit editor=builtin opens Ratatui TUI even when args override.
+            opened_bi = json.loads(
+                rex_cmd("do", "composer_open", "-s", sid, "-b", bid, "--json", "editor=builtin").stdout
+            )
+            comp_bi = opened_bi["block_ids"][0]
+            time.sleep(0.8)
+            cap_bi = rex_cmd("capture", "-s", sid, "-b", comp_bi, "--trim").stdout
+            assert "[shell]" in cap_bi, f"explicit editor=builtin failed to open TUI:\n{cap_bi}"
+            rex_cmd("send-key", "-s", sid, "-b", comp_bi, "esc")
+            time.sleep(0.3)
+            print("PASS 10/10: explicit editor=builtin opens built-in Ratatui composer")
 
             rex_cmd("kill", sid)
         finally:

@@ -26,6 +26,7 @@ local defaults = {
   ledger_dir = nil,
   history_file = nil,
   no_history = false,       -- true: never write the composer's own history
+  editor = "auto",          -- "auto", "builtin", "edit", "msedit", "micro", "fresh", or custom command
 }
 
 local function expand_home(path, home)
@@ -85,6 +86,14 @@ function M.command(o, ctx)
   if o.ledger_dir and o.ledger_dir ~= "" then cmd[#cmd + 1] = "--ledger-dir"; cmd[#cmd + 1] = expand_home(o.ledger_dir) end
   if o.no_history then cmd[#cmd + 1] = "--no-history" end
   if o.history_file and o.history_file ~= "" then cmd[#cmd + 1] = "--history-file"; cmd[#cmd + 1] = expand_home(o.history_file) end
+  if o.editor and o.editor ~= "" then
+    local ed = expand_home(o.editor)
+    if ed ~= "auto" and ed ~= "builtin" and not ed:find("%s") and not ed:find("/", 1, true) then
+      ed = M.resolve_binary(ed)
+    end
+    cmd[#cmd + 1] = "--editor"
+    cmd[#cmd + 1] = ed
+  end
   return cmd
 end
 
@@ -101,7 +110,7 @@ function M.setup(opts)
     category = "Composer",
     keywords = "composer prompt editor multiline agent",
     -- Declared so a typo on the CLI is rejected (customize/actions.md, "Arguments").
-    args = { ratio = "number?", after = "string?" },
+    args = { ratio = "number?", after = "string?", editor = "string?" },
     run = function(ctx, args)
       -- ctx.session_id and ctx.block_id are documented ctx fields.
       if not ctx.block_id or not ctx.session_id then
@@ -132,6 +141,10 @@ function M.setup(opts)
       local ratio = args.ratio or o.ratio
       if type(ratio) ~= "number" or ratio <= 0 or ratio >= 1 then
         error("composer_open: ratio must be between 0 and 1, got " .. tostring(ratio), 0)
+      end
+      run_opts.editor = args.editor or o.editor
+      if type(run_opts.editor) ~= "string" or run_opts.editor == "" then
+        error("composer_open: editor must be a non-empty string", 0)
       end
 
       -- Fail with a readable message instead of a split that closes at once.
