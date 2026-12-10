@@ -197,10 +197,38 @@ impl Paths {
             .unwrap_or_else(|| PathBuf::from("rex-composer-history.jsonl"));
         let base = BaseDirs::new();
         let home = base.as_ref().map(|b| b.home_dir().to_path_buf()).unwrap_or_default();
-        let data = base.as_ref().map(|b| b.data_dir().to_path_buf()).unwrap_or_else(|| home.join(".local/share"));
-        let shell_files = vec![home.join(".bash_history"), home.join(".zsh_history"), data.join("fish/fish_history")];
-        Self { own, ledger_dir: data.join("rex-ledger"), shell_files }
+        let xdg_data = xdg_data_home_with(
+            std::env::var_os("XDG_DATA_HOME").as_deref(),
+            &home,
+            base.as_ref().map(|b| b.data_dir()),
+        );
+        let ledger_dir = default_ledger_dir_with(std::env::var_os("REX_LEDGER_DIR").as_deref(), &xdg_data);
+        let shell_files =
+            vec![home.join(".bash_history"), home.join(".zsh_history"), xdg_data.join("fish/fish_history")];
+        Self { own, ledger_dir, shell_files }
     }
+}
+
+fn xdg_data_home_with(
+    xdg_data_home: Option<&std::ffi::OsStr>,
+    home: &Path,
+    platform_data_dir: Option<&Path>,
+) -> PathBuf {
+    if let Some(d) = xdg_data_home.filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
+    #[cfg(unix)]
+    if !home.as_os_str().is_empty() {
+        return home.join(".local/share");
+    }
+    platform_data_dir.map(Path::to_path_buf).unwrap_or_else(|| home.join(".local/share"))
+}
+
+fn default_ledger_dir_with(rex_ledger_dir: Option<&std::ffi::OsStr>, xdg_data: &Path) -> PathBuf {
+    if let Some(d) = rex_ledger_dir.filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
+    xdg_data.join("rex-ledger")
 }
 
 fn parse_shell_file(path: &Path) -> Vec<Entry> {
@@ -379,5 +407,20 @@ mod tests {
         assert!(!should_record("hunter2", &Kind::Other, true), "password prompts look like running programs");
         assert!(!should_record("hunter2", &Kind::Unknown, true));
         assert!(!should_record(" export TOKEN=x", &Kind::Shell, true), "leading space opts out");
+    }
+
+    #[test]
+    fn default_ledger_prefers_env_then_xdg_then_local_share() {
+        use std::ffi::OsStr;
+        let home = Path::new("/Users/u");
+        let mac_app_support = Path::new("/Users/u/Library/Application Support");
+        let xdg = xdg_data_home_with(None, home, Some(mac_app_support));
+        #[cfg(unix)]
+        assert_eq!(xdg, PathBuf::from("/Users/u/.local/share"));
+        assert_eq!(default_ledger_dir_with(None, &xdg), PathBuf::from("/Users/u/.local/share/rex-ledger"));
+        assert_eq!(default_ledger_dir_with(Some(OsStr::new("/custom/ledger")), &xdg), PathBuf::from("/custom/ledger"));
+        let custom_xdg = xdg_data_home_with(Some(OsStr::new("/xdg/data")), home, Some(mac_app_support));
+        assert_eq!(custom_xdg, PathBuf::from("/xdg/data"));
+        assert_eq!(default_ledger_dir_with(None, &custom_xdg), PathBuf::from("/xdg/data/rex-ledger"));
     }
 }
