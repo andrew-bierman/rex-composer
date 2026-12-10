@@ -77,7 +77,7 @@ This uses the binary at `~/.local/bin/rex-composer`. For another location, set `
 
 ## Action and keys
 
-The Rex action is `composer_open`. It takes two arguments: `ratio` (the share of the space the original pane keeps, for example `ratio=0.6`) and `after` (`close` or `stay`). Example: `rex do composer_open after=stay`.
+The Rex action is `composer_open`. It takes three optional arguments: `ratio` (the share of the space the original pane keeps, for example `ratio=0.6`), `after` (`close` or `stay`), and `editor` (`"auto"`, `"builtin"`, `"edit"`, `"msedit"`, `"micro"`, `"fresh"`, or a custom command). Example: `rex do composer_open after=stay editor=micro`.
 
 | Key | Does |
 | --- | --- |
@@ -140,6 +140,7 @@ Sidecar-only flags: `--shell-history FILE` (repeatable, replaces the default bas
 | `history_file` | `~/.local/share/rex-composer/history.jsonl` | The composer's own history. |
 | `no_history` | `false` | `true`: never write the composer's own history. |
 | `mouse` | `true` | `false`: leave mouse capture off, so the terminal's own selection works without `Shift`. |
+| `editor` | `"auto"` | `"auto"` (`edit`/`msedit` -> `micro` -> `fresh` -> `$VISUAL`/`$EDITOR`, else built-in), `"builtin"`, or an explicit editor command/path. |
 
 ## How it works
 

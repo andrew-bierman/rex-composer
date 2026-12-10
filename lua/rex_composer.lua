@@ -27,7 +27,55 @@ local defaults = {
   history_file = nil,
   no_history = false,       -- true: never write the composer's own history
   mouse = true,             -- false: leave mouse capture off (terminal-native selection)
+  editor = "auto",          -- "auto", "builtin", "edit", "msedit", "micro", "fresh", or custom command
 }
+
+local function expand_home(path, home)
+  if type(path) ~= "string" then return path end
+  home = home or (os.getenv and os.getenv("HOME"))
+  if home and path:sub(1, 2) == "~/" then return home .. path:sub(2) end
+  return path
+end
+
+local function default_exists(path)
+  local f = io.open(path, "rb")
+  if f then
+    f:close()
+    return true
+  end
+  return false
+end
+
+-- Resolve a bare binary name (e.g. "rex-composer") under minimal launchd/systemd
+-- PATH (/usr/bin:/bin). Checks PATH first, then standard user/package bin dirs.
+function M.resolve_binary(bin, env)
+  if type(bin) ~= "string" or bin == "" then return bin end
+  env = env or {}
+  local home = env.home
+  if home == nil then home = os.getenv and os.getenv("HOME") end
+  local expanded = expand_home(bin, home)
+  if expanded:find("/", 1, true) then return expanded end
+
+  local exists = env.exists or default_exists
+  local path_env = env.path
+  if path_env == nil then path_env = (os.getenv and os.getenv("PATH")) or "" end
+  for dir in path_env:gmatch("[^:]+") do
+    local candidate = dir .. "/" .. expanded
+    if exists(candidate) then return candidate end
+  end
+
+  local fallbacks = {}
+  if home and home ~= "" then
+    fallbacks[#fallbacks + 1] = home .. "/.local/bin/" .. expanded
+    fallbacks[#fallbacks + 1] = home .. "/.cargo/bin/" .. expanded
+  end
+  fallbacks[#fallbacks + 1] = "/opt/homebrew/bin/" .. expanded
+  fallbacks[#fallbacks + 1] = "/usr/local/bin/" .. expanded
+  for _, candidate in ipairs(fallbacks) do
+    if exists(candidate) then return candidate end
+  end
+  return expanded
+end
 
 -- Command line for the sidecar. Pure, so it can be checked without a server.
 function M.command(o, ctx)
@@ -36,10 +84,18 @@ function M.command(o, ctx)
     "--enter-delay-ms", tostring(o.enter_delay_ms) }
   if not o.enter then cmd[#cmd + 1] = "--no-enter" end
   for _, a in ipairs(o.agents) do cmd[#cmd + 1] = "--agent"; cmd[#cmd + 1] = a end
-  if o.ledger_dir then cmd[#cmd + 1] = "--ledger-dir"; cmd[#cmd + 1] = o.ledger_dir end
+  if o.ledger_dir and o.ledger_dir ~= "" then cmd[#cmd + 1] = "--ledger-dir"; cmd[#cmd + 1] = expand_home(o.ledger_dir) end
   if o.no_history then cmd[#cmd + 1] = "--no-history" end
   if o.mouse == false then cmd[#cmd + 1] = "--no-mouse" end
-  if o.history_file then cmd[#cmd + 1] = "--history-file"; cmd[#cmd + 1] = o.history_file end
+  if o.history_file and o.history_file ~= "" then cmd[#cmd + 1] = "--history-file"; cmd[#cmd + 1] = expand_home(o.history_file) end
+  if o.editor and o.editor ~= "" then
+    local ed = expand_home(o.editor)
+    if ed ~= "auto" and ed ~= "builtin" and not ed:find("%s") and not ed:find("/", 1, true) then
+      ed = M.resolve_binary(ed)
+    end
+    cmd[#cmd + 1] = "--editor"
+    cmd[#cmd + 1] = ed
+  end
   return cmd
 end
 
@@ -47,10 +103,7 @@ function M.setup(opts)
   local o = {}
   for k, v in pairs(defaults) do o[k] = v end
   for k, v in pairs(opts or {}) do o[k] = v end
-  if not o.bin then
-    local home = os.getenv and os.getenv("HOME")
-    o.bin = home and (home .. "/.local/bin/rex-composer") or "rex-composer"
-  end
+  o.bin = M.resolve_binary(o.bin or "rex-composer")
 
   rex.action{ -- customize/actions.md, "Defining an Action"
     name = o.action,
@@ -59,7 +112,7 @@ function M.setup(opts)
     category = "Composer",
     keywords = "composer prompt editor multiline agent",
     -- Declared so a typo on the CLI is rejected (customize/actions.md, "Arguments").
-    args = { ratio = "number?", after = "string?" },
+    args = { ratio = "number?", after = "string?", editor = "string?" },
     run = function(ctx, args)
       -- ctx.session_id and ctx.block_id are documented ctx fields.
       if not ctx.block_id or not ctx.session_id then
@@ -84,6 +137,17 @@ function M.setup(opts)
       local run_opts = {}
       for k, v in pairs(o) do run_opts[k] = v end
       run_opts.after = args.after or o.after
+      if run_opts.after ~= "close" and run_opts.after ~= "stay" then
+        error("composer_open: invalid after=" .. tostring(run_opts.after) .. " (expected 'close' or 'stay')", 0)
+      end
+      local ratio = args.ratio or o.ratio
+      if type(ratio) ~= "number" or ratio <= 0 or ratio >= 1 then
+        error("composer_open: ratio must be between 0 and 1, got " .. tostring(ratio), 0)
+      end
+      run_opts.editor = args.editor or o.editor
+      if type(run_opts.editor) ~= "string" or run_opts.editor == "" then
+        error("composer_open: editor must be a non-empty string", 0)
+      end
 
       -- Fail with a readable message instead of a split that closes at once.
       -- rex.exec: reference/lua.md. Bounded well under the 30 s action limit.
@@ -100,7 +164,7 @@ function M.setup(opts)
         anchor_id = ctx.block_id,
         direction = "vertical", -- one above the other
         side = "after",         -- composer goes below the origin
-        ratio = args.ratio or o.ratio,
+        ratio = ratio,
         focus = true,
         layout = rex.layout.block{ -- reference/lua.md, "rex.layout"
           flavor = TERMINAL,

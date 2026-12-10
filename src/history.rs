@@ -197,10 +197,38 @@ impl Paths {
             .unwrap_or_else(|| PathBuf::from("rex-composer-history.jsonl"));
         let base = BaseDirs::new();
         let home = base.as_ref().map(|b| b.home_dir().to_path_buf()).unwrap_or_default();
-        let data = base.as_ref().map(|b| b.data_dir().to_path_buf()).unwrap_or_else(|| home.join(".local/share"));
-        let shell_files = vec![home.join(".bash_history"), home.join(".zsh_history"), data.join("fish/fish_history")];
-        Self { own, ledger_dir: data.join("rex-ledger"), shell_files }
+        let xdg_data = xdg_data_home_with(
+            std::env::var_os("XDG_DATA_HOME").as_deref(),
+            &home,
+            base.as_ref().map(|b| b.data_dir()),
+        );
+        let ledger_dir = default_ledger_dir_with(std::env::var_os("REX_LEDGER_DIR").as_deref(), &xdg_data);
+        let shell_files =
+            vec![home.join(".bash_history"), home.join(".zsh_history"), xdg_data.join("fish/fish_history")];
+        Self { own, ledger_dir, shell_files }
     }
+}
+
+fn xdg_data_home_with(
+    xdg_data_home: Option<&std::ffi::OsStr>,
+    home: &Path,
+    platform_data_dir: Option<&Path>,
+) -> PathBuf {
+    if let Some(d) = xdg_data_home.filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
+    #[cfg(unix)]
+    if !home.as_os_str().is_empty() {
+        return home.join(".local/share");
+    }
+    platform_data_dir.map(Path::to_path_buf).unwrap_or_else(|| home.join(".local/share"))
+}
+
+fn default_ledger_dir_with(rex_ledger_dir: Option<&std::ffi::OsStr>, xdg_data: &Path) -> PathBuf {
+    if let Some(d) = rex_ledger_dir.filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
+    xdg_data.join("rex-ledger")
 }
 
 fn parse_shell_file(path: &Path) -> Vec<Entry> {
@@ -250,8 +278,8 @@ impl History {
                 .filter_map(|(i, e)| pat.score(Utf32Str::new(&e.text, &mut buf), &mut matcher).map(|s| (s, i, e)))
                 .collect()
         };
-        let bonus = |e: &Entry| if same_cwd(e) { 40 } else { 0 };
-        scored.sort_by(|a, b| (b.0 + bonus(b.2)).cmp(&(a.0 + bonus(a.2))).then(a.1.cmp(&b.1)));
+        let bonus = |e: &Entry| if same_cwd(e) { 40u32 } else { 0 };
+        scored.sort_by(|a, b| b.0.saturating_add(bonus(b.2)).cmp(&a.0.saturating_add(bonus(a.2))).then(a.1.cmp(&b.1)));
         scored.into_iter().map(|(_, _, e)| e).collect()
     }
 }
@@ -379,5 +407,36 @@ mod tests {
         assert!(!should_record("hunter2", &Kind::Other, true), "password prompts look like running programs");
         assert!(!should_record("hunter2", &Kind::Unknown, true));
         assert!(!should_record(" export TOKEN=x", &Kind::Shell, true), "leading space opts out");
+    }
+
+    #[test]
+    fn default_ledger_prefers_env_then_xdg_then_local_share() {
+        use std::ffi::OsStr;
+        let home = Path::new("/Users/u");
+        let mac_app_support = Path::new("/Users/u/Library/Application Support");
+        let xdg = xdg_data_home_with(None, home, Some(mac_app_support));
+        #[cfg(unix)]
+        assert_eq!(xdg, PathBuf::from("/Users/u/.local/share"));
+        assert_eq!(default_ledger_dir_with(None, &xdg), PathBuf::from("/Users/u/.local/share/rex-ledger"));
+        assert_eq!(default_ledger_dir_with(Some(OsStr::new("/custom/ledger")), &xdg), PathBuf::from("/custom/ledger"));
+        let custom_xdg = xdg_data_home_with(Some(OsStr::new("/xdg/data")), home, Some(mac_app_support));
+        assert_eq!(custom_xdg, PathBuf::from("/xdg/data"));
+        assert_eq!(default_ledger_dir_with(None, &custom_xdg), PathBuf::from("/xdg/data/rex-ledger"));
+    }
+
+    #[test]
+    fn load_tolerates_corrupt_own_history_non_utf8_shell_and_spaced_quoted_paths() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let weird = dir.path().join("dir with 'spaces' & \"quotes\"");
+        std::fs::create_dir_all(&weird).unwrap();
+        let own = weird.join("history.jsonl");
+        let zsh = weird.join(".zsh_history");
+        std::fs::write(&own, "not json\n{\"v\":1,\"ts\":10.0,\"text\":\"ok-own\",\"cwd\":null}\n").unwrap();
+        std::fs::write(&zsh, b": 20:0;echo \xff\xfe\n: 30:0;echo valid-zsh\n").unwrap();
+        let paths = Paths { own, ledger_dir: weird.join("missing-ledger"), shell_files: vec![zsh] };
+        let h = History::load(&paths);
+        assert!(h.entries.iter().any(|e| e.text == "ok-own"));
+        assert!(h.entries.iter().any(|e| e.text == "echo valid-zsh"));
+        assert!(!h.search("valid-zsh", Some(&weird.to_string_lossy())).is_empty());
     }
 }

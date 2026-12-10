@@ -280,8 +280,9 @@ impl App {
     /// drag past an edge still extends the selection.
     fn data_at(&self, col: u16, row: u16) -> (u16, u16) {
         let a = self.editor_area.get();
-        let x = col.clamp(a.x, a.right().saturating_sub(1));
-        let y = row.clamp(a.y, a.bottom().saturating_sub(1));
+        // max(a.x) keeps min <= max: clamp panics otherwise, and a resize can leave a zero-size area mid-drag.
+        let x = col.clamp(a.x, a.right().saturating_sub(1).max(a.x));
+        let y = row.clamp(a.y, a.bottom().saturating_sub(1).max(a.y));
         let (top, left) = self.editor.scroll_offset();
         let d = self.editor.screen_to_data(usize::from(y - a.y + top), usize::from(x - a.x + left));
         (d.0 as u16, d.1 as u16)
@@ -1652,5 +1653,14 @@ mod tests {
         a.on_mouse(mouse(MouseEventKind::ScrollUp, c, r));
         assert_eq!(a.editor.scroll_offset().0, top - WHEEL_ROWS as u16);
         assert!(a.text().starts_with("hello world"), "scrolling never edits");
+    }
+
+    #[test]
+    fn drag_after_the_editor_area_shrinks_to_nothing_does_not_panic() {
+        let (mut a, _w, _d) = mouse_app(None);
+        a.on_mouse(mouse(MouseEventKind::Down(LEFT), 3, 2));
+        a.editor_area.set(Rect::new(5, 5, 0, 0)); // pane resized away mid-drag
+        a.on_mouse(mouse(MouseEventKind::Drag(LEFT), 9, 9));
+        a.on_mouse(mouse(MouseEventKind::Up(LEFT), 9, 9));
     }
 }

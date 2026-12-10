@@ -155,7 +155,8 @@ pub fn classify(reply: &ProcessReply, agents: &[String]) -> TargetInfo {
     let fg = reply.foreground.as_ref().or(reply.child.as_ref());
     let Some(fg) = fg else { return TargetInfo::unknown() };
     let name = fg.name.clone().unwrap_or_else(|| "?".into());
-    let is_shell = SHELLS.contains(&name.as_str());
+    let shell_stem = stem(name.trim_start_matches('-'));
+    let is_shell = SHELLS.contains(&shell_stem.as_str());
     let kind = if is_shell {
         if fg.script.is_none() { Kind::Shell } else { Kind::Other }
     } else if let Some(a) = match_agent(fg, agents) {
@@ -280,5 +281,15 @@ mod tests {
     fn falls_back_to_child_cwd() {
         let r = parse(r#"{"child":{"name":"bash","cwd":"/a"},"foreground":{"name":"bash"}}"#);
         assert_eq!(classify(&r, &agents()).cwd.as_deref(), Some("/a"));
+    }
+
+    #[test]
+    fn login_shell_name_with_leading_dash_or_path_is_still_shell() {
+        for name in ["-zsh", "-bash", "/bin/zsh", "fish"] {
+            let r = parse(&format!(r#"{{"foreground":{{"name":"{name}"}}}}"#));
+            assert_eq!(classify(&r, &agents()).kind, Kind::Shell, "for {name}");
+        }
+        let script = parse(r#"{"foreground":{"name":"-zsh","script":"/tmp/foo.sh"}}"#);
+        assert_eq!(classify(&script, &agents()).kind, Kind::Other);
     }
 }

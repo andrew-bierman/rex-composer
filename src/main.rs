@@ -3,6 +3,7 @@
 
 mod app;
 mod clipboard;
+mod editor;
 mod history;
 mod ledger;
 mod rex;
@@ -73,6 +74,9 @@ struct Args {
     /// Leave mouse capture off, so the terminal's own selection and copy work.
     #[arg(long)]
     no_mouse: bool,
+    /// Editor mode: "auto", "builtin", "edit", "msedit", "micro", "fresh", or a custom command.
+    #[arg(long, default_value = "auto")]
+    editor: String,
 }
 
 fn main() -> Result<()> {
@@ -95,15 +99,39 @@ fn main() -> Result<()> {
     let mut agents: Vec<String> = target::DEFAULT_AGENTS.iter().map(|s| s.to_string()).collect();
     agents.extend(args.agents.iter().map(|a| a.to_lowercase()));
 
+    let active_dir = active_dir_for(&paths.own);
     let rex = RexCli { session: args.session.clone(), target: args.target.clone() };
     let probe = rex.process();
     // The hotkey pressed inside a composer targets that composer's block, which
-    // is not this sidecar's own block, so the guard above cannot see it.
-    if probe.as_ref().is_ok_and(target::is_composer) {
+    // is not this sidecar's own block, so the guard above cannot see it. On
+    // macOS, `/usr/bin/login` can also mask the child's name in `process`, so
+    // check both `process` and our own active-block marker.
+    if probe.as_ref().is_ok_and(target::is_composer) || is_active_composer(&active_dir, &args.target) {
         refuse(&format!(
             "target {} is another rex-composer; run the action from the pane you want to type into",
             args.target
         ));
+    }
+    let _active_guard =
+        std::env::var("REX_BLOCK").ok().filter(|b| !b.is_empty()).and_then(|b| ActiveGuard::register(&active_dir, &b));
+    let editor_choice = match editor::resolve_editor(&args.editor) {
+        Ok(choice) => choice,
+        Err(msg) => refuse(&msg),
+    };
+    if let editor::EditorChoice::External(resolved) = editor_choice {
+        let ext_cfg = editor::ExternalConfig {
+            after: args.after,
+            confirm: args.confirm,
+            enter: !args.no_enter,
+            enter_delay: Duration::from_millis(args.enter_delay_ms),
+            agents,
+            paths,
+            record_history: !args.no_history,
+        };
+        if let Err(e) = editor::run_external(&resolved, &ext_cfg, &rex) {
+            refuse(&format!("{e:#}"));
+        }
+        return Ok(());
     }
     let first = probe.map(|p| target::classify(&p, &agents));
     let mut app = App::new(
@@ -160,7 +188,7 @@ fn watch(app: &App) -> Option<notify::RecommendedWatcher> {
     })
     .ok()?;
     let mut watching = false;
-    let own_dir = app.paths().own.parent().map(|p| p.to_path_buf());
+    let own_dir = app.paths().own.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_path_buf());
     let [ledger_commands, ledger_flat] = ledger::command_dirs(&app.paths().ledger_dir);
     for dir in [ledger_commands, ledger_flat].into_iter().chain(own_dir) {
         watching |= w.watch(&dir, RecursiveMode::NonRecursive).is_ok();
@@ -258,4 +286,95 @@ fn run(
         }
     }
     Ok(())
+}
+
+fn active_dir_for(own_history: &std::path::Path) -> PathBuf {
+    own_history.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new(".")).join("active")
+}
+
+fn sanitize_block_id(block_id: &str) -> String {
+    block_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+}
+
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn is_active_composer(active_dir: &std::path::Path, target_block: &str) -> bool {
+    let path = active_dir.join(sanitize_block_id(target_block));
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        return false;
+    };
+    if pid_alive(pid) {
+        true
+    } else {
+        let _ = std::fs::remove_file(path);
+        false
+    }
+}
+
+struct ActiveGuard {
+    path: PathBuf,
+}
+
+impl ActiveGuard {
+    fn register(active_dir: &std::path::Path, block_id: &str) -> Option<Self> {
+        std::fs::create_dir_all(active_dir).ok()?;
+        let path = active_dir.join(sanitize_block_id(block_id));
+        std::fs::write(&path, std::process::id().to_string()).ok()?;
+        Some(Self { path })
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_guard_detects_live_composer_and_cleans_up_on_drop() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let active_dir = dir.path().join("active");
+        {
+            let _g = ActiveGuard::register(&active_dir, "block:123").unwrap();
+            assert!(is_active_composer(&active_dir, "block:123"));
+            assert!(!is_active_composer(&active_dir, "block:other"));
+        }
+        assert!(!is_active_composer(&active_dir, "block:123"));
+    }
+
+    #[test]
+    fn stale_active_marker_is_ignored_and_removed() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let active_dir = dir.path().join("active");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        let marker = active_dir.join(sanitize_block_id("block:stale"));
+        std::fs::write(&marker, "999999999").unwrap();
+        assert!(!is_active_composer(&active_dir, "block:stale"));
+        assert!(!marker.exists());
+    }
 }
