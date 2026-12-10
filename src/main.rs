@@ -2,6 +2,7 @@
 //! See README.md and docs/DESIGN.md.
 
 mod app;
+mod editor;
 mod history;
 mod ledger;
 mod rex;
@@ -69,6 +70,9 @@ struct Args {
     /// Do not read shell history files at all.
     #[arg(long)]
     no_shell_history: bool,
+    /// Editor mode: "auto", "builtin", "edit", "msedit", "micro", "fresh", or a custom command.
+    #[arg(long, default_value = "auto")]
+    editor: String,
 }
 
 fn main() -> Result<()> {
@@ -104,10 +108,27 @@ fn main() -> Result<()> {
             args.target
         ));
     }
-    let _active_guard = std::env::var("REX_BLOCK")
-        .ok()
-        .filter(|b| !b.is_empty())
-        .and_then(|b| ActiveGuard::register(&active_dir, &b));
+    let _active_guard =
+        std::env::var("REX_BLOCK").ok().filter(|b| !b.is_empty()).and_then(|b| ActiveGuard::register(&active_dir, &b));
+    let editor_choice = match editor::resolve_editor(&args.editor) {
+        Ok(choice) => choice,
+        Err(msg) => refuse(&msg),
+    };
+    if let editor::EditorChoice::External(resolved) = editor_choice {
+        let ext_cfg = editor::ExternalConfig {
+            after: args.after,
+            confirm: args.confirm,
+            enter: !args.no_enter,
+            enter_delay: Duration::from_millis(args.enter_delay_ms),
+            agents,
+            paths,
+            record_history: !args.no_history,
+        };
+        if let Err(e) = editor::run_external(&resolved, &ext_cfg, &rex) {
+            refuse(&format!("{e:#}"));
+        }
+        return Ok(());
+    }
     let first = probe.map(|p| target::classify(&p, &agents));
     let mut app = App::new(
         Config {
@@ -162,12 +183,7 @@ fn watch(app: &App) -> Option<notify::RecommendedWatcher> {
     })
     .ok()?;
     let mut watching = false;
-    let own_dir = app
-        .paths()
-        .own
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.to_path_buf());
+    let own_dir = app.paths().own.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_path_buf());
     let [ledger_commands, ledger_flat] = ledger::command_dirs(&app.paths().ledger_dir);
     for dir in [ledger_commands, ledger_flat].into_iter().chain(own_dir) {
         watching |= w.watch(&dir, RecursiveMode::NonRecursive).is_ok();
@@ -263,18 +279,11 @@ fn run(
 }
 
 fn active_dir_for(own_history: &std::path::Path) -> PathBuf {
-    own_history
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."))
-        .join("active")
+    own_history.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new(".")).join("active")
 }
 
 fn sanitize_block_id(block_id: &str) -> String {
-    block_id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect()
+    block_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
 }
 
 fn pid_alive(pid: u32) -> bool {
