@@ -31,6 +31,8 @@ The baseline is [`1a3bcb684ca39`](https://github.com/andrew-bierman/rex-composer
 
 **4. Verify prompt folding and submit timing.** rxco-vz6r covers the real Claude Code and Codex experience or the agent set Andrew selects for launch. Check multiline delivery, submit exactly once, and no-Enter behavior in disposable contexts. Capture the tested versions and the approved Enter delay. The automated smoke records bytes from a fake agent.
 
+The gate is open pending runs with approved disposable Claude Code and Codex accounts. [Real-agent delivery evidence](real-agent-delivery.md)
+
 ### Draft recovery on transport failure
 
 **5. Reconcile the existing recovery work.** `rxco-ywh` overlaps the failure and retry assertions in PR #3. Its owner should compare those tests with the acceptance scope, then verify any outstanding real-server recovery case. The evidence needs to show preserved draft text, origin focus, and freedom from duplicate paste when retrying.
