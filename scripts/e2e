@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export TMPDIR="${TMPDIR:-$HOME/.cache/rex-e2e}"
+mkdir -p "$TMPDIR"
+rex version
+cargo build --locked
+python3 -I tests/minimal-path-e2e.py
+REX_COMPOSER_BIN=target/debug/rex-composer bash scripts/smoke.sh

@@ -71,19 +71,19 @@ fn resolve_editor_with(
     }
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
         for name in AUTO_EDITORS {
-            if let Some(resolved) = resolve_command(name, path_env, home) {
+            if let Some(resolved) = resolve_command(name, path_env, home, true) {
                 return Ok(EditorChoice::External(resolved));
             }
         }
         for env_val in [visual, editor_env].into_iter().flatten() {
             let s = env_val.to_string_lossy();
-            if let Some(resolved) = resolve_command(&s, path_env, home) {
+            if let Some(resolved) = resolve_command(&s, path_env, home, false) {
                 return Ok(EditorChoice::External(resolved));
             }
         }
         return Ok(EditorChoice::Builtin);
     }
-    resolve_command(trimmed, path_env, home)
+    resolve_command(trimmed, path_env, home, false)
         .map(EditorChoice::External)
         .ok_or_else(|| format!("external editor `{trimmed}` not found"))
 }
@@ -119,7 +119,12 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn resolve_command(cmd_spec: &str, path_env: Option<&OsStr>, home: Option<&OsStr>) -> Option<ResolvedEditor> {
+fn resolve_command(
+    cmd_spec: &str,
+    path_env: Option<&OsStr>,
+    home: Option<&OsStr>,
+    automatic: bool,
+) -> Option<ResolvedEditor> {
     let trimmed = cmd_spec.trim();
     if trimmed.is_empty() {
         return None;
@@ -142,10 +147,18 @@ fn resolve_command(cmd_spec: &str, path_env: Option<&OsStr>, home: Option<&OsStr
         return is_executable_file(&p).then_some(ResolvedEditor { program: p, extra_args });
     }
 
+    // Skip Arch's edit -> ex line editor only during automatic discovery.
+    // Keep searching for Microsoft Edit under the user's install prefix.
+    let usable = |candidate: &Path| {
+        is_executable_file(candidate)
+            && !(automatic
+                && prog == "edit"
+                && std::fs::read_link(candidate).is_ok_and(|p| p.file_name() == Some(OsStr::new("ex"))))
+    };
     if let Some(paths) = path_env {
         for dir in std::env::split_paths(paths) {
             let candidate = dir.join(&prog);
-            if is_executable_file(&candidate) {
+            if usable(&candidate) {
                 return Some(ResolvedEditor { program: candidate, extra_args });
             }
         }
@@ -164,7 +177,7 @@ fn resolve_command(cmd_spec: &str, path_env: Option<&OsStr>, home: Option<&OsStr
 
     for dir in fallbacks {
         let candidate = dir.join(&prog);
-        if is_executable_file(&candidate) {
+        if usable(&candidate) {
             return Some(ResolvedEditor { program: candidate, extra_args });
         }
     }

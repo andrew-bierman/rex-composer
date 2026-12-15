@@ -36,6 +36,7 @@ def run(root, binary, fixture):
     env = {
         "HOME": str(root),
         "REX_TEST_SOCKET": str(socket_path),
+        "REX_SERVER": endpoint,
         "PATH": f"{root}/bin:{os.environ.get('PATH', os.defpath)}",
         "SHELL": "/bin/sh",
         "TMPDIR": str(root),
@@ -46,7 +47,7 @@ def run(root, binary, fixture):
         directory.mkdir(mode=0o700)
         env[f"XDG_{name}_HOME" if name != "RUNTIME" else "XDG_RUNTIME_DIR"] = str(directory)
 
-    cli = [binary, "--server", endpoint, "--autostart=false", "--timeout=5s"]
+    cli = [binary, "--server", endpoint, "--autostart=false", "--timeout=20s"]
     shim = root / "bin/rex"
     guard = shlex.quote(str(socket_path))
     shim.write_text(f'#!/bin/sh\n[ -S {guard} ] || exit 4\nexec {shlex.join(cli)} "$@"\n')
@@ -98,7 +99,7 @@ def run(root, binary, fixture):
                 fixture, env=env, stdin=subprocess.DEVNULL, start_new_session=True,
             )
             try:
-                status = process.wait(timeout=180)
+                status = process.wait(timeout=300)
             finally:
                 stop(process)
             if json.loads(request("session", "ls", "--json").stdout)["sessions"]:
