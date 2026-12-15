@@ -30,8 +30,10 @@ export TMPDIR=$WORK/tmp
 mkdir -p "$TMPDIR" "$WORK/ledger"
 BIN=$WORK/rex-composer
 # Rex prepends its own executable directory to pane PATH. Restore the socket-pinned shim.
+# The sidecar checks REX_BIN_DIR before PATH, so pin both.
 {
   printf '#!/usr/bin/env bash\n'
+  printf 'export REX_BIN_DIR=%q\n' "$HOME/bin"
   printf 'export PATH=%q:"$PATH"\n' "$HOME/bin"
   printf 'exec %q "$@"\n' "$SIDECAR"
 } > "$BIN"
@@ -88,7 +90,7 @@ def lua_string(path):
 
 module, binary, history, ledger = map(lua_string, sys.argv[1:])
 print(f"""dofile({module}).setup{{
-  bin = {binary}, history_file = {history}, ledger_dir = {ledger},
+  editor = "builtin", bin = {binary}, history_file = {history}, ledger_dir = {ledger},
   enter_delay_ms = 150, agents = {{ "python", "python3" }},
 }}""")
 PY
@@ -113,7 +115,10 @@ sleep 0.5
 screen_has "$COMP" 'echo two' && screen_has "$COMP" 'echo one' && ok "A: shift+enter produced a two-line draft" || { bad "A: draft: $(cap "$COMP")"; }
 sk "$COMP" enter
 wait_for "$ORIGIN" '^two$' && wait_for "$ORIGIN" '^one$' && ok "A: both lines ran in the origin pane" || bad "A: origin: $(cap "$ORIGIN")"
-sleep 0.5
+for _ in $(seq 80); do
+  [ "$(blocks)" = "$ORIGIN" ] && break
+  sleep 0.25
+done
 [ "$(blocks)" = "$ORIGIN" ] && ok "A: composer pane closed itself" || bad "A: blocks: $(blocks)"
 [ "$(focused)" = "$ORIGIN" ] && ok "A: focus returned to origin" || bad "A: focus: $(focused)"
 grep -q 'echo one\\necho two' "$WORK/history.jsonl" && ok "A: submission saved to composer history" || bad "A: history file"
