@@ -72,6 +72,14 @@ fn resolve_editor_with(
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
         for name in AUTO_EDITORS {
             if let Some(resolved) = resolve_command(name, path_env, home) {
+                // Arch ships edit -> ex. Opening that alias starts line mode,
+                // not the interactive Microsoft Edit expected by auto mode.
+                if *name == "edit"
+                    && std::fs::read_link(&resolved.program)
+                        .is_ok_and(|target| target.file_name() == Some(OsStr::new("ex")))
+                {
+                    continue;
+                }
                 return Ok(EditorChoice::External(resolved));
             }
         }
