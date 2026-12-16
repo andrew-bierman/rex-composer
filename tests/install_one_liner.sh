@@ -62,12 +62,16 @@ PREFIX_DIR="$WORK/prefix"
 mkdir -p "$HOME_DIR" "$CFG_DIR"
 
 REF_SHA="$(git -C "$ROOT" rev-parse HEAD)"
+REAL_RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+REAL_CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 
 OUT="$(
   cat "$ROOT/install.sh" | env -i \
     HOME="$HOME_DIR" \
     PATH="$CLEAN_PATH" \
     TMPDIR="$SCRATCH_BASE" \
+    RUSTUP_HOME="$REAL_RUSTUP_HOME" \
+    CARGO_HOME="$REAL_CARGO_HOME" \
     REX_COMPOSER_DIR="$PLUG_DIR" \
     REX_CONFIG_DIR="$CFG_DIR" \
     PREFIX="$PREFIX_DIR" \
