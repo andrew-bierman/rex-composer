@@ -65,25 +65,45 @@ fn resolve_editor_with(
     visual: Option<&OsStr>,
     editor_env: Option<&OsStr>,
 ) -> Result<EditorChoice, String> {
+    resolve_editor_in(
+        spec,
+        path_env,
+        home,
+        std::env::var_os("AMBER_PREFIX").as_deref(),
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        visual,
+        editor_env,
+    )
+}
+
+fn resolve_editor_in(
+    spec: &str,
+    path_env: Option<&OsStr>,
+    home: Option<&OsStr>,
+    amber_prefix: Option<&OsStr>,
+    xdg_data_home: Option<&OsStr>,
+    visual: Option<&OsStr>,
+    editor_env: Option<&OsStr>,
+) -> Result<EditorChoice, String> {
     let trimmed = spec.trim();
     if trimmed.eq_ignore_ascii_case("builtin") {
         return Ok(EditorChoice::Builtin);
     }
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
         for name in AUTO_EDITORS {
-            if let Some(resolved) = resolve_command(name, path_env, home, true) {
+            if let Some(resolved) = resolve_command_in(name, path_env, home, amber_prefix, xdg_data_home, true) {
                 return Ok(EditorChoice::External(resolved));
             }
         }
         for env_val in [visual, editor_env].into_iter().flatten() {
             let s = env_val.to_string_lossy();
-            if let Some(resolved) = resolve_command(&s, path_env, home, false) {
+            if let Some(resolved) = resolve_command_in(&s, path_env, home, amber_prefix, xdg_data_home, false) {
                 return Ok(EditorChoice::External(resolved));
             }
         }
         return Ok(EditorChoice::Builtin);
     }
-    resolve_command(trimmed, path_env, home, false)
+    resolve_command_in(trimmed, path_env, home, amber_prefix, xdg_data_home, false)
         .map(EditorChoice::External)
         .ok_or_else(|| format!("external editor `{trimmed}` not found"))
 }
@@ -119,10 +139,12 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn resolve_command(
+fn resolve_command_in(
     cmd_spec: &str,
     path_env: Option<&OsStr>,
     home: Option<&OsStr>,
+    amber_prefix: Option<&OsStr>,
+    xdg_data_home: Option<&OsStr>,
     automatic: bool,
 ) -> Option<ResolvedEditor> {
     let trimmed = cmd_spec.trim();
@@ -165,8 +187,15 @@ fn resolve_command(
     }
 
     let mut fallbacks = Vec::new();
+    if let Some(ap) = amber_prefix.filter(|p| !p.is_empty()) {
+        fallbacks.push(Path::new(ap).join("bin"));
+    }
+    if let Some(xdg) = xdg_data_home.filter(|p| !p.is_empty()) {
+        fallbacks.push(Path::new(xdg).join("rex/plugins/.amber/bin"));
+    }
     if let Some(h) = home.filter(|h| !h.is_empty()) {
         let h = Path::new(h);
+        fallbacks.push(h.join(".local/share/rex/plugins/.amber/bin"));
         fallbacks.push(h.join(".local/bin"));
         fallbacks.push(h.join(".cargo/bin"));
     }
@@ -559,6 +588,86 @@ mod tests {
         assert!(rex.pasted.borrow().is_empty());
         assert_eq!(*rex.enters.borrow(), 0);
         assert_eq!(std::fs::read_dir(&drafts).unwrap().count(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_auto_falls_back_to_builtin_when_env_unset_and_nvim_absent() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-editor-fallback");
+        let _ = std::fs::remove_dir_all(&root);
+        let fake_usr_bin = root.join("usr-bin");
+        // Even with vi/vim/nano on minimal PATH, auto falls back to builtin when
+        // edit/msedit/micro/fresh, $VISUAL/$EDITOR, and nvim are absent.
+        make_exec(&fake_usr_bin, "vim");
+        make_exec(&fake_usr_bin, "vi");
+        make_exec(&fake_usr_bin, "nano");
+
+        let chosen =
+            resolve_editor_in("auto", Some(fake_usr_bin.as_os_str()), Some(root.as_os_str()), None, None, None, None)
+                .unwrap();
+        assert_eq!(chosen, EditorChoice::Builtin);
+
+        // If $EDITOR=nvim but nvim is missing, auto still falls back to builtin.
+        let chosen_missing_env = resolve_editor_in(
+            "auto",
+            Some(fake_usr_bin.as_os_str()),
+            Some(root.as_os_str()),
+            None,
+            None,
+            None,
+            Some(OsStr::new("nvim")),
+        )
+        .unwrap();
+        assert_eq!(chosen_missing_env, EditorChoice::Builtin);
+
+        // Explicit editor=nvim errors cleanly when nvim is absent.
+        assert!(
+            resolve_editor_in("nvim", Some(fake_usr_bin.as_os_str()), Some(root.as_os_str()), None, None, None, None)
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_finds_amber_prefix_and_default_amber_bin_under_minimal_path() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-editor-amber");
+        let _ = std::fs::remove_dir_all(&root);
+        let amber_prefix = root.join("custom-amber");
+        let default_amber_bin = root.join(".local/share/rex/plugins/.amber/bin");
+        let from_amber_prefix = make_exec(&amber_prefix.join("bin"), "micro");
+        let from_default_amber = make_exec(&default_amber_bin, "fresh");
+
+        let chosen_prefix = resolve_editor_in(
+            "micro",
+            Some(OsStr::new("/usr/bin:/bin")),
+            Some(root.as_os_str()),
+            Some(amber_prefix.as_os_str()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            chosen_prefix,
+            EditorChoice::External(ResolvedEditor { program: from_amber_prefix, extra_args: vec![] })
+        );
+
+        let chosen_default = resolve_editor_in(
+            "fresh",
+            Some(OsStr::new("/usr/bin:/bin")),
+            Some(root.as_os_str()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            chosen_default,
+            EditorChoice::External(ResolvedEditor { program: from_default_amber, extra_args: vec![] })
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

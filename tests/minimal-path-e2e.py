@@ -76,14 +76,16 @@ def run_test(repo_root: Path, rex_bin: str, sidecar_bin: Path):
         weird_history = weird_dir / "history.jsonl"
         weird_history.write_text("bad-json-line\n\xff\xfe\n")
 
+        hist_json = json.dumps(str(root / "composer-history.jsonl"))
         init_lua = root / "init.lua"
         init_lua.write_text(
             f'local M = dofile("{repo_root}/lua/rex_composer.lua")\n'
-            'M.setup{editor="builtin"}\n'
-            'M.setup{ editor = "builtin", action = "composer_open_bare", bin = "rex-composer" }\n'
+            f'M.setup{{editor="builtin", history_file = {hist_json}}}\n'
+            f'M.setup{{ editor = "builtin", action = "composer_open_bare", bin = "rex-composer", history_file = {hist_json} }}\n'
             'M.setup{ action = "composer_open_missing", bin = "/nonexistent/rex-composer-missing" }\n'
             f'M.setup{{ editor = "builtin", action = "composer_open_weird", bin = "rex-composer", after = "stay", ledger_dir = {json.dumps(str(weird_dir / "ledger"))}, history_file = {json.dumps(str(weird_history))} }}\n'
-            'M.setup{ action = "composer_open_ext", bin = "rex-composer", confirm = "never" }\n'
+            f'M.setup{{ action = "composer_open_ext", bin = "rex-composer", confirm = "never", history_file = {hist_json} }}\n'
+            f'M.setup{{ action = "composer_open_auto", bin = "rex-composer", history_file = {hist_json} }}\n'
         )
 
         # True minimal launchd/systemd environment: PATH=/usr/bin:/bin ONLY.
@@ -238,6 +240,9 @@ def run_test(repo_root: Path, rex_bin: str, sidecar_bin: Path):
                     f"origin pane did not receive external editor multiline draft:\n{origin_ext}\n--- comp_ext ---\n{comp_cap}\n--- server.log ---\n{log_path.read_text()}"
                 )
             drafts_dir = root / ".cache/rex-composer/drafts"
+            if not drafts_dir.is_dir() and os.uname().sysname == "Darwin":
+                # macOS /usr/bin/login resets HOME inside terminal blocks to the user's real home.
+                drafts_dir = Path.home() / ".cache/rex-composer/drafts"
             assert drafts_dir.is_dir() and list(drafts_dir.iterdir()) == [], (
                 f"drafts dir not cleaned up: {list(drafts_dir.iterdir()) if drafts_dir.exists() else 'missing'}"
             )
@@ -262,7 +267,18 @@ def run_test(repo_root: Path, rex_bin: str, sidecar_bin: Path):
             assert "[shell]" in cap_bi, f"explicit editor=builtin failed to open TUI:\n{cap_bi}"
             rex_cmd("send-key", "-s", sid, "-b", comp_bi, "esc")
             time.sleep(0.3)
-            print("PASS 10/10: explicit editor=builtin opens built-in Ratatui composer")
+            print("PASS 10/11: explicit editor=builtin opens built-in Ratatui composer")
+
+            # 11. editor="auto" with $EDITOR/$VISUAL unset and nvim absent falls back to built-in TUI.
+            opened_auto = json.loads(
+                rex_cmd("do", "composer_open_auto", "-s", sid, "-b", bid, "--json").stdout
+            )
+            comp_auto = opened_auto["block_ids"][0]
+            cap_auto = wait_screen(comp_auto, "[shell]")
+            assert "[shell]" in cap_auto, f"editor=auto fallback failed to open built-in TUI:\n{cap_auto}"
+            rex_cmd("send-key", "-s", sid, "-b", comp_auto, "esc")
+            time.sleep(0.3)
+            print("PASS 11/11: editor=auto with unset EDITOR/VISUAL falls back to built-in TUI")
 
             rex_cmd("kill", sid)
         finally:
