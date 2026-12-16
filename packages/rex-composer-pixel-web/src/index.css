@@ -6,13 +6,16 @@
   --bg: #ffffff;
   --surface: #f7f7f8;
   --surface-hover: #ececef;
-  --surface-active: #e2e2e7;
+  --surface-active: color-mix(in srgb, var(--text) 12%, var(--surface));
   --border: #e2e2e6;
   --text: #111114;
   --text-muted: #5c5c66;
-  --text-subtle: #8b8b96;
+  --text-subtle: color-mix(in srgb, var(--text-muted) 65%, var(--bg));
   --accent: #2563eb;
   --accent-fg: #ffffff;
+  --success: #16a34a;
+  --danger: #dc2626;
+  --warn: #d97706;
   --radius-panel: 6px;
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
@@ -22,13 +25,16 @@
   --bg: #0c0c0e;
   --surface: #141417;
   --surface-hover: #1d1d22;
-  --surface-active: #27272e;
+  --surface-active: color-mix(in srgb, var(--text) 12%, var(--surface));
   --border: #25252b;
   --text: #ececf0;
   --text-muted: #9898a3;
-  --text-subtle: #65656f;
+  --text-subtle: color-mix(in srgb, var(--text-muted) 65%, var(--bg));
   --accent: #3b82f6;
   --accent-fg: #ffffff;
+  --success: #22c55e;
+  --danger: #ef4444;
+  --warn: #f59e0b;
 }
 
 @theme inline {
@@ -44,6 +50,9 @@
   --color-text-subtle: var(--text-subtle);
   --color-accent: var(--accent);
   --color-accent-fg: var(--accent-fg);
+  --color-success: var(--success);
+  --color-danger: var(--danger);
+  --color-warn: var(--warn);
   --radius-panel: var(--radius-panel);
 }
 

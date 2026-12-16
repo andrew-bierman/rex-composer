@@ -20,6 +20,7 @@ local defaults = {
   placement = "auto",       -- "auto", "panel", or "split"
   panel_bounds = { 0.12, 0.56, 0.76, 0.36 }, -- normalized { x, y, w, h } for floating panel
   transparent = true,       -- enable transparent PixelGUI WebView window
+  theme = nil,              -- optional PixelGUI theme preset name
   key = nil,                -- optional key to bind, e.g. "ctrl+alt+e"
   ratio = 0.75,             -- share of the space the original pane keeps
   after = "close",          -- "close" or "stay"
@@ -136,6 +137,10 @@ function M.pixel_command(o, ctx, pixel_bin)
   }
   if not o.enter then cmd[#cmd + 1] = "--no-enter" end
   if o.transparent then cmd[#cmd + 1] = "--transparent" end
+  if o.theme and o.theme ~= "" then
+    cmd[#cmd + 1] = "--theme"
+    cmd[#cmd + 1] = o.theme
+  end
   if o.no_history then cmd[#cmd + 1] = "--no-history" end
   if o.history_file and o.history_file ~= "" then
     cmd[#cmd + 1] = "--history-file"
@@ -230,6 +235,9 @@ function M.setup(opts, ctx)
   if type(o.transparent) ~= "boolean" then
     error("composer_open: transparent must be a boolean, got " .. type(o.transparent), 0)
   end
+  if o.theme ~= nil and type(o.theme) ~= "string" then
+    error("composer_open: theme must be a string, got " .. type(o.theme), 0)
+  end
   local prefix = type(ctx) == "table" and (ctx.prefix or ctx.plugin_dir) or nil
   local raw_bin = (type(o.bin) == "string" and o.bin ~= "") and o.bin or nil
   o.bin = M.resolve_binary(raw_bin or "rex-composer", { prefix = prefix })
@@ -241,7 +249,7 @@ function M.setup(opts, ctx)
     category = "Composer",
     keywords = "composer prompt editor multiline agent",
     -- Declared so a typo on the CLI is rejected (customize/actions.md, "Arguments").
-    args = { ratio = "number?", after = "string?", editor = "string?", renderer = "string?", placement = "string?" },
+    args = { ratio = "number?", after = "string?", editor = "string?", renderer = "string?", placement = "string?", theme = "string?" },
     run = function(ctx, args)
       -- ctx.session_id and ctx.block_id are documented ctx fields.
       if not ctx.block_id or not ctx.session_id then
@@ -284,6 +292,10 @@ function M.setup(opts, ctx)
       validate_renderer(run_opts.renderer)
       run_opts.placement = args.placement or o.placement
       validate_placement(run_opts.placement)
+      run_opts.theme = args.theme or o.theme
+      if run_opts.theme ~= nil and type(run_opts.theme) ~= "string" then
+        error("composer_open: theme must be a string, got " .. type(run_opts.theme), 0)
+      end
 
       local command
       local use_pixel = false

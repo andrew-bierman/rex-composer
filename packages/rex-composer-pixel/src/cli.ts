@@ -29,6 +29,7 @@ Options:
   --enter-delay-ms <n>    Delay between paste and Enter in ms (default: 80)
   --no-enter              Default to Paste-only instead of Send + Enter
   --transparent           Enable transparent PixelGUI WebView window
+  --theme <name>          Theme preset name (e.g. tokyo-night, dark, light)
   --history-file <path>   Override composer history JSONL file path
   --no-history            Do not read or write composer history
   --agent <name>          Extra process name to treat as an agent (repeatable)
@@ -46,6 +47,7 @@ export interface ParsedArgs {
   enterDelayMs: number;
   enter: boolean;
   transparent: boolean;
+  theme?: string;
   historyFile?: string;
   noHistory: boolean;
   extraAgents: string[];
@@ -115,6 +117,9 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
       parsed.enter = false;
     } else if (arg === "--transparent") {
       parsed.transparent = true;
+    } else if (arg === "--theme") {
+      if (i + 1 >= argv.length) throw new Error("--theme requires a theme name.");
+      parsed.theme = argv[++i];
     } else if (arg === "--history-file") {
       if (i + 1 >= argv.length) throw new Error("--history-file requires a path.");
       parsed.historyFile = path.resolve(argv[++i]);
@@ -348,6 +353,7 @@ function resolvePixelAppEntry(): string {
 async function runPixelHost(
   bridgeUrl: string,
   transparent: boolean,
+  theme?: string,
   onSpawned?: (killFn: () => void) => void,
 ): Promise<number> {
   const pixelPkgDir = findPixelPackageDir();
@@ -357,10 +363,16 @@ async function runPixelHost(
     ...process.env,
     REX_COMPOSER_BRIDGE_URL: bridgeUrl,
     REX_COMPOSER_TRANSPARENT: transparent ? "1" : "0",
+    ...(theme ? { REX_COMPOSER_THEME: theme } : {}),
   };
   delete env.ELECTRON_RUN_AS_NODE;
 
-  const extraArgs = ["--url", bridgeUrl, ...(transparent ? ["--transparent"] : [])];
+  const extraArgs = [
+    "--url",
+    bridgeUrl,
+    ...(transparent ? ["--transparent"] : []),
+    ...(theme ? ["--theme", theme] : []),
+  ];
   const pixelBin = resolvePixelBinPath(pixelPkgDir);
   const jsRuntime = findJsRuntime();
 
@@ -521,7 +533,7 @@ async function main(): Promise<number> {
   }
 
   try {
-    return await runPixelHost(bridge.url, parsed.transparent, (fn) => {
+    return await runPixelHost(bridge.url, parsed.transparent, parsed.theme, (fn) => {
       killHost = fn;
     });
   } finally {

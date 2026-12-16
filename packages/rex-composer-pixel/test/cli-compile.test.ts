@@ -10,6 +10,11 @@ import {
   parseCliArgs,
   resolvePixelBinPath,
 } from "../src/cli";
+import {
+  buildWebViewUrl,
+  formatTerminalThemePayload,
+  parsePixelAppConfig,
+} from "../src/pixel-config";
 
 const BINARY_PATH = path.resolve(import.meta.dir, "../dist/rex-composer-pixel");
 
@@ -183,5 +188,86 @@ describe("compiled dist/rex-composer-pixel binary & CLI", () => {
       if (prevPath !== undefined) process.env.PATH = prevPath;
       else delete process.env.PATH;
     }
+  });
+
+  test("parseCliArgs and parsePixelAppConfig handle --theme and REX_COMPOSER_THEME", () => {
+    const cliOpen = parseCliArgs([
+      "open",
+      "--target",
+      "block:1",
+      "--session",
+      "session:1",
+      "--theme",
+      "tokyo-night",
+    ]);
+    expect(cliOpen.theme).toBe("tokyo-night");
+
+    const cliServe = parseCliArgs([
+      "serve",
+      "--target",
+      "block:1",
+      "--session",
+      "session:1",
+      "--theme",
+      "nord",
+    ]);
+    expect(cliServe.theme).toBe("nord");
+
+    expect(() =>
+      parseCliArgs(["open", "--target", "block:1", "--session", "session:1", "--theme"]),
+    ).toThrow("--theme requires a theme name");
+
+    const appFromEnv = parsePixelAppConfig([], {
+      REX_COMPOSER_BRIDGE_URL: "http://127.0.0.1:4321/?token=abc",
+      REX_COMPOSER_THEME: "gruvbox-dark",
+    });
+    expect(appFromEnv.theme).toBe("gruvbox-dark");
+
+    const appFromArg = parsePixelAppConfig(
+      ["--url", "http://127.0.0.1:4321/?token=abc", "--theme", "catppuccin-mocha"],
+      { REX_COMPOSER_THEME: "gruvbox-dark" },
+    );
+    expect(appFromArg.theme).toBe("catppuccin-mocha");
+  });
+
+  test("formatTerminalThemePayload and buildWebViewUrl encode terminalTheme and themePreset", () => {
+    const payload = formatTerminalThemePayload({
+      bg: [26, 27, 38, 255],
+      fg: [192, 202, 245, 255],
+      muted: [154, 165, 206, 255],
+      disabled: [86, 95, 137, 255],
+      accent: [122, 162, 247, 255],
+      field: [36, 40, 59, 255],
+      fieldBorder: [59, 66, 97, 255],
+      hover: [47, 53, 73, 255],
+      hoverStrong: [65, 72, 104, 255],
+      hairline: [47, 53, 73, 255],
+      selection: [51, 70, 124, 255],
+      red: [247, 118, 142, 255],
+      green: [158, 206, 106, 255],
+      yellow: [224, 175, 104, 255],
+      magenta: [187, 154, 247, 255],
+      cyan: [125, 207, 255, 255],
+    });
+
+    expect(payload.bg).toBe("#1a1b26");
+    expect(payload.text).toBe("#c0caf5");
+    expect(payload.accent).toBe("#7aa2f7");
+    expect(payload.danger).toBe("#f7768e");
+    expect(payload.success).toBe("#9ece6a");
+    expect(payload.warn).toBe("#e0af68");
+    expect(payload.isDark).toBe(true);
+
+    const urlStr = buildWebViewUrl("http://127.0.0.1:4321/?token=abc", {
+      terminalTheme: payload,
+      themePreset: "tokyo-night",
+    });
+    const parsed = new URL(urlStr);
+    expect(parsed.searchParams.get("token")).toBe("abc");
+    expect(parsed.searchParams.get("themePreset")).toBe("tokyo-night");
+    const encoded = parsed.searchParams.get("terminalTheme");
+    expect(encoded).toBeTruthy();
+    const decoded = JSON.parse(Buffer.from(encoded!, "base64url").toString("utf8"));
+    expect(decoded).toEqual(payload);
   });
 });

@@ -138,6 +138,7 @@ do
 
   opts.enter = false
   opts.transparent = false
+  opts.theme = "tokyo-night"
   opts.no_history = true
   opts.history_file = "/tmp/hist.jsonl"
   assert_list_eq(
@@ -151,10 +152,11 @@ do
       "--confirm", "auto",
       "--enter-delay-ms", "80",
       "--no-enter",
+      "--theme", "tokyo-night",
       "--no-history",
       "--history-file", "/tmp/hist.jsonl",
     },
-    "M.pixel_command with no-enter, no-transparent, history"
+    "M.pixel_command with no-enter, no-transparent, theme, history"
   )
 end
 
@@ -204,6 +206,7 @@ assert_eq(M.resolve_placement({ placement = "auto" }, false), "split", "auto wit
 -- Validation in setup
 assert_throws(function() M.setup({ renderer = "bogus" }) end, "invalid renderer", "invalid renderer")
 assert_throws(function() M.setup({ transparent = "yes" }) end, "transparent must be a boolean", "invalid transparent")
+assert_throws(function() M.setup({ theme = 123 }) end, "theme must be a string", "invalid theme")
 assert_throws(function() M.setup({ placement = "floating" }) end, "invalid placement", "invalid placement")
 assert_throws(function() M.setup({ panel_bounds = { 0.1, 0.2, 0.3 } }) end, "4-element array", "invalid panel_bounds length")
 assert_throws(function() M.setup({ panel_bounds = { 0.1, 0.2, 0, 0.3 } }) end, "width and height must be > 0", "zero panel_bounds width")
