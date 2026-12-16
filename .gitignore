@@ -1,5 +1,7 @@
 # build output
 target/
+packages/*/dist/
+packages/*/node_modules/
 # local state and caches
 .cache/
 *.log

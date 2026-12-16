@@ -1,0 +1,359 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+export interface ProcInfo {
+  name?: string | null;
+  argv0?: string | null;
+  script?: string | null;
+  cwd?: string | null;
+}
+
+export interface ProcessReply {
+  child?: ProcInfo | null;
+  foreground?: ProcInfo | null;
+  home?: string | null;
+}
+
+export interface Modes {
+  bracketedPaste: boolean;
+}
+
+export type TargetKind = "shell" | "agent" | "other" | "unknown";
+
+export interface TargetInfo {
+  kind: TargetKind;
+  agentName?: string;
+  name: string;
+  cwd: string | null;
+  home: string | null;
+}
+
+export type ConfirmMode = "auto" | "always" | "never";
+
+export interface SendPlan {
+  text: string;
+  enter: boolean;
+  confirm: string | null;
+  stripped: number;
+}
+
+export interface RexTransport {
+  process(): Promise<ProcessReply>;
+  modes(): Promise<Modes>;
+  paste(text: string): Promise<void>;
+  pressEnter(): Promise<void>;
+  focusOrigin(): Promise<void>;
+}
+
+const SHELLS = new Set(["bash", "zsh", "fish", "sh", "dash", "ksh", "nu", "xonsh", "elvish"]);
+export const DEFAULT_AGENTS = ["claude", "codex", "gemini", "opencode"];
+const JS_RUNTIMES = new Set(["node", "bun", "deno"]);
+
+function basename(filePath: string): string {
+  const idx = filePath.lastIndexOf("/");
+  return idx >= 0 ? filePath.slice(idx + 1) : filePath;
+}
+
+function stem(filePath: string): string {
+  const base = basename(filePath).toLowerCase();
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(0, dot) : base;
+}
+
+function inAgentPackage(script: string, agent: string): boolean {
+  const parts = script.split("/");
+  const i = parts.lastIndexOf("node_modules");
+  if (i < 0) return false;
+  for (let j = i + 1; j < parts.length - 1; j += 1) {
+    const d = parts[j].toLowerCase();
+    if (d === agent || d === `${agent}-code` || d === `${agent}-cli`) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchAgent(p: ProcInfo, agents: string[]): string | undefined {
+  for (const field of [p.name, p.argv0]) {
+    if (!field) continue;
+    const t = stem(field);
+    const found = agents.find((a) => a === t);
+    if (found) return found;
+  }
+  const interpRaw = p.name ?? p.argv0;
+  if (!interpRaw) return undefined;
+  const interp = stem(interpRaw);
+  if (!JS_RUNTIMES.has(interp)) return undefined;
+  const script = p.script;
+  if (!script) return undefined;
+  const s = stem(script);
+  return agents.find((a) => a === s || inAgentPackage(script, a));
+}
+
+export function isComposerProcess(reply: ProcessReply): boolean {
+  for (const proc of [reply.foreground, reply.child]) {
+    if (!proc) continue;
+    for (const field of [proc.name, proc.argv0]) {
+      if (!field) continue;
+      const cleaned = stem(field.replace(/^-+/, ""));
+      if (cleaned === "rex-composer" || cleaned === "rex-composer-pixel") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function classifyTarget(reply: ProcessReply, extraAgents: string[] = []): TargetInfo {
+  const agents = [...DEFAULT_AGENTS, ...extraAgents.map((a) => a.toLowerCase())];
+  const proc = reply.foreground ?? reply.child;
+  if (!proc) {
+    return { kind: "unknown", name: "?", cwd: null, home: reply.home ?? null };
+  }
+  const nameRaw = proc.name ?? proc.argv0 ?? "?";
+  const name = basename(nameRaw.replace(/^-+/, ""));
+  const cwd = proc.cwd ?? null;
+  const home = reply.home ?? null;
+
+  const agent = matchAgent(proc, agents);
+  if (agent) {
+    return { kind: "agent", agentName: agent, name: agent, cwd, home };
+  }
+  const s = stem(nameRaw.replace(/^-+/, ""));
+  if (SHELLS.has(s)) {
+    return { kind: "shell", name, cwd, home };
+  }
+  return { kind: "other", name, cwd, home };
+}
+
+export function displayCwd(cwd: string | null, home: string | null): string {
+  if (!cwd) return "?";
+  if (home && cwd === home) return "~";
+  if (home && cwd.startsWith(`${home}/`)) return `~${cwd.slice(home.length)}`;
+  return cwd;
+}
+
+export function resolveRexBin(
+  bin = "rex",
+  env: {
+    rexBinDir?: string;
+    pathEnv?: string;
+    home?: string;
+    exists?: (p: string) => boolean;
+  } = {},
+): string {
+  if (!bin || bin.includes("/") || bin.includes(path.sep)) {
+    return bin;
+  }
+  const exists = env.exists ?? ((p: string) => fs.existsSync(p) && fs.statSync(p).isFile());
+  const rexBinDir = env.rexBinDir ?? process.env.REX_BIN_DIR;
+  if (rexBinDir) {
+    const candidate = path.join(rexBinDir, bin);
+    if (exists(candidate)) return candidate;
+  }
+  const pathEnv = env.pathEnv ?? process.env.PATH ?? "";
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, bin);
+    if (exists(candidate)) return candidate;
+  }
+  const home = env.home ?? process.env.HOME ?? os.homedir();
+  const fallbacks: string[] = [];
+  if (home) {
+    fallbacks.push(path.join(home, ".local", "bin", bin));
+    if (process.platform === "darwin") {
+      fallbacks.push(
+        path.join(
+          home,
+          "Library",
+          "Application Support",
+          "com.superlogical.rex",
+          "RexServer",
+          "Versions",
+          "Current",
+          "Rex Server.app",
+          "Contents",
+          "MacOS",
+          bin,
+        ),
+      );
+    }
+  }
+  fallbacks.push(path.join("/opt/homebrew/bin", bin));
+  fallbacks.push(path.join("/usr/local/bin", bin));
+  for (const candidate of fallbacks) {
+    if (exists(candidate)) return candidate;
+  }
+  return bin;
+}
+
+/**
+ * Remove ESC and every other C0 control character except `\n` and `\t`,
+ * plus DEL (0x7f) and C1 controls (0x80-0x9f).
+ */
+export function sanitize(text: string): { clean: string; removed: number } {
+  let removed = 0;
+  let clean = "";
+  for (const ch of text) {
+    const code = ch.codePointAt(0)!;
+    const isC0 = code < 0x20 && ch !== "\n" && ch !== "\t";
+    const isDelOrC1 = code === 0x7f || (code >= 0x80 && code <= 0x9f);
+    if (isC0 || isDelOrC1) {
+      removed += 1;
+    } else {
+      clean += ch;
+    }
+  }
+  return { clean, removed };
+}
+
+export function normalize(text: string): string | null {
+  const unified = text.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
+  const trimmedEnd = unified.replace(/[ \t\n]+$/, "");
+  if (trimmedEnd.trim().length === 0) return null;
+  return trimmedEnd;
+}
+
+export function planSend(
+  rawText: string,
+  target: TargetInfo,
+  modes: Modes,
+  mode: ConfirmMode,
+  enter: boolean,
+): SendPlan | null {
+  const firstNorm = normalize(rawText);
+  if (!firstNorm) return null;
+  const { clean, removed } = sanitize(firstNorm);
+  const text = normalize(clean);
+  if (!text) return null;
+
+  const multiline = text.includes("\n");
+  const unsureTarget = (): string | null => {
+    if (target.kind === "shell" || target.kind === "agent") return null;
+    if (target.kind === "other") return `\`${target.name}\` is not a shell or a known agent`;
+    return "could not tell what is running in the target";
+  };
+
+  let confirm: string | null = null;
+  if (mode === "never") {
+    confirm = null;
+  } else if (mode === "always") {
+    confirm = "confirm each send (--confirm always)";
+  } else if (!multiline) {
+    confirm = unsureTarget();
+  } else if (!modes.bracketedPaste) {
+    confirm = "target has bracketed paste off: every newline will run as Enter";
+  } else {
+    confirm = unsureTarget();
+  }
+
+  if (removed > 0 && mode !== "never") {
+    if (confirm) {
+      confirm = `${confirm}; also ${removed} control character(s) will be removed`;
+    } else {
+      confirm = `${removed} control character(s) (such as ESC) will be removed from the text`;
+    }
+  }
+
+  return { text, enter, confirm, stripped: removed };
+}
+
+export async function executeSend(
+  transport: RexTransport,
+  plan: SendPlan,
+  enterDelayMs: number,
+): Promise<void> {
+  await transport.paste(plan.text);
+  if (plan.enter) {
+    if (enterDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, enterDelayMs));
+    }
+    await transport.pressEnter();
+  }
+}
+
+function unwrapResult<T>(value: unknown): T {
+  if (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.keys(value).length === 1 &&
+    "result" in value
+  ) {
+    return (value as { result: T }).result;
+  }
+  return value as T;
+}
+
+export class RexCliTransport implements RexTransport {
+  constructor(
+    public readonly session: string,
+    public readonly target: string,
+  ) {}
+
+  private run(args: string[], stdinData?: string): Promise<string> {
+    const bin = resolveRexBin("rex");
+    return new Promise((resolve, reject) => {
+      const child = spawn(bin, args, {
+        stdio: [stdinData !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString("utf8");
+      });
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8");
+      });
+      child.on("error", (err) => reject(new Error(`spawning rex: ${err.message}`)));
+      child.on("close", (code) => {
+        if (code !== 0) {
+          reject(new Error(`rex ${args[0] ?? ""}: ${stderr.trim() || `exit ${code}`}`));
+          return;
+        }
+        resolve(stdout);
+      });
+      if (stdinData !== undefined && child.stdin) {
+        child.stdin.write(stdinData);
+        child.stdin.end();
+      }
+    });
+  }
+
+  private async api(method: string, payload: Record<string, unknown>): Promise<unknown> {
+    const body = JSON.stringify({ ...payload, session_id: this.session });
+    const out = await this.run(["api", "call", "--session", this.session, method, "-"], body);
+    if (!out.trim()) return null;
+    return JSON.parse(out);
+  }
+
+  async process(): Promise<ProcessReply> {
+    const raw = await this.api("block.method", { block_id: this.target, method: "process" });
+    return unwrapResult<ProcessReply>(raw) ?? {};
+  }
+
+  async modes(): Promise<Modes> {
+    const raw = await this.api("block.method", { block_id: this.target, method: "modes" });
+    const unwrapped = unwrapResult<{ modes?: Array<{ name: string; set?: boolean }> }>(raw);
+    const list = Array.isArray(unwrapped?.modes) ? unwrapped.modes : [];
+    const bp = list.some((m) => m.name === "bracketed_paste" && Boolean(m.set));
+    return { bracketedPaste: bp };
+  }
+
+  async paste(text: string): Promise<void> {
+    await this.api("block.event", {
+      block_id: this.target,
+      event: { type: "paste", payload: { text } },
+    });
+  }
+
+  async pressEnter(): Promise<void> {
+    await this.run(["send-key", "-s", this.session, "-b", this.target, "enter"]);
+  }
+
+  async focusOrigin(): Promise<void> {
+    await this.api("session.focus_block", { block_id: this.target });
+  }
+}
