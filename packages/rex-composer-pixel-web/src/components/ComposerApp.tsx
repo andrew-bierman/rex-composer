@@ -11,13 +11,13 @@ import {
   Bot,
   Check,
   Code2,
+  Copy,
   CornerDownLeft,
   Eye,
   History,
-  Moon,
   Send,
-  Sun,
   Terminal,
+  Trash2,
   X,
 } from "lucide-react";
 import { cancelComposer, fetchState, submitText, subscribeEvents } from "../api/client";
@@ -32,6 +32,15 @@ import {
   type HighlightLang,
 } from "../lib/composer-utils";
 import { highlightCode } from "../lib/highlight";
+import {
+  applyTheme,
+  isThemePresetId,
+  parseThemeParams,
+  resolveTheme,
+  THEME_PRESETS,
+  THEME_PRESET_IDS,
+  type ThemePresetId,
+} from "../lib/theme";
 import { cn } from "../lib/utils";
 
 const INITIAL_STATE: ComposerState = {
@@ -53,6 +62,42 @@ const INITIAL_STATE: ComposerState = {
   lastError: null,
 };
 
+const THEME_STORAGE_KEY = "rex-composer-theme";
+
+function readSavedThemePreset(): ThemePresetId | null {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return isThemePresetId(saved) ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
+async function copyTextToClipboard(value: string): Promise<boolean> {
+  if (!value) return false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand fallback
+  }
+  try {
+    const el = document.createElement("textarea");
+    el.value = value;
+    el.style.position = "fixed";
+    el.style.opacity = "0";
+    document.body.appendChild(el);
+    el.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(el);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 function TargetIcon({ kind }: { kind: TargetKind }) {
   if (kind === "agent") return <Bot className="size-3.5 shrink-0 text-sky-500 dark:text-sky-400" />;
   if (kind === "shell") return <Terminal className="size-3.5 shrink-0 text-emerald-500 dark:text-emerald-400" />;
@@ -67,11 +112,23 @@ export function ComposerApp() {
   const [langTouched, setLangTouched] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
   const [highlightedHtml, setHighlightedHtml] = useState("");
-  const [isDark, setIsDark] = useState(() =>
+  const themeParams = useMemo(
+    () => parseThemeParams(typeof window !== "undefined" ? window.location.search : ""),
+    [],
+  );
+  const [themePreset, setThemePreset] = useState<ThemePresetId>(
+    () => themeParams.themePreset ?? readSavedThemePreset() ?? "auto",
+  );
+  const [systemDark, setSystemDark] = useState(() =>
     typeof window !== "undefined"
       ? window.matchMedia("(prefers-color-scheme: dark)").matches
       : true,
   );
+  const activeTheme = useMemo(
+    () => resolveTheme(themePreset, themeParams.terminalTheme, systemDark),
+    [themePreset, themeParams.terminalTheme, systemDark],
+  );
+  const isDark = activeTheme.isDark;
 
   // History navigation & picker
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -88,14 +145,24 @@ export function ComposerApp() {
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [sentFlash, setSentFlash] = useState(false);
+  const [copiedFlash, setCopiedFlash] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
 
-  // Apply dark/light and transparent window classes
+  // Track system color scheme changes for Auto fallback
   useEffect(() => {
-    document.documentElement.classList.toggle("dark", isDark);
-  }, [isDark]);
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (event: MediaQueryListEvent) => setSystemDark(event.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  // Apply resolved theme variables and .dark class
+  useEffect(() => {
+    applyTheme(activeTheme);
+  }, [activeTheme]);
 
   useEffect(() => {
     document.documentElement.classList.toggle("transparent-window", state.transparent);
@@ -226,7 +293,59 @@ export function ComposerApp() {
     });
   }, []);
 
+  const handleCopyAll = useCallback(async () => {
+    if (!text) return;
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      setCopiedFlash(true);
+      setTimeout(() => setCopiedFlash(false), 1200);
+    }
+    textareaRef.current?.focus();
+  }, [text]);
+
+  const handleClear = useCallback(() => {
+    setText("");
+    setConfirmPrompt(null);
+    setHistoryIndex(-1);
+    textareaRef.current?.focus();
+  }, []);
+
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    const el = e.currentTarget;
+
+    if (e.ctrlKey && !e.metaKey && !e.altKey) {
+      const lowerKey = e.key.toLowerCase();
+      if (lowerKey === "a") {
+        e.preventDefault();
+        el.select();
+        return;
+      }
+      if (lowerKey === "c") {
+        const start = el.selectionStart ?? 0;
+        const end = el.selectionEnd ?? 0;
+        if (start !== end) {
+          e.preventDefault();
+          void copyTextToClipboard(text.slice(start, end));
+        }
+        return;
+      }
+      if (lowerKey === "x") {
+        const start = el.selectionStart ?? 0;
+        const end = el.selectionEnd ?? 0;
+        if (start !== end) {
+          e.preventDefault();
+          void copyTextToClipboard(text.slice(start, end));
+          const next = text.slice(0, start) + text.slice(end);
+          setText(next);
+          setConfirmPrompt(null);
+          requestAnimationFrame(() => {
+            textareaRef.current?.setSelectionRange(start, start);
+          });
+        }
+        return;
+      }
+    }
+
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();
       void handleSubmit(Boolean(confirmPrompt));
@@ -254,7 +373,6 @@ export function ComposerApp() {
     }
 
     // History cycling with Up/Down on first/last line
-    const el = e.currentTarget;
     if (
       e.key === "ArrowUp" &&
       !e.shiftKey &&
@@ -380,15 +498,29 @@ export function ComposerApp() {
               <span className="tabular-nums">{state.history.length}</span>
             </button>
 
-            {/* Theme Toggle */}
-            <button
-              type="button"
-              onClick={() => setIsDark((d) => !d)}
-              title={isDark ? "Switch to light theme" : "Switch to dark theme"}
-              className="flex size-6 items-center justify-center rounded-[6px] border border-border bg-bg text-text-muted transition-colors hover:bg-surface-hover hover:text-text"
+            {/* Theme Selector */}
+            <select
+              aria-label="Theme"
+              title="Color theme"
+              value={themePreset}
+              onChange={(e) => {
+                const next = e.target.value;
+                if (!isThemePresetId(next)) return;
+                setThemePreset(next);
+                try {
+                  window.localStorage.setItem(THEME_STORAGE_KEY, next);
+                } catch {
+                  // Ignore storage errors
+                }
+              }}
+              className="h-6 max-w-[116px] cursor-pointer rounded-[6px] border border-border bg-bg px-1.5 text-[11px] font-medium text-text-muted outline-none transition-colors hover:bg-surface-hover hover:text-text"
             >
-              {isDark ? <Sun className="size-3.5" /> : <Moon className="size-3.5" />}
-            </button>
+              {THEME_PRESET_IDS.map((id) => (
+                <option key={id} value={id}>
+                  {THEME_PRESETS[id].label}
+                </option>
+              ))}
+            </select>
           </div>
         </header>
 
@@ -545,6 +677,28 @@ export function ComposerApp() {
             <span className="truncate font-mono tabular-nums text-text-muted">
               {metrics.lines}L · {metrics.chars}C
             </span>
+
+            <button
+              type="button"
+              disabled={!text}
+              onClick={() => void handleCopyAll()}
+              title="Copy all (Ctrl+C)"
+              className="flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-border bg-bg px-1.5 font-medium text-text-muted transition-colors hover:bg-surface-hover hover:text-text disabled:opacity-40"
+            >
+              {copiedFlash ? <Check className="size-3" /> : <Copy className="size-3" />}
+              <span className="hidden sm:inline">{copiedFlash ? "Copied" : "Copy"}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!text}
+              onClick={handleClear}
+              title="Clear composer"
+              className="flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-border bg-bg px-1.5 font-medium text-text-muted transition-colors hover:bg-surface-hover hover:text-text disabled:opacity-40"
+            >
+              <Trash2 className="size-3" />
+              <span className="hidden sm:inline">Clear</span>
+            </button>
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
