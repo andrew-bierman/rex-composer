@@ -51,13 +51,13 @@ amber.setup({
 <details>
 <summary>Alternative: install.sh</summary>
 
-One command clones the plugin into `~/.local/share/rex-plugins/rex-composer` (latest `v*` tag, else the default branch), builds and installs the sidecar when `mise` is on your `PATH`, and prints the `init.lua` snippet. It never edits `init.lua`.
+One command clones the plugin into `~/.local/share/rex-plugins/rex-composer` (latest `v*` tag, else the default branch), builds and installs the sidecar via `mise` or `cargo`, and prints the `init.lua` snippet. It never edits `init.lua`.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/andrew-bierman/rex-composer/main/install.sh | bash
 ```
 
-Or, from a clone: `bash install.sh`. Re-running it updates the checkout. Pin a version with `REF=v0.1.0 bash install.sh`. Skip the Rust build with `NO_BUILD=1 bash install.sh` (it then prints the build commands). Other overrides: `REX_COMPOSER_DIR`, `REPO_URL`, `PREFIX`. The `curl` one-liner has not been tested yet.
+Or, from a clone: `bash install.sh`. Re-running it updates the checkout. Pin a version with `REF=v0.1.0 bash install.sh`. Skip the Rust build with `NO_BUILD=1 bash install.sh` (it then prints the build commands). Other overrides: `REX_COMPOSER_DIR`, `REPO_URL`, `PREFIX`.
 
 </details>
 
