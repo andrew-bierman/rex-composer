@@ -65,8 +65,10 @@ export function startPixelApp(config: PixelAppConfig = parsePixelAppConfig()): v
   );
 }
 
-if (typeof require !== "undefined" && typeof module !== "undefined" && require.main === module) {
-  startPixelApp();
-} else if (import.meta.main) {
+if (
+  Boolean(process.versions?.electron) ||
+  (typeof require !== "undefined" && typeof module !== "undefined" && require.main === module) ||
+  import.meta.main
+) {
   startPixelApp();
 }
