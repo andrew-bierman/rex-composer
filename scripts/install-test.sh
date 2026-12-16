@@ -76,4 +76,44 @@ PIPED=$(HOME="$WORK/home" REX_CONFIG_DIR="$CFG" REX_COMPOSER_DIR="$PLUG" REPO_UR
 grep -q 'Next: rex config reload' <<<"$PIPED" || fail "piped run failed"
 bash -s -- --help < "$ROOT/install.sh" | grep -q 'NO_BUILD' || fail "piped --help failed"
 
+# Build a PATH that excludes mise and cargo (even if mise lives in /usr/bin).
+NO_TOOL_PATH=""
+idx=0
+IFS=: read -ra _dirs <<< "$PATH"
+for d in "${_dirs[@]}"; do
+  [ -d "$d" ] || continue
+  if [ -e "$d/mise" ] || [ -e "$d/cargo" ]; then
+    shadow="$WORK/shadow-$idx"
+    mkdir -p "$shadow"
+    for f in "$d"/*; do
+      [ -e "$f" ] || continue
+      base=$(basename "$f")
+      [ "$base" = "mise" ] || [ "$base" = "cargo" ] && continue
+      ln -s "$f" "$shadow/$base"
+    done
+    NO_TOOL_PATH="${NO_TOOL_PATH:+$NO_TOOL_PATH:}$shadow"
+    idx=$((idx + 1))
+  else
+    NO_TOOL_PATH="${NO_TOOL_PATH:+$NO_TOOL_PATH:}$d"
+  fi
+done
+
+# Neither mise nor cargo on PATH: prints a clear message.
+NO_TOOL_OUT=$(PATH="$NO_TOOL_PATH" NO_BUILD='' run 2>&1)
+grep -q 'neither mise nor cargo found on PATH' <<<"$NO_TOOL_OUT" || fail "missing neither-mise-nor-cargo message: $NO_TOOL_OUT"
+
+# Fallback to cargo when mise is absent from PATH: runs cargo build --release --locked -j 3 and installs binary.
+mkdir -p "$WORK/cargo-bin"
+cat > "$WORK/cargo-bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+echo "$* PWD=$PWD" >> "$CARGO_LOG"
+mkdir -p target/release
+printf '#!/usr/bin/env bash\necho stub-rex-composer\n' > target/release/rex-composer
+chmod +x target/release/rex-composer
+STUB
+chmod +x "$WORK/cargo-bin/cargo"
+CARGO_LOG="$WORK/cargo.log" PATH="$WORK/cargo-bin:$NO_TOOL_PATH" PREFIX="$WORK/p-cargo" NO_BUILD='' run >/dev/null 2>&1
+grep -q "^build --release --locked -j 3 PWD=.*install-test.*/rex-composer$" "$WORK/cargo.log" || fail "cargo fallback did not run expected build: $(cat "$WORK/cargo.log")"
+[ -x "$WORK/p-cargo/bin/rex-composer" ] || fail "cargo fallback did not install binary into PREFIX/bin"
+
 echo INSTALL_SH_OK
