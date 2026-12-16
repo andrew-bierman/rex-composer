@@ -55,9 +55,18 @@ USAGE
   elif command -v mise >/dev/null; then
     echo "==> building the sidecar (mise install && mise run install, PREFIX=$PREFIX)"
     (cd "$PLUGIN_DIR" && mise trust -q && mise install && PREFIX="$PREFIX" mise run install) </dev/null
+  elif command -v cargo >/dev/null; then
+    echo "==> mise not found on PATH; building the sidecar with cargo (PREFIX=$PREFIX)"
+    (
+      cd "$PLUGIN_DIR" &&
+      cargo build --release --locked -j 3 &&
+      mkdir -p "$PREFIX/bin" &&
+      install -m 755 target/release/rex-composer "$PREFIX/bin/rex-composer"
+    ) </dev/null
   else
-    echo "==> mise not found on PATH; build the sidecar yourself (https://mise.jdx.dev):"
+    echo "==> neither mise nor cargo found on PATH; install mise (https://mise.jdx.dev) or Rust/cargo, then build the sidecar:"
     echo "    cd $PLUGIN_DIR && mise trust && mise install && mise run install"
+    echo "    # or: cd $PLUGIN_DIR && cargo build --release --locked -j 3 && mkdir -p \"$PREFIX/bin\" && install -m 755 target/release/rex-composer \"$PREFIX/bin/rex-composer\""
   fi
 
   if [ "$PREFIX" != "$HOME/.local" ]; then
