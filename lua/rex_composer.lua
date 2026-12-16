@@ -68,7 +68,18 @@ function M.resolve_binary(bin, env)
   if type(env.prefix) == "string" and env.prefix ~= "" then
     fallbacks[#fallbacks + 1] = env.prefix .. "/bin/" .. expanded
   end
+  local amber_prefix = env.amber_prefix
+  if amber_prefix == nil then amber_prefix = os.getenv and os.getenv("AMBER_PREFIX") end
+  if type(amber_prefix) == "string" and amber_prefix ~= "" then
+    fallbacks[#fallbacks + 1] = amber_prefix .. "/bin/" .. expanded
+  end
+  local xdg_data_home = env.xdg_data_home
+  if xdg_data_home == nil then xdg_data_home = os.getenv and os.getenv("XDG_DATA_HOME") end
+  if type(xdg_data_home) == "string" and xdg_data_home ~= "" then
+    fallbacks[#fallbacks + 1] = xdg_data_home .. "/rex/plugins/.amber/bin/" .. expanded
+  end
   if home and home ~= "" then
+    fallbacks[#fallbacks + 1] = home .. "/.local/share/rex/plugins/.amber/bin/" .. expanded
     fallbacks[#fallbacks + 1] = home .. "/.local/bin/" .. expanded
     fallbacks[#fallbacks + 1] = home .. "/.cargo/bin/" .. expanded
   end
@@ -102,12 +113,54 @@ function M.command(o, ctx)
   return cmd
 end
 
+local function sanitize_block_id(block_id)
+  return (block_id:gsub("[^%w%-_]", "_"))
+end
+
+local function active_marker_dirs(history_file)
+  local dirs = {}
+  if type(history_file) == "string" and history_file ~= "" then
+    local expanded = expand_home(history_file)
+    local parent = expanded:match("^(.*)/[^/]+$")
+    dirs[#dirs + 1] = (parent and parent ~= "" and parent or ".") .. "/active"
+    return dirs
+  end
+  local xdg = os.getenv and os.getenv("XDG_DATA_HOME")
+  if type(xdg) == "string" and xdg ~= "" then
+    dirs[#dirs + 1] = xdg .. "/rex-composer/active"
+  end
+  local home = os.getenv and os.getenv("HOME")
+  if type(home) == "string" and home ~= "" then
+    dirs[#dirs + 1] = home .. "/Library/Application Support/rex-composer/active"
+    dirs[#dirs + 1] = home .. "/.local/share/rex-composer/active"
+  end
+  return dirs
+end
+
+local function is_active_composer_block(block_id, history_file)
+  local name = sanitize_block_id(block_id)
+  for _, dir in ipairs(active_marker_dirs(history_file)) do
+    local f = io.open(dir .. "/" .. name, "rb")
+    if f then
+      local raw = f:read("*a") or ""
+      f:close()
+      local pid = raw:match("^%s*(%d+)%s*$")
+      if pid then
+        local res = rex.exec({ "/bin/kill", "-0", pid }, { timeout = 2 })
+        if res and res.ok then return true end
+      end
+    end
+  end
+  return false
+end
+
 function M.setup(opts, ctx)
   local o = {}
   for k, v in pairs(defaults) do o[k] = v end
   for k, v in pairs(opts or {}) do o[k] = v end
   local prefix = type(ctx) == "table" and (ctx.prefix or ctx.plugin_dir) or nil
-  o.bin = M.resolve_binary(o.bin or "rex-composer", { prefix = prefix })
+  local bin = (type(o.bin) == "string" and o.bin ~= "") and o.bin or "rex-composer"
+  o.bin = M.resolve_binary(bin, { prefix = prefix })
 
   rex.action{ -- customize/actions.md, "Defining an Action"
     name = o.action,
@@ -136,6 +189,9 @@ function M.setup(opts, ctx)
             end
           end
         end
+      end
+      if is_active_composer_block(ctx.block_id, o.history_file) then
+        error("this pane is already a composer; run the action from the pane you want to type into", 0)
       end
 
       local run_opts = {}

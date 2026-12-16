@@ -16,6 +16,30 @@ assert(type(mod) == "table" and type(mod.setup) == "function", "module must retu
 local ctx = { path = "$REPO_ROOT", plugin_dir = "$REPO_ROOT", prefix = "$REPO_ROOT/target/debug" }
 mod.setup({}, ctx)
 mod.setup({}, ctx)
+
+-- Binary resolution regression checks under minimal launchd PATH=/usr/bin:/bin.
+local has = function(set) return function(p) return set[p] == true end end
+assert(
+  mod.resolve_binary("rex-composer", {
+    path = "/usr/bin:/bin",
+    home = "/Users/test",
+    amber_prefix = "/opt/amber",
+    xdg_data_home = "",
+    exists = has({ ["/opt/amber/bin/rex-composer"] = true }),
+  }) == "/opt/amber/bin/rex-composer",
+  "resolve_binary must find AMBER_PREFIX/bin/rex-composer"
+)
+assert(
+  mod.resolve_binary("rex-composer", {
+    path = "/usr/bin:/bin",
+    home = "/Users/test",
+    amber_prefix = "",
+    xdg_data_home = "",
+    exists = has({ ["/Users/test/.local/share/rex/plugins/.amber/bin/rex-composer"] = true }),
+  }) == "/Users/test/.local/share/rex/plugins/.amber/bin/rex-composer",
+  "resolve_binary must find ~/.local/share/rex/plugins/.amber/bin/rex-composer"
+)
+mod.setup({ action = "composer_open_empty_bin", bin = "" }, ctx)
 EOF
 rex config check "$AMBER_INIT" --json | python3 -c '
 import json, sys
@@ -23,7 +47,7 @@ data = json.load(sys.stdin)
 errors = [d for d in data.get("diagnostics", []) if d.get("severity") == "error"]
 assert not errors, f"rex config check errors: {errors}"
 actions = data.get("actions", [])
-assert len(actions) == 1, f"expected 1 action after idempotent setup, got {len(actions)}"
+assert len(actions) == 2, f"expected 2 actions after idempotent setup, got {len(actions)}"
 for a in actions:
     name = a.get("name")
     assert a.get("title"), f"missing title on {a}"
@@ -36,6 +60,6 @@ print(f"AMBER_COMPAT_E2E_OK ({len(actions)} actions verified)")
 '
 
 cargo build --locked -j 3
-python3 -I tests/minimal-path-e2e.py
+REX_COMPOSER_BIN=target/debug/rex-composer python3 -I tests/minimal-path-e2e.py
 REX_COMPOSER_BIN=target/debug/rex-composer bash scripts/smoke.sh
 bash tests/install_one_liner.sh
