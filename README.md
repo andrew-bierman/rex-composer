@@ -19,8 +19,37 @@ A terminal prompt is a poor place to write a long prompt for Claude Code or Code
 
 You need:
 
-- Linux with Rex 1.0.1 (API 31), the version used for source-install verification. Check your Rex version with `rex version`.
+- Linux with Rex 1.0.1 (API revision `>= 31`), the version used for source-install verification (Amber's CLI requires Rex API revision `>= 18`). Check your Rex version with `rex version`.
 - Git and [mise](https://mise.jdx.dev), which installs the pinned Rust toolchain.
+
+Install with [Amber](https://github.com/andrew-bierman/amber) (recommended):
+
+```sh
+amber install andrew-bierman/rex-composer
+```
+
+Add the plugin spec to `~/.config/rex/init.lua` (specify `main = "rex_composer"` because the Lua module name differs from the repository name, and `build` so Amber installs the Rust sidecar into `$AMBER_PREFIX`):
+
+```lua
+local amber = require("amber")
+
+amber.setup({
+  plugins = {
+    {
+      "andrew-bierman/rex-composer",
+      main = "rex_composer",
+      -- version = "^0.2.0",
+      build = 'cargo build --release --locked && mkdir -p "$AMBER_PREFIX/bin" && cp target/release/rex-composer "$AMBER_PREFIX/bin/rex-composer"',
+      opts = {
+        key = "ctrl+alt+e", -- optional
+      },
+    },
+  },
+})
+```
+
+<details>
+<summary>Alternative: install.sh</summary>
 
 One command clones the plugin into `~/.local/share/rex-plugins/rex-composer` (latest `v*` tag, else the default branch), builds and installs the sidecar when `mise` is on your `PATH`, and prints the `init.lua` snippet. It never edits `init.lua`.
 
@@ -29,6 +58,8 @@ curl -fsSL https://raw.githubusercontent.com/andrew-bierman/rex-composer/main/in
 ```
 
 Or, from a clone: `bash install.sh`. Re-running it updates the checkout. Pin a version with `REF=v0.1.0 bash install.sh`. Skip the Rust build with `NO_BUILD=1 bash install.sh` (it then prints the build commands). Other overrides: `REX_COMPOSER_DIR`, `REPO_URL`, `PREFIX`. The `curl` one-liner has not been tested yet.
+
+</details>
 
 <details>
 <summary>Manual install</summary>
