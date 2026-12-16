@@ -19,10 +19,10 @@ A terminal prompt is a poor place to write a long prompt for Claude Code or Code
 
 You need:
 
-- Linux with Rex 1.0.1 (API revision `>= 31`), the version used for source-install verification (Amber's CLI requires Rex API revision `>= 18`). Check your Rex version with `rex version`.
+- Linux with Rex 1.0.1+ (API revision `>= 31`), the version used for source-install verification (Amber's CLI requires Rex API revision `>= 18`). Check your Rex version with `rex version`.
 - Git and [mise](https://mise.jdx.dev), which installs the pinned Rust toolchain.
 
-Install with [Amber](https://github.com/andrew-bierman/amber) (recommended):
+Install with [Amber](https://github.com/rawnly/amber) (recommended):
 
 ```sh
 amber install andrew-bierman/rex-composer
