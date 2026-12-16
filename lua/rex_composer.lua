@@ -17,6 +17,8 @@ local defaults = {
   action = "composer_open", -- action names: lowercase letters, digits, underscores
   bin = nil,                -- path of the rex-composer (or rex-composer-pixel) binary
   renderer = "tui",         -- "tui", "pixel", or "auto"
+  placement = "auto",       -- "auto", "panel", or "split"
+  panel_bounds = { 0.12, 0.56, 0.76, 0.36 }, -- normalized { x, y, w, h } for floating panel
   transparent = true,       -- enable transparent PixelGUI WebView window
   key = nil,                -- optional key to bind, e.g. "ctrl+alt+e"
   ratio = 0.75,             -- share of the space the original pane keeps
@@ -189,11 +191,42 @@ local function validate_renderer(renderer)
   end
 end
 
+local function validate_placement(placement)
+  if placement ~= "auto" and placement ~= "panel" and placement ~= "split" then
+    error("composer_open: invalid placement=" .. tostring(placement) .. " (expected 'auto', 'panel', or 'split')", 0)
+  end
+end
+
+local function validate_panel_bounds(bounds)
+  if type(bounds) ~= "table" or #bounds ~= 4 then
+    error("composer_open: panel_bounds must be a 4-element array { x, y, w, h }", 0)
+  end
+  for i = 1, 4 do
+    local v = bounds[i]
+    if type(v) ~= "number" or v < 0 or v > 1 then
+      error("composer_open: panel_bounds[" .. i .. "] must be a number between 0 and 1, got " .. tostring(v), 0)
+    end
+  end
+  if bounds[3] <= 0 or bounds[4] <= 0 then
+    error("composer_open: panel_bounds width and height must be > 0", 0)
+  end
+end
+
+-- Pure placement resolver: "panel" when placement=="panel" or ("auto" with PixelGUI), else "split".
+function M.resolve_placement(o, use_pixel)
+  local placement = o and o.placement or "auto"
+  if placement == "panel" then return "panel" end
+  if placement == "auto" and use_pixel then return "panel" end
+  return "split"
+end
+
 function M.setup(opts, ctx)
   local o = {}
   for k, v in pairs(defaults) do o[k] = v end
   for k, v in pairs(opts or {}) do o[k] = v end
   validate_renderer(o.renderer)
+  validate_placement(o.placement)
+  validate_panel_bounds(o.panel_bounds)
   if type(o.transparent) ~= "boolean" then
     error("composer_open: transparent must be a boolean, got " .. type(o.transparent), 0)
   end
@@ -208,7 +241,7 @@ function M.setup(opts, ctx)
     category = "Composer",
     keywords = "composer prompt editor multiline agent",
     -- Declared so a typo on the CLI is rejected (customize/actions.md, "Arguments").
-    args = { ratio = "number?", after = "string?", editor = "string?", renderer = "string?" },
+    args = { ratio = "number?", after = "string?", editor = "string?", renderer = "string?", placement = "string?" },
     run = function(ctx, args)
       -- ctx.session_id and ctx.block_id are documented ctx fields.
       if not ctx.block_id or not ctx.session_id then
@@ -249,8 +282,11 @@ function M.setup(opts, ctx)
       end
       run_opts.renderer = args.renderer or o.renderer
       validate_renderer(run_opts.renderer)
+      run_opts.placement = args.placement or o.placement
+      validate_placement(run_opts.placement)
 
       local command
+      local use_pixel = false
       if run_opts.renderer == "pixel" then
         local pixel_bin = M.resolve_binary(raw_bin or "rex-composer-pixel", { prefix = prefix })
         local probe, perr = rex.exec({ pixel_bin, "--version" }, { timeout = 3 })
@@ -258,12 +294,14 @@ function M.setup(opts, ctx)
           error("rex-composer-pixel binary not usable at " .. pixel_bin .. ": " ..
             tostring(perr or (probe and probe.stderr)) .. " (install rex-composer-pixel)", 0)
         end
+        use_pixel = true
         command = M.pixel_command(run_opts, ctx, pixel_bin)
       elseif run_opts.renderer == "auto" then
         local pixel_candidate = (raw_bin and raw_bin:match("%-pixel$")) and raw_bin or "rex-composer-pixel"
         local pixel_bin = M.resolve_binary(pixel_candidate, { prefix = prefix })
         local probe = rex.exec({ pixel_bin, "--version" }, { timeout = 3 })
         if probe ~= nil and probe.ok then
+          use_pixel = true
           command = M.pixel_command(run_opts, ctx, pixel_bin)
         else
           local tui_bin = M.resolve_binary(raw_bin or "rex-composer", { prefix = prefix })
@@ -288,20 +326,31 @@ function M.setup(opts, ctx)
         command = M.command(run_opts, ctx)
       end
 
-      -- rex.session.new_split: reference/lua.md. focus = true because the
-      -- composer must receive the keyboard; prototyping showed focus = false
+      -- rex.session.new_layer / new_split: reference/lua.md. focus = true because
+      -- the composer must receive the keyboard; prototyping showed focus = false
       -- leaves it unusable.
-      local result, err = rex.session.new_split{
-        anchor_id = ctx.block_id,
-        direction = "vertical", -- one above the other
-        side = "after",         -- composer goes below the origin
-        ratio = ratio,
-        focus = true,
-        layout = rex.layout.block{ -- reference/lua.md, "rex.layout"
-          flavor = TERMINAL,
-          options = { shell = "none", command = command },
-        },
+      local block_layout = rex.layout.block{ -- reference/lua.md, "rex.layout"
+        flavor = TERMINAL,
+        options = { shell = "none", command = command },
       }
+      local result, err
+      if M.resolve_placement(run_opts, use_pixel) == "panel" then
+        result, err = rex.session.new_layer{
+          session_id = ctx.session_id,
+          bounds = run_opts.panel_bounds,
+          focus = true,
+          layout = block_layout,
+        }
+      else
+        result, err = rex.session.new_split{
+          anchor_id = ctx.block_id,
+          direction = "vertical", -- one above the other
+          side = "after",         -- composer goes below the origin
+          ratio = ratio,
+          focus = true,
+          layout = block_layout,
+        }
+      end
       if err ~= nil then error(err, 0) end
       return result
     end,
