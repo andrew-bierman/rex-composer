@@ -15,7 +15,9 @@ local TERMINAL = "com.superlogical.terminal.shell" -- reference/lua.md, "rex.lay
 
 local defaults = {
   action = "composer_open", -- action names: lowercase letters, digits, underscores
-  bin = nil,                -- path of the rex-composer binary
+  bin = nil,                -- path of the rex-composer (or rex-composer-pixel) binary
+  renderer = "tui",         -- "tui", "pixel", or "auto"
+  transparent = true,       -- enable transparent PixelGUI WebView window
   key = nil,                -- optional key to bind, e.g. "ctrl+alt+e"
   ratio = 0.75,             -- share of the space the original pane keeps
   after = "close",          -- "close" or "stay"
@@ -81,6 +83,7 @@ function M.resolve_binary(bin, env)
   if home and home ~= "" then
     fallbacks[#fallbacks + 1] = home .. "/.local/share/rex/plugins/.amber/bin/" .. expanded
     fallbacks[#fallbacks + 1] = home .. "/.local/bin/" .. expanded
+    fallbacks[#fallbacks + 1] = home .. "/.bun/bin/" .. expanded
     fallbacks[#fallbacks + 1] = home .. "/.cargo/bin/" .. expanded
   end
   fallbacks[#fallbacks + 1] = "/opt/homebrew/bin/" .. expanded
@@ -109,6 +112,32 @@ function M.command(o, ctx)
     end
     cmd[#cmd + 1] = "--editor"
     cmd[#cmd + 1] = ed
+  end
+  return cmd
+end
+
+-- Command line for the PixelGUI host. Pure, so it can be checked without a server.
+function M.pixel_command(o, ctx, pixel_bin)
+  local cmd = {
+    pixel_bin,
+    "open",
+    "--target",
+    ctx.block_id,
+    "--session",
+    ctx.session_id,
+    "--after",
+    o.after,
+    "--confirm",
+    o.confirm,
+    "--enter-delay-ms",
+    tostring(o.enter_delay_ms),
+  }
+  if not o.enter then cmd[#cmd + 1] = "--no-enter" end
+  if o.transparent then cmd[#cmd + 1] = "--transparent" end
+  if o.no_history then cmd[#cmd + 1] = "--no-history" end
+  if o.history_file and o.history_file ~= "" then
+    cmd[#cmd + 1] = "--history-file"
+    cmd[#cmd + 1] = expand_home(o.history_file)
   end
   return cmd
 end
@@ -154,13 +183,23 @@ local function is_active_composer_block(block_id, history_file)
   return false
 end
 
+local function validate_renderer(renderer)
+  if renderer ~= "tui" and renderer ~= "pixel" and renderer ~= "auto" then
+    error("composer_open: invalid renderer=" .. tostring(renderer) .. " (expected 'tui', 'pixel', or 'auto')", 0)
+  end
+end
+
 function M.setup(opts, ctx)
   local o = {}
   for k, v in pairs(defaults) do o[k] = v end
   for k, v in pairs(opts or {}) do o[k] = v end
+  validate_renderer(o.renderer)
+  if type(o.transparent) ~= "boolean" then
+    error("composer_open: transparent must be a boolean, got " .. type(o.transparent), 0)
+  end
   local prefix = type(ctx) == "table" and (ctx.prefix or ctx.plugin_dir) or nil
-  local bin = (type(o.bin) == "string" and o.bin ~= "") and o.bin or "rex-composer"
-  o.bin = M.resolve_binary(bin, { prefix = prefix })
+  local raw_bin = (type(o.bin) == "string" and o.bin ~= "") and o.bin or nil
+  o.bin = M.resolve_binary(raw_bin or "rex-composer", { prefix = prefix })
 
   rex.action{ -- customize/actions.md, "Defining an Action"
     name = o.action,
@@ -169,7 +208,7 @@ function M.setup(opts, ctx)
     category = "Composer",
     keywords = "composer prompt editor multiline agent",
     -- Declared so a typo on the CLI is rejected (customize/actions.md, "Arguments").
-    args = { ratio = "number?", after = "string?", editor = "string?" },
+    args = { ratio = "number?", after = "string?", editor = "string?", renderer = "string?" },
     run = function(ctx, args)
       -- ctx.session_id and ctx.block_id are documented ctx fields.
       if not ctx.block_id or not ctx.session_id then
@@ -184,7 +223,7 @@ function M.setup(opts, ctx)
       if ok and type(proc) == "table" then
         for _, p in ipairs({ proc.foreground or {}, proc.child or {} }) do
           for _, f in ipairs({ p.name or "", p.argv0 or "" }) do
-            if f:match("rex%-composer$") then
+            if f:match("rex%-composer") then
               error("this pane is already a composer; run the action from the pane you want to type into", 0)
             end
           end
@@ -208,13 +247,45 @@ function M.setup(opts, ctx)
       if type(run_opts.editor) ~= "string" or run_opts.editor == "" then
         error("composer_open: editor must be a non-empty string", 0)
       end
+      run_opts.renderer = args.renderer or o.renderer
+      validate_renderer(run_opts.renderer)
 
-      -- Fail with a readable message instead of a split that closes at once.
-      -- rex.exec: reference/lua.md. Bounded well under the 30 s action limit.
-      local probe, perr = rex.exec({ o.bin, "--version" }, { timeout = 3 })
-      if probe == nil or not probe.ok then
-        error("rex-composer binary not usable at " .. o.bin .. ": " ..
-          tostring(perr or (probe and probe.stderr)) .. " (run `mise run install`)", 0)
+      local command
+      if run_opts.renderer == "pixel" then
+        local pixel_bin = M.resolve_binary(raw_bin or "rex-composer-pixel", { prefix = prefix })
+        local probe, perr = rex.exec({ pixel_bin, "--version" }, { timeout = 3 })
+        if probe == nil or not probe.ok then
+          error("rex-composer-pixel binary not usable at " .. pixel_bin .. ": " ..
+            tostring(perr or (probe and probe.stderr)) .. " (install rex-composer-pixel)", 0)
+        end
+        command = M.pixel_command(run_opts, ctx, pixel_bin)
+      elseif run_opts.renderer == "auto" then
+        local pixel_candidate = (raw_bin and raw_bin:match("%-pixel$")) and raw_bin or "rex-composer-pixel"
+        local pixel_bin = M.resolve_binary(pixel_candidate, { prefix = prefix })
+        local probe = rex.exec({ pixel_bin, "--version" }, { timeout = 3 })
+        if probe ~= nil and probe.ok then
+          command = M.pixel_command(run_opts, ctx, pixel_bin)
+        else
+          local tui_bin = M.resolve_binary(raw_bin or "rex-composer", { prefix = prefix })
+          local tprobe, tperr = rex.exec({ tui_bin, "--version" }, { timeout = 3 })
+          if tprobe == nil or not tprobe.ok then
+            error("rex-composer binary not usable at " .. tui_bin .. ": " ..
+              tostring(tperr or (tprobe and tprobe.stderr)) .. " (run `mise run install`)", 0)
+          end
+          run_opts.bin = tui_bin
+          command = M.command(run_opts, ctx)
+        end
+      else
+        local tui_bin = M.resolve_binary(raw_bin or "rex-composer", { prefix = prefix })
+        -- Fail with a readable message instead of a split that closes at once.
+        -- rex.exec: reference/lua.md. Bounded well under the 30 s action limit.
+        local probe, perr = rex.exec({ tui_bin, "--version" }, { timeout = 3 })
+        if probe == nil or not probe.ok then
+          error("rex-composer binary not usable at " .. tui_bin .. ": " ..
+            tostring(perr or (probe and probe.stderr)) .. " (run `mise run install`)", 0)
+        end
+        run_opts.bin = tui_bin
+        command = M.command(run_opts, ctx)
       end
 
       -- rex.session.new_split: reference/lua.md. focus = true because the
@@ -228,7 +299,7 @@ function M.setup(opts, ctx)
         focus = true,
         layout = rex.layout.block{ -- reference/lua.md, "rex.layout"
           flavor = TERMINAL,
-          options = { shell = "none", command = M.command(run_opts, ctx) },
+          options = { shell = "none", command = command },
         },
       }
       if err ~= nil then error(err, 0) end

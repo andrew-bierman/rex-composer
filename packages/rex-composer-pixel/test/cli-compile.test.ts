@@ -1,0 +1,140 @@
+import { describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  findPixelPackageDir,
+  getLegacyPixelBootstrapDir,
+  getPixelBootstrapDir,
+  parseCliArgs,
+} from "../src/cli";
+
+const BINARY_PATH = path.resolve(import.meta.dir, "../dist/rex-composer-pixel");
+
+describe("compiled dist/rex-composer-pixel binary & CLI", () => {
+  test("dist/rex-composer-pixel --help and --version work", async () => {
+    expect(fs.existsSync(BINARY_PATH)).toBe(true);
+
+    const helpProc = Bun.spawn([BINARY_PATH, "--help"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const helpOut = await new Response(helpProc.stdout).text();
+    expect(await helpProc.exited).toBe(0);
+    expect(helpOut).toContain("Usage:");
+    expect(helpOut).toContain("rex-composer-pixel serve");
+
+    const verProc = Bun.spawn([BINARY_PATH, "--version"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const verOut = await new Response(verProc.stdout).text();
+    expect(await verProc.exited).toBe(0);
+    expect(verOut.trim()).toContain("rex-composer-pixel");
+  });
+
+  test("dist/rex-composer-pixel serve prints JSON and serves /api/state", async () => {
+    const proc = Bun.spawn(
+      [BINARY_PATH, "serve", "--target", "block:test", "--session", "session:test", "--no-history"],
+      {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, REX_BIN_DIR: "/nonexistent-rex-dir" },
+      },
+    );
+
+    try {
+      const reader = proc.stdout.getReader();
+      const decoder = new TextDecoder();
+      let line = "";
+      while (!line.includes("\n")) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        line += decoder.decode(value, { stream: true });
+      }
+      reader.releaseLock();
+
+      const info = JSON.parse(line.trim()) as { url: string; token: string; port: number };
+      expect(info.port).toBeGreaterThan(0);
+      expect(info.token.length).toBe(64);
+      expect(info.url).toContain(`http://127.0.0.1:${info.port}/?token=${info.token}`);
+
+      const res = await fetch(`http://127.0.0.1:${info.port}/api/state`, {
+        headers: { "X-Rex-Token": info.token },
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { target: { blockId: string; sessionId: string } };
+      expect(body.target.blockId).toBe("block:test");
+      expect(body.target.sessionId).toBe("session:test");
+    } finally {
+      proc.kill("SIGTERM");
+      await proc.exited;
+    }
+  });
+
+  test("parseCliArgs parses open, serve, setup, and flags", () => {
+    expect(parseCliArgs(["setup"]).command).toBe("setup");
+    const parsed = parseCliArgs([
+      "open",
+      "--target",
+      "block:1",
+      "--session",
+      "session:1",
+      "--after",
+      "stay",
+      "--confirm",
+      "never",
+      "--enter-delay-ms",
+      "120",
+      "--no-enter",
+      "--transparent",
+      "--no-history",
+    ]);
+    expect(parsed).toMatchObject({
+      command: "open",
+      target: "block:1",
+      session: "session:1",
+      after: "stay",
+      confirm: "never",
+      enterDelayMs: 120,
+      enter: false,
+      transparent: true,
+      noHistory: true,
+    });
+  });
+
+  test("findPixelPackageDir respects PIXEL_PACKAGE_DIR and prefers <xdg>/rex-pixel", () => {
+    const prevPkgDir = process.env.PIXEL_PACKAGE_DIR;
+    const prevXdg = process.env.XDG_DATA_HOME;
+    const cacheBase = path.join(os.homedir(), ".cache", "rex-pixel", "tmp");
+    fs.mkdirSync(cacheBase, { recursive: true });
+    const tmpXdg = fs.mkdtempSync(path.join(cacheBase, "rex-pixel-xdg-"));
+    try {
+      process.env.PIXEL_PACKAGE_DIR = path.join(tmpXdg, "custom-pixel-pkg");
+      expect(findPixelPackageDir([])).toBe(path.join(tmpXdg, "custom-pixel-pkg"));
+      delete process.env.PIXEL_PACKAGE_DIR;
+
+      process.env.XDG_DATA_HOME = tmpXdg;
+      expect(getPixelBootstrapDir()).toBe(path.join(tmpXdg, "rex-pixel"));
+      expect(getLegacyPixelBootstrapDir()).toBe(path.join(tmpXdg, "rat-chat", "pixel"));
+
+      const sharedPkg = path.join(tmpXdg, "rex-pixel", "node_modules", "@zenbu-labs", "pixel");
+      const legacyPkg = path.join(tmpXdg, "rat-chat", "pixel", "node_modules", "@zenbu-labs", "pixel");
+      fs.mkdirSync(path.join(sharedPkg, "dist"), { recursive: true });
+      fs.mkdirSync(path.join(legacyPkg, "dist"), { recursive: true });
+      fs.writeFileSync(path.join(sharedPkg, "dist", "bootstrap.js"), "");
+      fs.writeFileSync(path.join(legacyPkg, "dist", "bootstrap.js"), "");
+
+      expect(findPixelPackageDir([])).toBe(sharedPkg);
+
+      fs.rmSync(path.join(tmpXdg, "rex-pixel"), { recursive: true, force: true });
+      expect(findPixelPackageDir([])).toBe(legacyPkg);
+    } finally {
+      fs.rmSync(tmpXdg, { recursive: true, force: true });
+      if (prevPkgDir !== undefined) process.env.PIXEL_PACKAGE_DIR = prevPkgDir;
+      else delete process.env.PIXEL_PACKAGE_DIR;
+      if (prevXdg !== undefined) process.env.XDG_DATA_HOME = prevXdg;
+      else delete process.env.XDG_DATA_HOME;
+    }
+  });
+});

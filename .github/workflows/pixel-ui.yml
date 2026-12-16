@@ -1,0 +1,65 @@
+name: Pixel UI (Bun + PixelGUI)
+
+on:
+  pull_request:
+    paths:
+      - "packages/rex-composer-pixel/**"
+      - "packages/rex-composer-pixel-web/**"
+      - "lua/rex_composer.lua"
+      - "tests/lua_unit.lua"
+      - ".github/workflows/pixel-ui.yml"
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "packages/rex-composer-pixel/**"
+      - "packages/rex-composer-pixel-web/**"
+      - "lua/rex_composer.lua"
+      - "tests/lua_unit.lua"
+      - ".github/workflows/pixel-ui.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pixel-ui:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install LuaJIT for Rex plugin tests
+        run: brew install luajit
+
+      - name: Build and test rex-composer-pixel-web
+        working-directory: packages/rex-composer-pixel-web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+          bun test
+
+      - name: Typecheck, compile, and test rex-composer-pixel
+        working-directory: packages/rex-composer-pixel
+        run: |
+          bun install --frozen-lockfile --ignore-scripts
+          bun run typecheck
+          bun run build
+          bun test
+          git diff --exit-code src/assets.generated.ts
+
+      - name: Run LuaJIT plugin unit tests
+        run: luajit tests/lua_unit.lua
+
+      - name: Upload rex-composer-pixel-darwin-arm64 binary
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        run: cp packages/rex-composer-pixel/dist/rex-composer-pixel rex-composer-pixel-darwin-arm64
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: rex-composer-pixel-darwin-arm64
+          path: rex-composer-pixel-darwin-arm64
