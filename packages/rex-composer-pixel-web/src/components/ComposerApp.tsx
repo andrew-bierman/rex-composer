@@ -31,7 +31,6 @@ import {
   isOnLastLine,
   type HighlightLang,
 } from "../lib/composer-utils";
-import { glassVariants } from "../lib/glass-variants";
 import { highlightCode } from "../lib/highlight";
 import { cn } from "../lib/utils";
 
@@ -55,9 +54,9 @@ const INITIAL_STATE: ComposerState = {
 };
 
 function TargetIcon({ kind }: { kind: TargetKind }) {
-  if (kind === "agent") return <Bot className="size-3.5 text-sky-400" />;
-  if (kind === "shell") return <Terminal className="size-3.5 text-emerald-400" />;
-  return <AlertTriangle className="size-3.5 text-amber-400" />;
+  if (kind === "agent") return <Bot className="size-3.5 shrink-0 text-sky-500 dark:text-sky-400" />;
+  if (kind === "shell") return <Terminal className="size-3.5 shrink-0 text-emerald-500 dark:text-emerald-400" />;
+  return <AlertTriangle className="size-3.5 shrink-0 text-amber-500 dark:text-amber-400" />;
 }
 
 export function ComposerApp() {
@@ -95,13 +94,11 @@ export function ComposerApp() {
 
   // Apply dark/light and transparent window classes
   useEffect(() => {
-    const root = document.documentElement;
-    root.classList.toggle("dark", isDark);
+    document.documentElement.classList.toggle("dark", isDark);
   }, [isDark]);
 
   useEffect(() => {
-    const root = document.documentElement;
-    root.classList.toggle("transparent-window", state.transparent);
+    document.documentElement.classList.toggle("transparent-window", state.transparent);
   }, [state.transparent]);
 
   // Initial fetch + SSE subscription
@@ -294,27 +291,24 @@ export function ComposerApp() {
   };
 
   return (
-    <div className="flex h-full w-full flex-col p-2.5 select-none">
-      <div
-        className={cn(
-          glassVariants({ variant: "material", intensity: "strong" }),
-          "rat-glass-surface flex h-full w-full flex-col overflow-hidden rounded-[20px]",
-        )}
-      >
-        {/* Header Bar */}
-        <header className="flex items-center justify-between gap-2 border-b border-glass-border px-3.5 py-2.5">
-          <div className="flex min-w-0 items-center gap-2">
-            <div className="glass-liquid flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium text-glass-label">
+    <div className="flex h-full w-full flex-col p-1.5 select-none sm:p-2">
+      <div className="flex h-full w-full flex-col overflow-hidden rounded-[6px] border border-border bg-bg text-text">
+        {/* Minimal 1-row Top Bar */}
+        <header className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-border bg-surface px-2.5">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <div className="flex min-w-0 items-center gap-1.5 rounded-[6px] border border-border bg-bg px-2 py-0.5 text-xs">
               <TargetIcon kind={state.target.kind} />
-              <span className="truncate font-semibold">{state.target.name}</span>
-              <span className="text-glass-label-tertiary">·</span>
-              <span className="max-w-[180px] truncate text-glass-label-secondary font-mono text-[11px]">
+              <span className="truncate font-mono font-medium text-text">
+                {state.target.name}
+              </span>
+              <span className="hidden text-text-subtle sm:inline">·</span>
+              <span className="hidden max-w-[160px] truncate font-mono text-[11px] text-text-muted sm:inline">
                 {state.target.cwd}
               </span>
               {!state.target.bracketedPaste && (
                 <span
                   title="Bracketed paste is off in target"
-                  className="ml-1 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-400"
+                  className="rounded-[4px] bg-amber-500/15 px-1 py-px font-mono text-[10px] text-amber-600 dark:text-amber-400"
                 >
                   raw
                 </span>
@@ -322,15 +316,16 @@ export function ComposerApp() {
             </div>
 
             {sentFlash && (
-              <span className="flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] font-medium text-emerald-400">
-                <Check className="size-3" /> Sent
+              <span className="flex shrink-0 items-center gap-1 rounded-[6px] bg-emerald-500/15 px-1.5 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                <Check className="size-3" />
+                <span className="hidden sm:inline">Sent</span>
               </span>
             )}
           </div>
 
-          <div className="flex items-center gap-1.5">
-            {/* Syntax Language Selector */}
-            <div className="glass-liquid flex items-center rounded-full p-0.5 text-[11px]">
+          <div className="flex shrink-0 items-center gap-1">
+            {/* Language Selector (hidden on very narrow splits) */}
+            <div className="hidden items-center rounded-[6px] border border-border bg-bg p-0.5 text-[11px] sm:flex">
               {(["bash", "markdown", "text"] as const).map((mode) => (
                 <button
                   key={mode}
@@ -340,29 +335,33 @@ export function ComposerApp() {
                     setLangTouched(true);
                   }}
                   className={cn(
-                    "rounded-full px-2 py-0.5 font-medium transition-colors",
+                    "rounded-[4px] px-1.5 py-0.5 font-medium transition-colors",
                     lang === mode
-                      ? "bg-fill-strong text-glass-label"
-                      : "text-glass-label-secondary hover:text-glass-label",
+                      ? "bg-surface-active text-text"
+                      : "text-text-muted hover:text-text",
                   )}
                 >
-                  {mode === "bash" ? "Shell" : mode === "markdown" ? "MD" : "Plain"}
+                  {mode === "bash" ? "SH" : mode === "markdown" ? "MD" : "TXT"}
                 </button>
               ))}
             </div>
 
-            {/* Code / Preview Toggle */}
+            {/* Edit / Preview Toggle */}
             <button
               type="button"
               onClick={() => setPreviewMode((p) => !p)}
               title={previewMode ? "Switch to editor" : "Preview highlighted output"}
               className={cn(
-                "glass-liquid flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors",
-                previewMode ? "text-primary-label" : "text-glass-label-secondary hover:text-glass-label",
+                "flex h-6 items-center gap-1 rounded-[6px] border border-border px-2 text-[11px] font-medium transition-colors",
+                previewMode
+                  ? "bg-surface-active text-text"
+                  : "bg-bg text-text-muted hover:bg-surface-hover hover:text-text",
               )}
             >
               {previewMode ? <Code2 className="size-3" /> : <Eye className="size-3" />}
-              <span>{previewMode ? "Edit" : "Preview"}</span>
+              <span className="hidden xs:inline sm:inline">
+                {previewMode ? "Edit" : "Preview"}
+              </span>
             </button>
 
             {/* History Toggle */}
@@ -371,59 +370,51 @@ export function ComposerApp() {
               onClick={() => setHistoryOpen((o) => !o)}
               title="Composer history (⌘H)"
               className={cn(
-                "glass-liquid flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors",
-                historyOpen ? "text-primary-label" : "text-glass-label-secondary hover:text-glass-label",
+                "flex h-6 items-center gap-1 rounded-[6px] border border-border px-2 text-[11px] font-medium transition-colors",
+                historyOpen
+                  ? "bg-surface-active text-text"
+                  : "bg-bg text-text-muted hover:bg-surface-hover hover:text-text",
               )}
             >
               <History className="size-3" />
-              <span>{state.history.length}</span>
+              <span className="tabular-nums">{state.history.length}</span>
             </button>
 
             {/* Theme Toggle */}
             <button
               type="button"
               onClick={() => setIsDark((d) => !d)}
-              title="Toggle light/dark glass"
-              className="glass-liquid flex size-7 items-center justify-center rounded-full text-glass-label-secondary hover:text-glass-label"
+              title={isDark ? "Switch to light theme" : "Switch to dark theme"}
+              className="flex size-6 items-center justify-center rounded-[6px] border border-border bg-bg text-text-muted transition-colors hover:bg-surface-hover hover:text-text"
             >
               {isDark ? <Sun className="size-3.5" /> : <Moon className="size-3.5" />}
-            </button>
-
-            {/* Cancel / Close */}
-            <button
-              type="button"
-              onClick={() => void handleCancel()}
-              title="Cancel (Esc)"
-              className="glass-liquid flex size-7 items-center justify-center rounded-full text-glass-label-secondary hover:text-glass-label"
-            >
-              <X className="size-3.5" />
             </button>
           </div>
         </header>
 
         {/* Confirmation Banner */}
         {confirmPrompt && (
-          <div className="flex items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/15 px-3.5 py-2 text-xs">
-            <div className="flex min-w-0 items-center gap-2 text-amber-200">
-              <AlertTriangle className="size-4 shrink-0 text-amber-400" />
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs">
+            <div className="flex min-w-0 items-center gap-1.5 text-amber-700 dark:text-amber-300">
+              <AlertTriangle className="size-3.5 shrink-0 text-amber-500" />
               <span className="truncate font-medium">
                 {confirmPrompt.reason}
                 {confirmPrompt.strippedCount > 0 &&
-                  ` (${confirmPrompt.strippedCount} control char(s) stripped)`}
+                  ` (${confirmPrompt.strippedCount} stripped)`}
               </span>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => setConfirmPrompt(null)}
-                className="rounded-full bg-fill px-2.5 py-1 text-[11px] font-medium text-glass-label hover:bg-fill-strong"
+                className="rounded-[6px] border border-border bg-surface px-2 py-0.5 text-[11px] font-medium text-text hover:bg-surface-hover"
               >
                 Dismiss
               </button>
               <button
                 type="button"
                 onClick={() => void handleSubmit(true)}
-                className="rounded-full bg-amber-500 px-3 py-1 text-[11px] font-semibold text-black hover:bg-amber-400"
+                className="rounded-[6px] bg-amber-500 px-2.5 py-0.5 text-[11px] font-semibold text-black hover:bg-amber-400"
               >
                 Confirm & Send
               </button>
@@ -433,24 +424,24 @@ export function ComposerApp() {
 
         {/* Error Banner */}
         {errorMsg && (
-          <div className="flex items-center justify-between gap-2 border-b border-red-500/30 bg-red-500/15 px-3.5 py-1.5 text-xs text-red-300">
+          <div className="flex items-center justify-between gap-2 border-b border-red-500/30 bg-red-500/10 px-2.5 py-1 text-xs text-red-600 dark:text-red-300">
             <span className="truncate">{errorMsg}</span>
             <button
               type="button"
               onClick={() => setErrorMsg(null)}
-              className="text-red-200 hover:text-white"
+              className="shrink-0 text-red-500 hover:text-red-700 dark:hover:text-red-100"
             >
               <X className="size-3.5" />
             </button>
           </div>
         )}
 
-        {/* Main Body: Editor + Optional History Drawer */}
-        <div className="relative flex min-h-0 flex-1">
+        {/* Main Body: Editor + Responsive History Drawer */}
+        <div className="relative flex min-h-0 flex-1 bg-bg">
           <div className="relative min-w-0 flex-1">
             {previewMode ? (
               <div
-                className="composer-editor-layer composer-shiki-pre h-full w-full overflow-auto p-3.5 select-text"
+                className="composer-editor-layer composer-shiki-pre h-full w-full overflow-auto p-3 select-text"
                 dangerouslySetInnerHTML={{
                   __html:
                     highlightedHtml ||
@@ -462,7 +453,7 @@ export function ComposerApp() {
                 <div
                   ref={backdropRef}
                   aria-hidden="true"
-                  className="composer-editor-layer composer-shiki-pre pointer-events-none absolute inset-0 overflow-hidden p-3.5"
+                  className="composer-editor-layer composer-shiki-pre pointer-events-none absolute inset-0 overflow-hidden p-3"
                   dangerouslySetInnerHTML={{ __html: highlightedHtml }}
                 />
                 <textarea
@@ -477,28 +468,36 @@ export function ComposerApp() {
                   spellCheck={false}
                   autoCapitalize="off"
                   autoCorrect="off"
-                  placeholder="Compose multi-line prompt or command… (⌘Enter to send, ↑/↓ for history)"
-                  className="composer-editor-layer relative z-10 h-full w-full resize-none bg-transparent p-3.5 text-transparent caret-glass-label outline-none placeholder:text-glass-label-quaternary selection:bg-sky-500/30"
+                  placeholder="Compose prompt or command… (⌘Enter send, ↑/↓ history)"
+                  className="composer-editor-layer relative z-10 h-full w-full resize-none bg-transparent p-3 text-transparent caret-text outline-none placeholder:text-text-subtle selection:bg-sky-500/25"
                 />
               </>
             )}
           </div>
 
-          {/* History Picker Sidebar */}
+          {/* History Picker Drawer */}
           {historyOpen && (
-            <aside className="flex w-72 shrink-0 flex-col border-l border-glass-border bg-fill-faint">
-              <div className="border-b border-glass-border p-2">
+            <aside className="absolute inset-y-0 right-0 z-20 flex w-full flex-col border-l border-border bg-surface sm:static sm:w-64 sm:shrink-0">
+              <div className="flex items-center gap-1.5 border-b border-border p-1.5">
                 <input
                   type="text"
                   value={historyQuery}
                   onChange={(e) => setHistoryQuery(e.target.value)}
                   placeholder="Filter history…"
-                  className="w-full rounded-lg bg-fill px-2.5 py-1.5 text-xs text-glass-label outline-none placeholder:text-glass-label-quaternary"
+                  className="w-full rounded-[6px] border border-border bg-bg px-2 py-1 text-xs text-text outline-none placeholder:text-text-subtle focus:border-accent"
                 />
+                <button
+                  type="button"
+                  onClick={() => setHistoryOpen(false)}
+                  title="Close history"
+                  className="flex size-6 shrink-0 items-center justify-center rounded-[6px] border border-border bg-bg text-text-muted hover:text-text sm:hidden"
+                >
+                  <X className="size-3.5" />
+                </button>
               </div>
-              <div className="flex-1 overflow-y-auto p-1.5 space-y-1">
+              <div className="flex-1 space-y-1 overflow-y-auto p-1.5">
                 {filteredHistory.length === 0 ? (
-                  <p className="px-2 py-4 text-center text-xs text-glass-label-tertiary">
+                  <p className="px-2 py-4 text-center text-xs text-text-muted">
                     {state.historyEnabled ? "No matching history entries" : "History disabled"}
                   </p>
                 ) : (
@@ -507,14 +506,14 @@ export function ComposerApp() {
                       key={`${entry.ts ?? idx}-${idx}`}
                       type="button"
                       onClick={() => applyHistoryText(entry.text)}
-                      className="w-full rounded-lg p-2 text-left transition-colors hover:bg-fill"
+                      className="w-full rounded-[6px] border border-transparent p-2 text-left transition-colors hover:border-border hover:bg-surface-hover"
                     >
-                      <div className="line-clamp-2 font-mono text-[11px] text-glass-label">
+                      <div className="line-clamp-2 font-mono text-[11px] text-text">
                         {entry.text}
                       </div>
-                      <div className="mt-1 flex items-center justify-between text-[10px] text-glass-label-tertiary">
+                      <div className="mt-1 flex items-center justify-between text-[10px] text-text-muted">
                         <span className="truncate">{entry.cwd ?? ""}</span>
-                        <span>{formatRelativeTime(entry.ts)}</span>
+                        <span className="shrink-0">{formatRelativeTime(entry.ts)}</span>
                       </div>
                     </button>
                   ))
@@ -524,54 +523,50 @@ export function ComposerApp() {
           )}
         </div>
 
-        {/* Footer Toolbar */}
-        <footer className="flex items-center justify-between gap-2 border-t border-glass-border px-3.5 py-2">
-          <div className="flex items-center gap-3 text-[11px] text-glass-label-secondary">
-            {/* Paste-only vs Send+Enter toggle */}
-            <div className="glass-liquid flex items-center rounded-full p-0.5">
-              <button
-                type="button"
-                onClick={() => setEnter(true)}
-                className={cn(
-                  "flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium transition-colors",
-                  enter ? "bg-fill-strong text-glass-label" : "text-glass-label-secondary",
-                )}
-              >
-                <CornerDownLeft className="size-3" />
-                <span>Send + Enter</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setEnter(false)}
-                className={cn(
-                  "rounded-full px-2.5 py-0.5 font-medium transition-colors",
-                  !enter ? "bg-fill-strong text-glass-label" : "text-glass-label-secondary",
-                )}
-              >
-                Paste only
-              </button>
-            </div>
+        {/* Slim Bottom Action Bar */}
+        <footer className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-t border-border bg-surface px-2.5 text-[11px]">
+          <div className="flex min-w-0 items-center gap-2">
+            {/* Paste-only Toggle */}
+            <button
+              type="button"
+              onClick={() => setEnter((e) => !e)}
+              title={enter ? "Sending with Enter (click for Paste only)" : "Paste only (click for Send + Enter)"}
+              className={cn(
+                "flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-border px-2 font-medium transition-colors",
+                !enter
+                  ? "bg-surface-active text-text"
+                  : "bg-bg text-text-muted hover:bg-surface-hover hover:text-text",
+              )}
+            >
+              <CornerDownLeft className="size-3" />
+              <span>{enter ? "Send+↵" : "Paste only"}</span>
+            </button>
 
-            <span className="font-mono text-glass-label-tertiary">
-              {metrics.lines} {metrics.lines === 1 ? "line" : "lines"} · {metrics.chars} chars
+            <span className="truncate font-mono tabular-nums text-text-muted">
+              {metrics.lines}L · {metrics.chars}C
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
-            <span className="hidden text-[11px] text-glass-label-tertiary sm:inline">
-              Esc cancel · ⌘Enter send
-            </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void handleCancel()}
+              title="Cancel (Esc)"
+              className="flex h-6 items-center gap-1 rounded-[6px] border border-border bg-bg px-2 font-medium text-text-muted transition-colors hover:bg-surface-hover hover:text-text"
+            >
+              <span className="hidden sm:inline">Esc</span>
+              <span>Cancel</span>
+            </button>
+
             <button
               type="button"
               disabled={submitting || !text.trim()}
               onClick={() => void handleSubmit(Boolean(confirmPrompt))}
-              className={cn(
-                "flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition-all",
-                "bg-primary text-primary-foreground shadow-sm hover:opacity-95 disabled:opacity-40",
-              )}
+              title="Send (⌘Enter)"
+              className="flex h-6 items-center gap-1 rounded-[6px] bg-accent px-2.5 font-semibold text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-40"
             >
               <Send className="size-3" />
-              <span>{confirmPrompt ? "Confirm" : enter ? "Send" : "Paste"}</span>
+              <span>{confirmPrompt ? "Confirm" : enter ? "⌘↵ Send" : "⌘↵ Paste"}</span>
             </button>
           </div>
         </footer>

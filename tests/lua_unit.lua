@@ -161,6 +161,7 @@ end
 -- 3. Mock rex global for M.setup and composer_open action tests
 local registered_actions = {}
 local split_calls = {}
+local layer_calls = {}
 local exec_handler = function() return { ok = true } end
 local process_reply = { foreground = { name = "zsh", argv0 = "zsh" } }
 
@@ -185,16 +186,33 @@ _G.rex = {
       split_calls[#split_calls + 1] = spec
       return { ok = true }, nil
     end,
+    new_layer = function(spec)
+      layer_calls[#layer_calls + 1] = spec
+      return { ok = true }, nil
+    end,
   },
 }
+
+-- M.resolve_placement unit tests
+assert_eq(M.resolve_placement({ placement = "panel" }, false), "panel", "panel forces panel even for tui")
+assert_eq(M.resolve_placement({ placement = "panel" }, true), "panel", "panel with pixel")
+assert_eq(M.resolve_placement({ placement = "split" }, true), "split", "split forces split even for pixel")
+assert_eq(M.resolve_placement({ placement = "split" }, false), "split", "split with tui")
+assert_eq(M.resolve_placement({ placement = "auto" }, true), "panel", "auto with pixel -> panel")
+assert_eq(M.resolve_placement({ placement = "auto" }, false), "split", "auto with tui -> split")
 
 -- Validation in setup
 assert_throws(function() M.setup({ renderer = "bogus" }) end, "invalid renderer", "invalid renderer")
 assert_throws(function() M.setup({ transparent = "yes" }) end, "transparent must be a boolean", "invalid transparent")
+assert_throws(function() M.setup({ placement = "floating" }) end, "invalid placement", "invalid placement")
+assert_throws(function() M.setup({ panel_bounds = { 0.1, 0.2, 0.3 } }) end, "4-element array", "invalid panel_bounds length")
+assert_throws(function() M.setup({ panel_bounds = { 0.1, 0.2, 0, 0.3 } }) end, "width and height must be > 0", "zero panel_bounds width")
+assert_throws(function() M.setup({ panel_bounds = { -0.1, 0.2, 0.5, 0.3 } }) end, "between 0 and 1", "negative panel_bounds")
 
--- renderer = "tui"
+-- renderer = "tui", placement = "auto" -> split
 do
   split_calls = {}
+  layer_calls = {}
   exec_handler = function(cmd)
     if cmd[1]:match("rex%-composer$") and cmd[2] == "--version" then
       return { ok = true }
@@ -204,12 +222,14 @@ do
   M.setup({ renderer = "tui", bin = "/opt/bin/rex-composer" })
   registered_actions.composer_open.run({ block_id = "block:t1", session_id = "session:s1" }, {})
   assert_eq(#split_calls, 1, "tui split count")
+  assert_eq(#layer_calls, 0, "tui layer count")
   assert_eq(split_calls[1].layout.options.command[1], "/opt/bin/rex-composer", "tui bin")
 end
 
--- renderer = "pixel"
+-- renderer = "pixel", placement = "auto" -> panel (new_layer)
 do
   split_calls = {}
+  layer_calls = {}
   exec_handler = function(cmd)
     if cmd[1]:match("rex%-composer%-pixel$") and cmd[2] == "--version" then
       return { ok = true }
@@ -218,14 +238,19 @@ do
   end
   M.setup({ renderer = "pixel", bin = "/opt/bin/rex-composer-pixel", transparent = true })
   registered_actions.composer_open.run({ block_id = "block:t2", session_id = "session:s2" }, {})
-  assert_eq(#split_calls, 1, "pixel split count")
-  assert_eq(split_calls[1].layout.options.command[1], "/opt/bin/rex-composer-pixel", "pixel bin")
-  assert_eq(split_calls[1].layout.options.command[2], "open", "pixel subcommand")
+  assert_eq(#layer_calls, 1, "pixel auto layer count")
+  assert_eq(#split_calls, 0, "pixel auto split count")
+  assert_eq(layer_calls[1].session_id, "session:s2", "pixel layer session_id")
+  assert_eq(layer_calls[1].focus, true, "pixel layer focus")
+  assert_list_eq(layer_calls[1].bounds, { 0.12, 0.56, 0.76, 0.36 }, "default panel_bounds")
+  assert_eq(layer_calls[1].layout.options.command[1], "/opt/bin/rex-composer-pixel", "pixel bin")
+  assert_eq(layer_calls[1].layout.options.command[2], "open", "pixel subcommand")
 end
 
--- renderer = "auto" falls back to tui when pixel probe fails
+-- renderer = "auto" falls back to tui -> split
 do
   split_calls = {}
+  layer_calls = {}
   exec_handler = function(cmd)
     if cmd[1]:match("rex%-composer%-pixel") then
       return { ok = false, stderr = "missing" }
@@ -235,19 +260,53 @@ do
   M.setup({ renderer = "auto" })
   registered_actions.composer_open.run({ block_id = "block:t3", session_id = "session:s3" }, {})
   assert_eq(#split_calls, 1, "auto fallback split count")
+  assert_eq(#layer_calls, 0, "auto fallback layer count")
   assert_eq(split_calls[1].layout.options.command[1]:match("rex%-composer$"), "rex-composer", "auto fallback to tui")
 end
 
--- renderer = "auto" uses bin ending with -pixel when available
+-- renderer = "auto" uses bin ending with -pixel when available -> panel
 do
   split_calls = {}
+  layer_calls = {}
   exec_handler = function(cmd)
     return { ok = true }
   end
   M.setup({ renderer = "auto", bin = "/custom/rex-composer-pixel" })
   registered_actions.composer_open.run({ block_id = "block:t4", session_id = "session:s4" }, {})
-  assert_eq(split_calls[1].layout.options.command[1], "/custom/rex-composer-pixel", "auto uses -pixel bin")
-  assert_eq(split_calls[1].layout.options.command[2], "open", "auto uses open subcommand")
+  assert_eq(#layer_calls, 1, "auto -pixel layer count")
+  assert_eq(layer_calls[1].layout.options.command[1], "/custom/rex-composer-pixel", "auto uses -pixel bin")
+  assert_eq(layer_calls[1].layout.options.command[2], "open", "auto uses open subcommand")
+end
+
+-- placement = "split" forces new_split even with pixel; args.placement overrides setup
+do
+  split_calls = {}
+  layer_calls = {}
+  exec_handler = function() return { ok = true } end
+  M.setup({
+    renderer = "pixel",
+    bin = "/opt/bin/rex-composer-pixel",
+    placement = "split",
+    panel_bounds = { 0.1, 0.5, 0.8, 0.4 },
+  })
+  registered_actions.composer_open.run({ block_id = "block:t5", session_id = "session:s5" }, {})
+  assert_eq(#split_calls, 1, "placement=split uses new_split")
+  assert_eq(#layer_calls, 0, "placement=split does not call new_layer")
+
+  registered_actions.composer_open.run({ block_id = "block:t6", session_id = "session:s6" }, { placement = "panel" })
+  assert_eq(#layer_calls, 1, "args.placement=panel overrides setup")
+  assert_list_eq(layer_calls[1].bounds, { 0.1, 0.5, 0.8, 0.4 }, "custom panel_bounds")
+end
+
+-- placement = "panel" forces new_layer even with tui
+do
+  split_calls = {}
+  layer_calls = {}
+  exec_handler = function() return { ok = true } end
+  M.setup({ renderer = "tui", bin = "/opt/bin/rex-composer", placement = "panel" })
+  registered_actions.composer_open.run({ block_id = "block:t7", session_id = "session:s7" }, {})
+  assert_eq(#layer_calls, 1, "placement=panel with tui uses new_layer")
+  assert_eq(#split_calls, 0, "placement=panel with tui does not use new_split")
 end
 
 -- Guard against rex-composer-pixel in active composer check
