@@ -4,6 +4,37 @@ cd "$(dirname "$0")/.."
 export TMPDIR="${TMPDIR:-$HOME/.cache/rex-e2e}"
 mkdir -p "$TMPDIR"
 rex version
+
+# Amber compatibility E2E: rex config check + setup(opts, ctx) idempotency + action metadata
+AMBER_INIT="$(mktemp "$TMPDIR/amber-init.XXXXXX.lua")"
+trap 'rm -f "$AMBER_INIT"' EXIT
+REPO_ROOT="$(pwd -P)"
+cat > "$AMBER_INIT" <<EOF
+package.path = "$REPO_ROOT/lua/?.lua;$REPO_ROOT/lua/?/init.lua;" .. package.path
+local mod = require("rex_composer")
+assert(type(mod) == "table" and type(mod.setup) == "function", "module must return table with setup")
+local ctx = { path = "$REPO_ROOT", plugin_dir = "$REPO_ROOT", prefix = "$REPO_ROOT/target/debug" }
+mod.setup({}, ctx)
+mod.setup({}, ctx)
+EOF
+rex config check "$AMBER_INIT" --json | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+errors = [d for d in data.get("diagnostics", []) if d.get("severity") == "error"]
+assert not errors, f"rex config check errors: {errors}"
+actions = data.get("actions", [])
+assert len(actions) == 1, f"expected 1 action after idempotent setup, got {len(actions)}"
+for a in actions:
+    name = a.get("name")
+    assert a.get("title"), f"missing title on {a}"
+    assert a.get("description"), f"missing description on {a}"
+    args = a.get("args") or {}
+    assert args.get("type") == "object", f"expected typed args object on {name}: {args}"
+    for k, v in (args.get("properties") or {}).items():
+        assert isinstance(v, dict) and v.get("type"), f"untyped arg {k} on {name}"
+print(f"AMBER_COMPAT_E2E_OK ({len(actions)} actions verified)")
+'
+
 cargo build --locked
 python3 -I tests/minimal-path-e2e.py
 REX_COMPOSER_BIN=target/debug/rex-composer bash scripts/smoke.sh
