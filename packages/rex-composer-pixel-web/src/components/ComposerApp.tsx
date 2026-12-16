@@ -34,12 +34,8 @@ import {
 import { highlightCode } from "../lib/highlight";
 import {
   applyTheme,
-  isThemePresetId,
   parseThemeParams,
   resolveTheme,
-  THEME_PRESETS,
-  THEME_PRESET_IDS,
-  type ThemePresetId,
 } from "../lib/theme";
 import { cn } from "../lib/utils";
 
@@ -61,17 +57,6 @@ const INITIAL_STATE: ComposerState = {
   status: "ready",
   lastError: null,
 };
-
-const THEME_STORAGE_KEY = "rex-composer-theme";
-
-function readSavedThemePreset(): ThemePresetId | null {
-  try {
-    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-    return isThemePresetId(saved) ? saved : null;
-  } catch {
-    return null;
-  }
-}
 
 async function copyTextToClipboard(value: string): Promise<boolean> {
   if (!value) return false;
@@ -116,17 +101,14 @@ export function ComposerApp() {
     () => parseThemeParams(typeof window !== "undefined" ? window.location.search : ""),
     [],
   );
-  const [themePreset, setThemePreset] = useState<ThemePresetId>(
-    () => themeParams.themePreset ?? readSavedThemePreset() ?? "auto",
-  );
   const [systemDark, setSystemDark] = useState(() =>
     typeof window !== "undefined"
       ? window.matchMedia("(prefers-color-scheme: dark)").matches
       : true,
   );
   const activeTheme = useMemo(
-    () => resolveTheme(themePreset, themeParams.terminalTheme, systemDark),
-    [themePreset, themeParams.terminalTheme, systemDark],
+    () => resolveTheme(themeParams.themePreset ?? "auto", themeParams.terminalTheme, systemDark),
+    [themeParams.themePreset, themeParams.terminalTheme, systemDark],
   );
   const isDark = activeTheme.isDark;
 
@@ -497,30 +479,6 @@ export function ComposerApp() {
               <History className="size-3" />
               <span className="tabular-nums">{state.history.length}</span>
             </button>
-
-            {/* Theme Selector */}
-            <select
-              aria-label="Theme"
-              title="Color theme"
-              value={themePreset}
-              onChange={(e) => {
-                const next = e.target.value;
-                if (!isThemePresetId(next)) return;
-                setThemePreset(next);
-                try {
-                  window.localStorage.setItem(THEME_STORAGE_KEY, next);
-                } catch {
-                  // Ignore storage errors
-                }
-              }}
-              className="h-6 max-w-[116px] cursor-pointer rounded-[6px] border border-border bg-bg px-1.5 text-[11px] font-medium text-text-muted outline-none transition-colors hover:bg-surface-hover hover:text-text"
-            >
-              {THEME_PRESET_IDS.map((id) => (
-                <option key={id} value={id}>
-                  {THEME_PRESETS[id].label}
-                </option>
-              ))}
-            </select>
           </div>
         </header>
 
