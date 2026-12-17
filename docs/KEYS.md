@@ -1,0 +1,49 @@
+# Action, keys, mouse, and clipboard
+
+## Action
+
+The Rex action is `composer_open`. It takes three optional arguments: `ratio` (the share of the space the original pane keeps, for example `ratio=0.6`), `after` (`close` or `stay`), and `editor` (`"auto"`, `"builtin"`, `"edit"`, `"msedit"`, `"micro"`, `"fresh"`, or a custom command). Example: `rex do composer_open after=stay editor=micro`.
+
+## Keys
+
+| Key | Does |
+| --- | --- |
+| `Enter` | Send the text to the target and press Enter there. |
+| `Ctrl+O` | Send without pressing Enter. |
+| `Shift+Enter` | New line (needs the kitty keyboard protocol, which Rex supports). |
+| `Alt+Enter`, `Ctrl+J` | New line, for terminals that cannot send Shift+Enter. |
+| `Ctrl+R` | Fuzzy history search. Enter loads the pick into the editor. It never sends. |
+| `Up` on the first line, `Down` on the last | Browse history, then return to your draft. |
+| `Ctrl+Z`, `Ctrl+Y` | Undo, redo. |
+| `Esc` | Cancel. With an unsent draft, press twice. |
+| `Ctrl+C` | With text selected, copy it. With nothing selected, cancel (an unsent draft needs two presses). |
+| `Ctrl+Shift+C` | Copy the selection. Needs the kitty keyboard protocol; without it the terminal sends plain `Ctrl+C`, which also copies when text is selected. |
+| `Ctrl+Shift+X`, `Ctrl+X` | Cut the selection. |
+| `Ctrl+V`, `Ctrl+Shift+V` | Paste the system clipboard over the selection. Falls back to the editor's own cut/copy buffer when no clipboard tool can be read. `Ctrl+V` replaces the editor's page-down; `Alt+V` still pages up. |
+| `Alt+A`, `Ctrl+Shift+A` | Select all. `Ctrl+A` stays "start of line". `Alt+A` needs Option set to send Escape on macOS terminals. |
+| `Shift+Arrows`, `Shift+Home/End`, `Ctrl+Shift+Left/Right`, `Alt+Shift+Left/Right` | Extend the selection by character, line edge or word. Typing, Enter, Backspace or Delete replaces or removes it. |
+| Paste | Multi-line paste goes in as written. The terminal's own paste (`Cmd+V`, `Ctrl+Shift+V` in most terminals) arrives as bracketed paste and works as before. |
+
+Everything else is the editor default (arrows, Home/End, word moves, `Ctrl+W`, `Ctrl+K`) from [ratatui-textarea](https://crates.io/crates/ratatui-textarea).
+
+## Mouse
+
+The editor takes the mouse, like a normal text field:
+
+| Mouse | Does |
+| --- | --- |
+| Click | Place the cursor. |
+| Drag | Select. Dragging past the edge of the box keeps extending. |
+| `Shift`+click | Extend the selection to the click. |
+| Double-click, triple-click | Select the word, the line. |
+| Wheel | Scroll the editor; in `Ctrl+R` history, move the selection. |
+
+Clicks outside the text box (header, footer, border) are ignored, and clicks do nothing while a send confirmation is showing.
+
+Because the sidecar captures the mouse, **terminal-native selection needs `Shift` held while dragging** (`Option` in macOS terminals such as Terminal.app and iTerm2; Rex's own client is untested). That also means a terminal may keep `Shift`+click for itself, so the sidecar may never see it. Set `mouse = false` in `setup{}` (or pass `--no-mouse`) to leave capture off and get the old behaviour.
+
+## Clipboard
+
+Copy and cut write to the **system clipboard** two ways at once: an OSC 52 escape (base64, `ST` terminator), which travels through Rex and SSH when the terminal client honours it, and the first of `pbcopy`, `wl-copy`, `xclip -selection clipboard` or `xsel -ib` found on `PATH`. Paste reads `pbpaste`, `wl-paste -n`, `xclip -o` or `xsel -ob`, whichever works first. A copy clears the selection (an editor-library behaviour).
+
+Sidecar-only flags: `--shell-history FILE` (repeatable, replaces the default bash, zsh and fish history files) and `--no-shell-history`.
