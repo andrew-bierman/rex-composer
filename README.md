@@ -31,7 +31,7 @@ amber install andrew-bierman/rex-composer
 Add the plugin spec to `~/.config/rex/init.lua` (specify `main = "rex_composer"` because the Lua module name differs from the repository name, and `build` so Amber installs the Rust sidecar into `$AMBER_PREFIX`):
 
 ```lua
-local amber = require("amber")
+local amber = dofile(os.getenv("HOME") .. "/.local/share/rex/amber/amber.lua")
 
 amber.setup({
   plugins = {
