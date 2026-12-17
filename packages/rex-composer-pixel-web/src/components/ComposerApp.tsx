@@ -292,6 +292,17 @@ export function ComposerApp() {
     textareaRef.current?.focus();
   }, []);
 
+  const insertNewlineAtCursor = (el: HTMLTextAreaElement) => {
+    const start = el.selectionStart ?? text.length;
+    const end = el.selectionEnd ?? start;
+    const next = `${text.slice(0, start)}\n${text.slice(end)}`;
+    setText(next);
+    setConfirmPrompt(null);
+    requestAnimationFrame(() => {
+      textareaRef.current?.setSelectionRange(start + 1, start + 1);
+    });
+  };
+
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     const el = e.currentTarget;
 
@@ -300,6 +311,11 @@ export function ComposerApp() {
       if (lowerKey === "a") {
         e.preventDefault();
         el.select();
+        return;
+      }
+      if (lowerKey === "j") {
+        e.preventDefault();
+        insertNewlineAtCursor(el);
         return;
       }
       if (lowerKey === "c") {
@@ -328,10 +344,17 @@ export function ComposerApp() {
       }
     }
 
-    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-      e.preventDefault();
-      void handleSubmit(Boolean(confirmPrompt));
-      return;
+    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+      if (e.altKey && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        insertNewlineAtCursor(el);
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || (!e.shiftKey && !e.altKey)) {
+        e.preventDefault();
+        void handleSubmit(Boolean(confirmPrompt));
+        return;
+      }
     }
 
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "h") {
@@ -558,7 +581,7 @@ export function ComposerApp() {
                   spellCheck={false}
                   autoCapitalize="off"
                   autoCorrect="off"
-                  placeholder="Compose prompt or command… (⌘Enter send, ↑/↓ history)"
+                  placeholder="Compose prompt or command… (↵ send, Shift+↵ newline, ↑/↓ history)"
                   className="composer-editor-layer composer-editor-pad relative z-10 min-h-0 w-full flex-1 resize-none bg-transparent text-transparent caret-text outline-none placeholder:text-text-subtle selection:bg-sky-500/25"
                 />
               </>
@@ -674,11 +697,15 @@ export function ComposerApp() {
               type="button"
               disabled={submitting || !text.trim()}
               onClick={() => void handleSubmit(Boolean(confirmPrompt))}
-              title="Send (⌘Enter)"
+              title={
+                enter
+                  ? "Send (↵ or ⌘↵ · Shift+↵ newline)"
+                  : "Paste (↵ or ⌘↵ · Shift+↵ newline)"
+              }
               className="flex h-6 items-center gap-1 rounded-[6px] bg-accent px-2.5 font-semibold text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-40"
             >
               <Send className="size-3" />
-              <span>{confirmPrompt ? "Confirm" : enter ? "⌘↵ Send" : "⌘↵ Paste"}</span>
+              <span>{confirmPrompt ? "Confirm" : enter ? "↵ Send" : "↵ Paste"}</span>
             </button>
           </div>
         </footer>
