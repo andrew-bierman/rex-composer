@@ -59,6 +59,10 @@
 @layer base {
   * {
     border-color: var(--border);
+    scrollbar-width: none;
+  }
+  *::-webkit-scrollbar {
+    display: none;
   }
   html,
   body,
@@ -112,4 +116,62 @@ html.transparent-window body {
   font-family: inherit !important;
   font-size: inherit !important;
   line-height: inherit !important;
+}
+
+.composer-root {
+  container-type: inline-size;
+}
+
+.composer-root-pad {
+  padding: 0.5rem;
+}
+
+.composer-editor-pad {
+  padding: 0.75rem;
+}
+
+.composer-bar {
+  height: 2.25rem;
+}
+
+@container (max-width: 399px) {
+  .composer-root-pad {
+    padding: 0.5rem;
+  }
+  .composer-editor-pad {
+    padding: 0.5rem;
+  }
+  .composer-hide-narrow {
+    display: none !important;
+  }
+}
+
+@container (max-width: 259px) {
+  .composer-root-pad {
+    padding: 0.25rem;
+  }
+  .composer-hide-tiny {
+    display: none !important;
+  }
+}
+
+@media (max-height: 240px) {
+  .composer-root-pad {
+    padding: 0.25rem;
+  }
+  .composer-bar {
+    height: auto;
+    min-height: 1.75rem;
+    padding-top: 0.25rem;
+    padding-bottom: 0.25rem;
+  }
+  .composer-editor-pad {
+    padding: 0.375rem 0.5rem;
+  }
+}
+
+@media (max-height: 159px) {
+  .composer-hide-short {
+    display: none !important;
+  }
 }

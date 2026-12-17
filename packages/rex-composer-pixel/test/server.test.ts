@@ -94,10 +94,55 @@ describe("bridge server", () => {
     const sendBody = (await sendRes.json()) as { ok: boolean; submitted?: boolean };
     expect(sendBody.ok).toBe(true);
     expect(sendBody.submitted).toBe(true);
-    expect(calls).toEqual(["paste:echo hi", "enter", "focus"]);
+    expect(calls).toEqual(["focus", "paste:echo hi", "enter", "focus"]);
     expect(fs.readFileSync(historyFile, "utf8")).toContain("echo hi");
 
     await new Promise((r) => setTimeout(r, 80));
     expect(closed).toBe(true);
+  });
+
+  test("focusOrigin is called before paste and pressEnter on /api/submit", async () => {
+    const base = path.join(os.homedir(), ".cache", "rex-pixel", "tmp");
+    fs.mkdirSync(base, { recursive: true });
+    tempDir = fs.mkdtempSync(path.join(base, "srv-focus-"));
+    const historyFile = path.join(tempDir, "history.jsonl");
+
+    const calls: string[] = [];
+    const transport: RexTransport = {
+      process: async () => ({ foreground: { name: "zsh", cwd: "/Users/test/project" }, home: "/Users/test" }),
+      modes: async () => ({ bracketedPaste: true }),
+      paste: async (text) => {
+        calls.push(`paste:${text}`);
+      },
+      pressEnter: async () => {
+        calls.push("enter");
+      },
+      focusOrigin: async () => {
+        calls.push("focus");
+      },
+    };
+
+    server = await startBridgeServer({
+      transport,
+      session: "session:1",
+      target: "block:1",
+      after: "stay",
+      confirm: "never",
+      enterDelayMs: 0,
+      historyFile,
+    });
+
+    const res = await fetch(`${server.origin}/api/submit`, {
+      method: "POST",
+      headers: {
+        "X-Rex-Token": server.token,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ text: "ls -la", enter: true }),
+    });
+    const body = (await res.json()) as { ok: boolean; submitted?: boolean };
+    expect(body.ok).toBe(true);
+    expect(body.submitted).toBe(true);
+    expect(calls).toEqual(["focus", "paste:ls -la", "enter"]);
   });
 });
