@@ -322,4 +322,49 @@ do
   process_reply = { foreground = { name = "zsh", argv0 = "zsh" } }
 end
 
+-- init.lua loads lua/rex_composer.lua via REX_COMPOSER_DIR when debug.getinfo has no directory and ./lua/rex_composer.lua is absent
+do
+  local saved_loaded = package.loaded.rex_composer
+  local saved_path = package.path
+  local saved_getinfo = debug.getinfo
+  local saved_getenv = os.getenv
+  local saved_open = io.open
+  local saved_dofile = dofile
+  local loaded_path = nil
+
+  package.loaded.rex_composer = nil
+  package.path = ""
+  debug.getinfo = function()
+    return { source = "@init.lua" }
+  end
+  os.getenv = function(name)
+    if name == "REX_COMPOSER_DIR" then return "/custom/rex-composer" end
+    return saved_getenv(name)
+  end
+  io.open = function(path, mode)
+    if path == "/custom/rex-composer/lua/rex_composer.lua" then
+      return { close = function() end }
+    end
+    if path == "./lua/rex_composer.lua" then
+      return nil
+    end
+    return saved_open(path, mode)
+  end
+  dofile = function(path)
+    loaded_path = path
+    return saved_loaded
+  end
+
+  local ok_init, err_init = pcall(saved_dofile, "init.lua")
+  package.loaded.rex_composer = saved_loaded
+  package.path = saved_path
+  debug.getinfo = saved_getinfo
+  os.getenv = saved_getenv
+  io.open = saved_open
+  dofile = saved_dofile
+
+  assert(ok_init, "init.lua should resolve via REX_COMPOSER_DIR: " .. tostring(err_init))
+  assert_eq(loaded_path, "/custom/rex-composer/lua/rex_composer.lua", "REX_COMPOSER_DIR wins over ./lua/rex_composer.lua")
+end
+
 print("All lua_unit.lua tests passed!")
