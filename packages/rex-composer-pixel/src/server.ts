@@ -295,6 +295,7 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
         broadcast("state", getSnapshot());
 
         try {
+          await options.transport.focusOrigin().catch(() => {});
           await executeSend(options.transport, plan, enterDelayMs);
           if (shouldRecordHistory(plan.text, targetInfo.kind, historyEnabled)) {
             try {
