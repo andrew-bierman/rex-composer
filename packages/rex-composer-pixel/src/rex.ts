@@ -47,8 +47,8 @@ export interface RexTransport {
   focusOrigin(): Promise<void>;
 }
 
-const SHELLS = new Set(["bash", "zsh", "fish", "sh", "dash", "ksh", "nu", "xonsh", "elvish"]);
-export const DEFAULT_AGENTS = ["claude", "codex", "gemini", "opencode"];
+const SHELLS = new Set(["bash", "zsh", "fish", "sh", "dash", "ksh", "nu", "xonsh", "elvish", "login"]);
+export const DEFAULT_AGENTS = ["claude", "codex", "gemini", "opencode", "agy"];
 const JS_RUNTIMES = new Set(["node", "bun", "deno"]);
 
 function basename(filePath: string): string {

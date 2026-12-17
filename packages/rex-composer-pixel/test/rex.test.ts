@@ -53,6 +53,15 @@ describe("rex sanitization, normalization, and confirmation policy", () => {
 
   test("classifyTarget and isComposerProcess", () => {
     expect(classifyTarget({ foreground: { name: "zsh", cwd: "/a" } }).kind).toBe("shell");
+    expect(classifyTarget({ foreground: { name: "login", cwd: "/a" } })).toMatchObject({
+      kind: "shell",
+      name: "login",
+    });
+    expect(classifyTarget({ foreground: { name: "agy", cwd: "/a" } })).toMatchObject({
+      kind: "agent",
+      agentName: "agy",
+      name: "agy",
+    });
     expect(
       classifyTarget({
         foreground: { name: "node", script: "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js" },
