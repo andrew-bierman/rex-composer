@@ -391,24 +391,24 @@ export function ComposerApp() {
   };
 
   return (
-    <div className="flex h-full w-full flex-col p-1.5 select-none sm:p-2">
-      <div className="flex h-full w-full flex-col overflow-hidden rounded-[6px] border border-border bg-bg text-text">
+    <div className="composer-root composer-root-pad flex h-full w-full flex-col select-none">
+      <div className="flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-[6px] border border-border bg-bg text-text">
         {/* Minimal 1-row Top Bar */}
-        <header className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-border bg-surface px-2.5">
+        <header className="composer-bar composer-hide-short flex shrink-0 items-center justify-between gap-1.5 border-b border-border bg-surface px-2.5">
           <div className="flex min-w-0 items-center gap-1.5">
             <div className="flex min-w-0 items-center gap-1.5 rounded-[6px] border border-border bg-bg px-2 py-0.5 text-xs">
               <TargetIcon kind={state.target.kind} />
               <span className="truncate font-mono font-medium text-text">
                 {state.target.name}
               </span>
-              <span className="hidden text-text-subtle sm:inline">·</span>
-              <span className="hidden max-w-[160px] truncate font-mono text-[11px] text-text-muted sm:inline">
+              <span className="composer-hide-narrow text-text-subtle">·</span>
+              <span className="composer-hide-narrow max-w-[160px] truncate font-mono text-[11px] text-text-muted">
                 {state.target.cwd}
               </span>
               {!state.target.bracketedPaste && (
                 <span
                   title="Bracketed paste is off in target"
-                  className="rounded-[4px] bg-amber-500/15 px-1 py-px font-mono text-[10px] text-amber-600 dark:text-amber-400"
+                  className="composer-hide-tiny rounded-[4px] bg-amber-500/15 px-1 py-px font-mono text-[10px] text-amber-600 dark:text-amber-400"
                 >
                   raw
                 </span>
@@ -416,16 +416,16 @@ export function ComposerApp() {
             </div>
 
             {sentFlash && (
-              <span className="flex shrink-0 items-center gap-1 rounded-[6px] bg-emerald-500/15 px-1.5 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+              <span className="composer-hide-tiny flex shrink-0 items-center gap-1 rounded-[6px] bg-emerald-500/15 px-1.5 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
                 <Check className="size-3" />
-                <span className="hidden sm:inline">Sent</span>
+                <span className="composer-hide-narrow">Sent</span>
               </span>
             )}
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
-            {/* Language Selector (hidden on very narrow splits) */}
-            <div className="hidden items-center rounded-[6px] border border-border bg-bg p-0.5 text-[11px] sm:flex">
+            {/* Language Selector (hidden on narrow splits) */}
+            <div className="composer-hide-narrow flex items-center rounded-[6px] border border-border bg-bg p-0.5 text-[11px]">
               {(["bash", "markdown", "text"] as const).map((mode) => (
                 <button
                   key={mode}
@@ -452,14 +452,14 @@ export function ComposerApp() {
               onClick={() => setPreviewMode((p) => !p)}
               title={previewMode ? "Switch to editor" : "Preview highlighted output"}
               className={cn(
-                "flex h-6 items-center gap-1 rounded-[6px] border border-border px-2 text-[11px] font-medium transition-colors",
+                "composer-hide-tiny flex h-6 items-center gap-1 rounded-[6px] border border-border px-2 text-[11px] font-medium transition-colors",
                 previewMode
                   ? "bg-surface-active text-text"
                   : "bg-bg text-text-muted hover:bg-surface-hover hover:text-text",
               )}
             >
               {previewMode ? <Code2 className="size-3" /> : <Eye className="size-3" />}
-              <span className="hidden xs:inline sm:inline">
+              <span className="composer-hide-narrow">
                 {previewMode ? "Edit" : "Preview"}
               </span>
             </button>
@@ -468,7 +468,7 @@ export function ComposerApp() {
             <button
               type="button"
               onClick={() => setHistoryOpen((o) => !o)}
-              title="Composer history (⌘H)"
+              title={`Composer history (⌘H) · ${state.history.length}`}
               className={cn(
                 "flex h-6 items-center gap-1 rounded-[6px] border border-border px-2 text-[11px] font-medium transition-colors",
                 historyOpen
@@ -477,7 +477,7 @@ export function ComposerApp() {
               )}
             >
               <History className="size-3" />
-              <span className="tabular-nums">{state.history.length}</span>
+              <span className="composer-hide-narrow tabular-nums">{state.history.length}</span>
             </button>
           </div>
         </header>
@@ -528,10 +528,10 @@ export function ComposerApp() {
 
         {/* Main Body: Editor + Responsive History Drawer */}
         <div className="relative flex min-h-0 flex-1 bg-bg">
-          <div className="relative min-w-0 flex-1">
+          <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
             {previewMode ? (
               <div
-                className="composer-editor-layer composer-shiki-pre h-full w-full overflow-auto p-3 select-text"
+                className="composer-editor-layer composer-shiki-pre composer-editor-pad min-h-0 w-full flex-1 overflow-auto select-text"
                 dangerouslySetInnerHTML={{
                   __html:
                     highlightedHtml ||
@@ -543,7 +543,7 @@ export function ComposerApp() {
                 <div
                   ref={backdropRef}
                   aria-hidden="true"
-                  className="composer-editor-layer composer-shiki-pre pointer-events-none absolute inset-0 overflow-hidden p-3"
+                  className="composer-editor-layer composer-shiki-pre composer-editor-pad pointer-events-none absolute inset-0 overflow-hidden"
                   dangerouslySetInnerHTML={{ __html: highlightedHtml }}
                 />
                 <textarea
@@ -559,7 +559,7 @@ export function ComposerApp() {
                   autoCapitalize="off"
                   autoCorrect="off"
                   placeholder="Compose prompt or command… (⌘Enter send, ↑/↓ history)"
-                  className="composer-editor-layer relative z-10 h-full w-full resize-none bg-transparent p-3 text-transparent caret-text outline-none placeholder:text-text-subtle selection:bg-sky-500/25"
+                  className="composer-editor-layer composer-editor-pad relative z-10 min-h-0 w-full flex-1 resize-none bg-transparent text-transparent caret-text outline-none placeholder:text-text-subtle selection:bg-sky-500/25"
                 />
               </>
             )}
@@ -614,7 +614,7 @@ export function ComposerApp() {
         </div>
 
         {/* Slim Bottom Action Bar */}
-        <footer className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-t border-border bg-surface px-2.5 text-[11px]">
+        <footer className="composer-bar flex shrink-0 items-center justify-between gap-1.5 border-t border-border bg-surface px-2.5 text-[11px]">
           <div className="flex min-w-0 items-center gap-2">
             {/* Paste-only Toggle */}
             <button
@@ -629,10 +629,10 @@ export function ComposerApp() {
               )}
             >
               <CornerDownLeft className="size-3" />
-              <span>{enter ? "Send+↵" : "Paste only"}</span>
+              <span className="composer-hide-tiny">{enter ? "Send+↵" : "Paste only"}</span>
             </button>
 
-            <span className="truncate font-mono tabular-nums text-text-muted">
+            <span className="composer-hide-tiny truncate font-mono tabular-nums text-text-muted">
               {metrics.lines}L · {metrics.chars}C
             </span>
 
@@ -641,10 +641,10 @@ export function ComposerApp() {
               disabled={!text}
               onClick={() => void handleCopyAll()}
               title="Copy all (Ctrl+C)"
-              className="flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-border bg-bg px-1.5 font-medium text-text-muted transition-colors hover:bg-surface-hover hover:text-text disabled:opacity-40"
+              className="composer-hide-tiny flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-border bg-bg px-1.5 font-medium text-text-muted transition-colors hover:bg-surface-hover hover:text-text disabled:opacity-40"
             >
               {copiedFlash ? <Check className="size-3" /> : <Copy className="size-3" />}
-              <span className="hidden sm:inline">{copiedFlash ? "Copied" : "Copy"}</span>
+              <span className="composer-hide-narrow">{copiedFlash ? "Copied" : "Copy"}</span>
             </button>
 
             <button
@@ -652,10 +652,10 @@ export function ComposerApp() {
               disabled={!text}
               onClick={handleClear}
               title="Clear composer"
-              className="flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-border bg-bg px-1.5 font-medium text-text-muted transition-colors hover:bg-surface-hover hover:text-text disabled:opacity-40"
+              className="composer-hide-tiny flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-border bg-bg px-1.5 font-medium text-text-muted transition-colors hover:bg-surface-hover hover:text-text disabled:opacity-40"
             >
               <Trash2 className="size-3" />
-              <span className="hidden sm:inline">Clear</span>
+              <span className="composer-hide-narrow">Clear</span>
             </button>
           </div>
 
@@ -664,9 +664,9 @@ export function ComposerApp() {
               type="button"
               onClick={() => void handleCancel()}
               title="Cancel (Esc)"
-              className="flex h-6 items-center gap-1 rounded-[6px] border border-border bg-bg px-2 font-medium text-text-muted transition-colors hover:bg-surface-hover hover:text-text"
+              className="composer-hide-tiny flex h-6 items-center gap-1 rounded-[6px] border border-border bg-bg px-2 font-medium text-text-muted transition-colors hover:bg-surface-hover hover:text-text"
             >
-              <span className="hidden sm:inline">Esc</span>
+              <span className="composer-hide-narrow">Esc</span>
               <span>Cancel</span>
             </button>
 
