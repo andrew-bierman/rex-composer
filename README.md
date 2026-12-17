@@ -264,7 +264,6 @@ All unit tests use a fake `rex` and fake pane output. Only `scripts/smoke.sh` ta
 - [rex-ledger](https://github.com/andrew-bierman/rex-ledger): command ledger for Rex. The composer reads it for history.
 - [rex-blocks](https://github.com/andrew-bierman/rex-blocks): command blocks shown in a small terminal UI next to the pane.
 - [rex-status](https://github.com/andrew-bierman/rex-status): shell wrappers that report progress for long-running tools to your Rex tab.
-- [rex-broadcast](https://github.com/andrew-bierman/rex-broadcast): send text or a command to several panes at once.
 - [rex-worktree-ops](https://github.com/andrew-bierman/rex-worktree-ops): per-worktree ports, database name and Redis namespace.
 - [rex-fleet](https://github.com/andrew-bierman/rex-fleet): run one command on all your Rex hosts.
 - [rex-markdown](https://github.com/andrew-bierman/rex-markdown): show a Markdown file in a split and keep it updated.
