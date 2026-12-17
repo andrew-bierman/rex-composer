@@ -19,7 +19,7 @@ A terminal prompt is a poor place to write a long prompt for Claude Code or Code
 
 You need:
 
-- Linux with Rex 1.0.1+ (API revision `>= 31`), the version used for source-install verification (Amber's CLI requires Rex API revision `>= 18`). Check your Rex version with `rex version`.
+- Linux with Rex `1.0.1` or later. Check your Rex version with `rex version`.
 - Git and [mise](https://mise.jdx.dev), which installs the pinned Rust toolchain.
 
 Install with [Amber](https://github.com/rawnly/amber) (recommended):
@@ -38,7 +38,7 @@ amber.setup({
     {
       "andrew-bierman/rex-composer",
       main = "rex_composer",
-      -- version = "^0.2.0",
+      -- version = "^0.4.0",
       build = 'cargo build --release --locked && mkdir -p "$AMBER_PREFIX/bin" && cp target/release/rex-composer "$AMBER_PREFIX/bin/rex-composer"',
       opts = {
         key = "ctrl+alt+e", -- optional
@@ -47,6 +47,8 @@ amber.setup({
   },
 })
 ```
+
+If you installed Amber with Homebrew, replace the `dofile` path with the path printed by `brew info amber-rex` (for example `/opt/homebrew/opt/amber-rex/libexec/amber.lua`). If your `init.lua` already loads `amber` earlier, omit the `local amber = ...` line.
 
 <details>
 <summary>Alternative: install.sh</summary>
