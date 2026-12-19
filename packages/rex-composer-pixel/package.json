@@ -9,7 +9,7 @@
   "scripts": {
     "build": "bun run scripts/build.ts",
     "test": "bun test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "bun check"
   },
   "trustedDependencies": [
     "@zenbu-labs/pixel"
@@ -20,7 +20,6 @@
   },
   "devDependencies": {
     "@types/bun": "latest",
-    "@types/react": "^19.0.0",
-    "typescript": "^5.7.0"
+    "@types/react": "^19.0.0"
   }
 }
