@@ -5,9 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "bun index.html",
-    "build": "tsc --noEmit && bun run scripts/build.ts",
+    "build": "bun check && bun run scripts/build.ts",
     "test": "bun test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "bun check"
   },
   "dependencies": {
     "class-variance-authority": "^0.7.1",
@@ -25,7 +25,6 @@
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "bun-plugin-tailwind": "^0.1.2",
-    "tailwindcss": "^4.0.0",
-    "typescript": "^5.7.2"
+    "tailwindcss": "^4.0.0"
   }
 }
