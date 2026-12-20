@@ -107,13 +107,20 @@ mkdir -p "$WORK/cargo-bin"
 cat > "$WORK/cargo-bin/cargo" <<'STUB'
 #!/usr/bin/env bash
 echo "$* PWD=$PWD" >> "$CARGO_LOG"
-mkdir -p target/release
-printf '#!/usr/bin/env bash\necho stub-rex-composer\n' > target/release/rex-composer
-chmod +x target/release/rex-composer
+target_dir="${CARGO_TARGET_DIR:-target}"
+mkdir -p "$target_dir/release"
+printf '#!/usr/bin/env bash\necho stub-rex-composer\n' > "$target_dir/release/rex-composer"
+chmod +x "$target_dir/release/rex-composer"
 STUB
 chmod +x "$WORK/cargo-bin/cargo"
 CARGO_LOG="$WORK/cargo.log" PATH="$WORK/cargo-bin:$NO_TOOL_PATH" PREFIX="$WORK/p-cargo" NO_BUILD='' run >/dev/null 2>&1
 grep -q "^build --release --locked -j 3 PWD=.*install-test.*/rex-composer$" "$WORK/cargo.log" || fail "cargo fallback did not run expected build: $(cat "$WORK/cargo.log")"
 [ -x "$WORK/p-cargo/bin/rex-composer" ] || fail "cargo fallback did not install binary into PREFIX/bin"
+
+# Cargo fallback also honors a custom CARGO_TARGET_DIR.
+rm -rf "$PLUG/target"
+CARGO_TARGET_DIR="$WORK/custom-target" CARGO_LOG="$WORK/cargo-custom.log" PATH="$WORK/cargo-bin:$NO_TOOL_PATH" PREFIX="$WORK/p-cargo-custom" NO_BUILD='' run >/dev/null 2>&1
+[ -x "$WORK/p-cargo-custom/bin/rex-composer" ] || fail "cargo fallback did not honor CARGO_TARGET_DIR"
+[ ! -e "$PLUG/target/release/rex-composer" ] || fail "custom CARGO_TARGET_DIR unexpectedly wrote to default target/"
 
 echo INSTALL_SH_OK
