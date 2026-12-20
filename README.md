@@ -17,7 +17,7 @@ A terminal prompt is a poor place to write a long prompt for Claude Code or Code
 
 ## Install
 
-Requires Linux, Rex `1.0.1+`, Git, and [mise](https://mise.jdx.dev) (or Cargo for building the Rust sidecar). History search reads [rex-ledger](https://github.com/andrew-bierman/rex-ledger) and shell history files.
+Requires Linux, Rex `1.0.1+`, Git, and [rustup](https://rustup.rs) to build the Rust sidecar. `rust-toolchain.toml` pins Rust 1.96.1, so rustup selects it without a default toolchain. [mise](https://mise.jdx.dev) works too. History search reads [rex-ledger](https://github.com/andrew-bierman/rex-ledger) and shell history files.
 
 Install with [Amber](https://github.com/rawnly/amber):
 
