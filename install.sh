@@ -61,12 +61,12 @@ USAGE
       cd "$PLUGIN_DIR" &&
       cargo build --release --locked -j 3 &&
       mkdir -p "$PREFIX/bin" &&
-      install -m 755 target/release/rex-composer "$PREFIX/bin/rex-composer"
+      install -m 755 "${CARGO_TARGET_DIR:-target}/release/rex-composer" "$PREFIX/bin/rex-composer"
     ) </dev/null
   else
     echo "==> neither mise nor cargo found on PATH; install mise (https://mise.jdx.dev) or Rust/cargo, then build the sidecar:"
     echo "    cd $PLUGIN_DIR && mise trust && mise install && mise run install"
-    echo "    # or: cd $PLUGIN_DIR && cargo build --release --locked -j 3 && mkdir -p \"$PREFIX/bin\" && install -m 755 target/release/rex-composer \"$PREFIX/bin/rex-composer\""
+    echo "    # or: cd $PLUGIN_DIR && cargo build --release --locked -j 3 && mkdir -p \"$PREFIX/bin\" && install -m 755 \"\${CARGO_TARGET_DIR:-target}/release/rex-composer\" \"$PREFIX/bin/rex-composer\""
   fi
 
   if [ "$PREFIX" != "$HOME/.local" ]; then
