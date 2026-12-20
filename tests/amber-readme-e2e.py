@@ -45,6 +45,26 @@ def extract_amber_lua_snippet(readme_text: str) -> str:
     return m.group(1) + "\n"
 
 
+def extract_amber_shell_steps(readme_text: str) -> list:
+    """Return the commands in the first ```sh block after the Amber Lua snippet, in order."""
+    idx = readme_text.find("Install with [Amber]")
+    lua = re.search(r"```lua\n.*?\n```", readme_text[idx:], flags=re.DOTALL)
+    if idx == -1 or not lua:
+        raise RuntimeError("Could not find the Amber Lua snippet in README.md")
+    rest = readme_text[idx + lua.end():]
+    m = re.search(r"```sh\n(.*?)\n```", rest, flags=re.DOTALL)
+    if not m:
+        raise RuntimeError("Could not find the ```sh install steps after the Amber Lua snippet in README.md")
+    return [shlex.split(line) for line in m.group(1).splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+
+def check_amber_install_order(steps: list, repo: str) -> None:
+    """Amber only installs plugins the loaded config declares: reload, then install, then check."""
+    want = [["rex", "config", "reload"], ["amber", "install", repo], ["rex", "config", "check"]]
+    if steps != want:
+        raise AssertionError(f"README Amber steps must be exactly {want} in that order, got {steps}")
+
+
 def run_cmd(cmd, *, env, cwd=None, timeout=120, check=True):
     res = subprocess.run(
         cmd,
@@ -116,6 +136,8 @@ def test_amber_readme_snippet(repo_root: Path, root: Path, rex_bin: str):
     if "^0.2." in snippet:
         raise AssertionError(f"README Amber snippet still has stale ^0.2.x version:\n{snippet}")
     init_lua.write_text(snippet, encoding="utf-8")
+    steps = extract_amber_shell_steps((repo_root / "README.md").read_text(encoding="utf-8"))
+    check_amber_install_order(steps, "andrew-bierman/rex-composer")
 
     (root / "bin").mkdir()
     env = {
@@ -195,20 +217,24 @@ def test_amber_readme_snippet(repo_root: Path, root: Path, rex_bin: str):
                     raise RuntimeError("Disposable Rex server did not start")
                 time.sleep(0.05)
 
-            check_res = run_cmd(["rex", "config", "check"], env=env, check=False)
-            combined = check_res.stdout + check_res.stderr
-            if check_res.returncode != 0:
-                raise AssertionError(f"rex config check failed (rc={check_res.returncode}):\n{combined}")
-            for forbidden in ("module amber not found", "attempt to index a non-table object(nil)"):
-                if forbidden in combined:
-                    raise AssertionError(f"rex config check reported {forbidden!r}:\n{combined}")
+            # Run the README's install steps verbatim, in the README's order.
+            for step in steps:
+                if step[:2] == ["amber", "install"]:
+                    run_cmd(step + ["--plain"], env=env, timeout=600)
+                elif step == ["rex", "config", "check"]:
+                    check_res = run_cmd(step, env=env, check=False)
+                    combined = check_res.stdout + check_res.stderr
+                    if check_res.returncode != 0:
+                        raise AssertionError(f"rex config check failed (rc={check_res.returncode}):\n{combined}")
+                    for forbidden in ("module amber not found", "attempt to index a non-table object(nil)"):
+                        if forbidden in combined:
+                            raise AssertionError(f"rex config check reported {forbidden!r}:\n{combined}")
+                else:
+                    run_cmd(step, env=env)
 
             check_json = json.loads(run_cmd(["rex", "config", "check", "--json"], env=env).stdout)
             if check_json.get("exists") is not True or check_json.get("diagnostics"):
                 raise AssertionError(f"Unexpected config check JSON: {check_json}")
-
-            run_cmd(["rex", "config", "reload"], env=env)
-            run_cmd(["amber", "install", "--plain"], env=env, timeout=600)
 
             list_out = run_cmd(["amber", "list", "--plain"], env=env).stdout
             if "No plugins declared" in list_out or "andrew-bierman/rex-composer" not in list_out:

@@ -37,7 +37,7 @@ grep -q 'later' "$PLUG/lua/rex_composer.lua" && fail "tag checkout included unta
 [ "$OUT1" = "$OUT2" ] || fail "second run output differs (not idempotent)"
 [ "$(cat "$CFG/init.lua")" = "-- user line" ] || fail "init.lua was modified; README says the installer never edits it"
 grep -q 'dofile(' <<<"$OUT1" || fail "snippet not printed"
-grep -q 'Next: rex config reload' <<<"$OUT1" || fail "missing next step"
+grep -qx 'Next: rex config reload && rex config check' <<<"$OUT1" || fail "missing next step"
 grep -q 'skipped the build' <<<"$OUT1" || fail "NO_BUILD not honored"
 git -C "$PLUG" status --porcelain | grep -q . && fail "checkout dirty"
 
@@ -73,7 +73,7 @@ grep -q '^install ' "$WORK/mise.log" || fail "mise install not run"
 
 # Piped execution (curl | bash): main() wrapping works, including --help.
 PIPED=$(HOME="$WORK/home" REX_CONFIG_DIR="$CFG" REX_COMPOSER_DIR="$PLUG" REPO_URL="$SRC" NO_BUILD=1 bash < "$ROOT/install.sh" 2>/dev/null)
-grep -q 'Next: rex config reload' <<<"$PIPED" || fail "piped run failed"
+grep -qx 'Next: rex config reload && rex config check' <<<"$PIPED" || fail "piped run failed"
 bash -s -- --help < "$ROOT/install.sh" | grep -q 'NO_BUILD' || fail "piped --help failed"
 
 # Build a PATH that excludes mise and cargo (even if mise lives in /usr/bin).
