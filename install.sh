@@ -85,11 +85,8 @@ USAGE
   echo "==> add this to $CONFIG_DIR/init.lua (the installer does not edit it):"
   printf '\n    dofile(%s)\n      .setup{ key = "ctrl+alt+e" }   -- key is optional\n\n' "$LUA_PATH_EXPR"
 
-  if command -v rex >/dev/null && [ "$CONFIG_DIR" = "$HOME/.config/rex" ]; then
-    echo "==> rex config check"
-    rex config check >/dev/null </dev/null && echo "    ok."
-  fi
-  echo "Next: rex config reload"
+  # Checking the config here would check it before the snippet is added. Print the order instead.
+  echo "Next: rex config reload && rex config check"
 }
 
 main "$@"
