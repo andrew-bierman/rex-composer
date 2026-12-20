@@ -4,6 +4,8 @@ A multi-line editor for [Rex](https://www.superlogical.com/rex/docs/) that opens
 
 A terminal prompt is a poor place to write a long prompt for Claude Code or Codex. You cannot edit it well, you cannot search what you sent last week, and one stray Enter sends it half-written. `rex-composer` opens a split editor with undo, fuzzy history search, and a send step that checks the target pane's foreground process and paste mode before pasting.
 
+![rex-composer in a Rex split targeting a Claude pane](docs/screenshot.png)
+
 ```
  -> claude [agent:claude]  ~/Code/demo       <- target pane: process, kind, cwd
 ┌ compose ──────────────────────────────────┐
