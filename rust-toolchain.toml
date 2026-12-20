@@ -1,0 +1,7 @@
+# Plain `cargo` (Amber's build step, install.sh) uses this toolchain even when
+# rustup has no default. Keep the version in step with mise.toml and CI;
+# tests/toolchain-pin.sh checks that they match.
+[toolchain]
+channel = "1.96.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
