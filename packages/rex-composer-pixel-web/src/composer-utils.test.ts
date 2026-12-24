@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   countTextMetrics,
   defaultLangForTarget,
+  enterAction,
   filterHistory,
   isOnFirstLine,
   isOnLastLine,
@@ -29,6 +30,14 @@ describe("composer-utils", () => {
     ];
     expect(filterHistory(entries, "").length).toBe(3);
     expect(filterHistory(entries, "CARGO").map((e) => e.text)).toEqual(["cargo test --locked"]);
+  });
+
+  test("plain or repeated Enter never approves an open confirmation", () => {
+    expect(enterAction({ confirmOpen: false, modifier: false, repeat: false })).toBe("send");
+    expect(enterAction({ confirmOpen: true, modifier: false, repeat: false })).toBe("ignore");
+    expect(enterAction({ confirmOpen: true, modifier: true, repeat: false })).toBe("confirm");
+    expect(enterAction({ confirmOpen: true, modifier: true, repeat: true })).toBe("ignore");
+    expect(enterAction({ confirmOpen: false, modifier: false, repeat: true })).toBe("ignore");
   });
 
   test("isOnFirstLine and isOnLastLine detect cursor line boundaries", () => {

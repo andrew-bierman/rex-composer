@@ -242,9 +242,10 @@ fn drafts_dir_with(xdg_cache_home: Option<&OsStr>, home: Option<&OsStr>, platfor
     platform_cache.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(".cache")).join("rex-composer").join("drafts")
 }
 
-/// Owned temporary draft file that is removed when dropped.
+/// Owned temporary draft file that is removed when dropped, unless kept.
 pub struct DraftFile {
     path: PathBuf,
+    keep: bool,
 }
 
 impl DraftFile {
@@ -269,7 +270,7 @@ impl DraftFile {
                 opts.mode(0o600);
             }
             match opts.open(&path) {
-                Ok(_) => return Ok(Self { path }),
+                Ok(_) => return Ok(Self { path, keep: false }),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e).with_context(|| format!("creating draft file {}", path.display())),
             }
@@ -280,11 +281,29 @@ impl DraftFile {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Leave the file on disk: it holds the only copy of unsent text.
+    fn keep(mut self) -> PathBuf {
+        self.keep = true;
+        self.path.clone()
+    }
 }
 
 impl Drop for DraftFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Error context for a send whose text did reach the target.
+#[derive(Debug)]
+struct PastedWithoutEnter;
+
+impl std::fmt::Display for PastedWithoutEnter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pasted draft, but pressing Enter in target pane failed")
     }
 }
 
@@ -318,7 +337,7 @@ where
             if history::should_record(&plan.text, &target_info.kind, cfg.record_history) {
                 let _ = history::append_own(&cfg.paths.own, &plan.text, target_info.cwd.as_deref());
             }
-            Err(e).context("pasted draft, but pressing Enter in target pane failed")
+            Err(e).context(PastedWithoutEnter)
         }
     }
 }
@@ -333,11 +352,19 @@ fn prompt_confirm(reason: &str) -> bool {
     matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
-pub fn run_external(editor: &ResolvedEditor, cfg: &ExternalConfig, rex: &dyn Rex) -> Result<()> {
-    run_external_in(editor, cfg, rex, &drafts_dir())
+/// Edit and send drafts. Returns the draft's path when the user declined to send
+/// it; an error about unsent text names the path too.
+pub fn run_external(editor: &ResolvedEditor, cfg: &ExternalConfig, rex: &dyn Rex) -> Result<Option<PathBuf>> {
+    run_external_in(editor, cfg, rex, &drafts_dir(), prompt_confirm)
 }
 
-fn run_external_in(editor: &ResolvedEditor, cfg: &ExternalConfig, rex: &dyn Rex, dir: &Path) -> Result<()> {
+fn run_external_in(
+    editor: &ResolvedEditor,
+    cfg: &ExternalConfig,
+    rex: &dyn Rex,
+    dir: &Path,
+    confirm_fn: fn(&str) -> bool,
+) -> Result<Option<PathBuf>> {
     loop {
         let draft = DraftFile::create_in(dir)?;
         let status = Command::new(&editor.program)
@@ -347,22 +374,24 @@ fn run_external_in(editor: &ResolvedEditor, cfg: &ExternalConfig, rex: &dyn Rex,
             .with_context(|| format!("launching editor `{}`", editor.program.display()))?;
         if !status.success() {
             let _ = rex.focus_origin();
-            return Ok(());
+            return Ok(None);
         }
-        let raw = std::fs::read_to_string(draft.path())
-            .with_context(|| format!("reading draft file {}", draft.path().display()))?;
-        drop(draft);
-        match deliver_draft(&raw, cfg, rex, prompt_confirm)? {
-            ExternalOutcome::Delivered(_) => {
-                if cfg.after == After::Close {
-                    let _ = rex.focus_origin();
-                    return Ok(());
-                }
-            }
-            ExternalOutcome::Empty | ExternalOutcome::Cancelled => {
+        let outcome = std::fs::read_to_string(draft.path())
+            .context("reading draft file")
+            .and_then(|raw| deliver_draft(&raw, cfg, rex, confirm_fn));
+        match outcome {
+            Ok(ExternalOutcome::Delivered(_)) if cfg.after == After::Stay => {}
+            Ok(ExternalOutcome::Delivered(_) | ExternalOutcome::Empty) => {
                 let _ = rex.focus_origin();
-                return Ok(());
+                return Ok(None);
             }
+            Ok(ExternalOutcome::Cancelled) => {
+                let _ = rex.focus_origin();
+                return Ok(Some(draft.keep()));
+            }
+            // The text is already in the target; a saved copy would invite a second paste.
+            Err(e) if e.is::<PastedWithoutEnter>() => return Err(e),
+            Err(e) => return Err(e.context(format!("not sent; draft saved to {}", draft.keep().display()))),
         }
     }
 }
@@ -390,6 +419,8 @@ mod tests {
         modes: Modes,
         pasted: RefCell<Vec<String>>,
         enters: RefCell<usize>,
+        /// Name of the call that fails, if any.
+        fail: &'static str,
     }
 
     impl MockRex {
@@ -407,22 +438,30 @@ mod tests {
                 modes: Modes { bracketed_paste: true },
                 pasted: RefCell::new(vec![]),
                 enters: RefCell::new(0),
+                fail: "",
             }
+        }
+        fn check(&self, call: &str) -> Result<()> {
+            anyhow::ensure!(self.fail != call, "{call} down");
+            Ok(())
         }
     }
 
     impl Rex for MockRex {
         fn process(&self) -> Result<ProcessReply> {
+            self.check("process")?;
             Ok(self.reply.clone())
         }
         fn modes(&self) -> Result<Modes> {
             Ok(self.modes.clone())
         }
         fn paste(&self, text: &str) -> Result<()> {
+            self.check("paste")?;
             self.pasted.borrow_mut().push(text.to_string());
             Ok(())
         }
         fn press_enter(&self) -> Result<()> {
+            self.check("enter")?;
             *self.enters.borrow_mut() += 1;
             Ok(())
         }
@@ -594,12 +633,63 @@ mod tests {
         let cfg = test_cfg(&root);
         let rex = MockRex::shell();
         let ed = ResolvedEditor { program: failing, extra_args: vec![] };
-        run_external_in(&ed, &cfg, &rex, &drafts).unwrap();
+        run_external_in(&ed, &cfg, &rex, &drafts, |_| true).unwrap();
         assert!(rex.pasted.borrow().is_empty());
         assert_eq!(*rex.enters.borrow(), 0);
         assert_eq!(std::fs::read_dir(&drafts).unwrap().count(), 0);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Runs an editor that writes `bytes` (a printf format), then returns the
+    /// result and the contents of every draft left behind.
+    #[cfg(unix)]
+    fn edit_and_send(bytes: &str, rex: &MockRex, confirm: fn(&str) -> bool) -> (Result<Option<PathBuf>>, Vec<Vec<u8>>) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let program = dir.path().join("ed");
+        std::fs::write(&program, format!("#!/bin/sh\nprintf '{bytes}' > \"$1\"\n")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let drafts = dir.path().join("drafts");
+        let ed = ResolvedEditor { program, extra_args: vec![] };
+        let result = run_external_in(&ed, &test_cfg(dir.path()), rex, &drafts, confirm);
+        let left = std::fs::read_dir(&drafts).unwrap().map(|f| std::fs::read(f.unwrap().path()).unwrap()).collect();
+        (result, left)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsent_drafts_stay_on_disk_and_the_error_says_where() {
+        for fail in ["process", "paste"] {
+            let rex = MockRex { fail, ..MockRex::shell() };
+            let (result, left) = edit_and_send("long prompt", &rex, |_| true);
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains("draft saved to") && err.contains(".md") && err.contains(fail), "{err}");
+            assert_eq!(left, [b"long prompt"], "{fail}");
+        }
+        let (result, left) = edit_and_send("caf\\351", &MockRex::shell(), |_| true);
+        assert!(result.is_err());
+        assert_eq!(left, [b"caf\xe9"], "text we cannot decode is still the user's");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn declined_draft_is_kept_and_delivered_or_pasted_ones_are_not() {
+        let mut vim = MockRex::shell();
+        vim.reply.foreground = Some(Proc { name: Some("vim".into()), ..Default::default() });
+        let (result, left) = edit_and_send("text", &vim, |_| false);
+        assert!(result.unwrap().is_some());
+        assert_eq!(left, [b"text"]);
+
+        let (result, left) = edit_and_send("text", &MockRex::shell(), |_| true);
+        assert!(result.unwrap().is_none());
+        assert!(left.is_empty());
+
+        let no_enter = MockRex { fail: "enter", ..MockRex::shell() };
+        let (result, left) = edit_and_send("text", &no_enter, |_| true);
+        assert!(format!("{:#}", result.unwrap_err()).contains("pressing Enter"));
+        assert_eq!(no_enter.pasted.borrow().len(), 1);
+        assert!(left.is_empty(), "the text already landed");
     }
 
     #[test]

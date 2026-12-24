@@ -123,6 +123,10 @@ fn footer_line(app: &App, width: u16) -> Line<'static> {
     if let Some(s) = &app.status {
         return Line::styled(truncate_right(&format!(" {s}"), w), Style::new().fg(Color::Yellow));
     }
+    // The confirm and retry footers name the only keys that work, so they stay.
+    if let (Some(e), Mode::Compose | Mode::Search(_)) = (&app.target_error, &app.mode) {
+        return Line::styled(truncate_right(&format!(" {e}"), w), Style::new().fg(Color::Yellow));
+    }
     let hints = match (&app.mode, w) {
         (Mode::Compose, 88..) => {
             " Enter send  S-Enter/A-Enter/C-j newline  C-o send w/o Enter  C-r history  C-z undo  Esc cancel"

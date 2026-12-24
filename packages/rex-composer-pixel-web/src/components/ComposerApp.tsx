@@ -25,6 +25,7 @@ import type { ComposerState, TargetKind } from "../api/types";
 import {
   countTextMetrics,
   defaultLangForTarget,
+  enterAction,
   filterHistory,
   formatRelativeTime,
   isOnFirstLine,
@@ -229,6 +230,9 @@ export function ComposerApp() {
     window.close();
   }, []);
 
+  const latestTextRef = useRef(text);
+  latestTextRef.current = text;
+
   const handleSubmit = useCallback(
     async (force = false) => {
       if (submitting) return;
@@ -238,6 +242,8 @@ export function ComposerApp() {
       try {
         const res = await submitText({ text, enter, force });
         if (res.needsConfirm) {
+          // Edited meanwhile: the question is about text that is gone.
+          if (latestTextRef.current !== text) return;
           setConfirmPrompt({
             reason: res.confirmReason ?? "Confirm send to target pane",
             strippedCount: res.strippedCount ?? 0,
@@ -248,7 +254,8 @@ export function ComposerApp() {
         setConfirmPrompt(null);
         setHistoryIndex(-1);
         if (state.after === "stay") {
-          setText("");
+          // Keep anything typed while the send was in flight.
+          setText((current) => (current === text ? "" : current));
           setSentFlash(true);
           setTimeout(() => setSentFlash(false), 1400);
           textareaRef.current?.focus();
@@ -352,7 +359,12 @@ export function ComposerApp() {
       }
       if (e.metaKey || e.ctrlKey || (!e.shiftKey && !e.altKey)) {
         e.preventDefault();
-        void handleSubmit(Boolean(confirmPrompt));
+        const action = enterAction({
+          confirmOpen: Boolean(confirmPrompt),
+          modifier: e.metaKey || e.ctrlKey,
+          repeat: e.repeat,
+        });
+        if (action !== "ignore") void handleSubmit(action === "confirm");
         return;
       }
     }
@@ -527,6 +539,7 @@ export function ComposerApp() {
               <button
                 type="button"
                 onClick={() => void handleSubmit(true)}
+                title="Confirm and send (⌘↵ or Ctrl+↵)"
                 className="rounded-[6px] bg-amber-500 px-2.5 py-0.5 text-[11px] font-semibold text-black hover:bg-amber-400"
               >
                 Confirm & Send

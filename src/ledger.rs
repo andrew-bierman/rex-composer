@@ -25,6 +25,9 @@ struct Record {
     #[serde(alias = "command")]
     cmd: Option<String>,
     cwd: Option<String>,
+    /// The hook cut `cmd` to fit its line limit.
+    #[serde(default)]
+    trunc: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -34,6 +37,8 @@ pub enum Parsed {
     Ignored,
     /// Newer schema version than SUPPORTED_SCHEMA.
     TooNew,
+    /// Only the start of the command was logged. Recalling it could run half a command.
+    Truncated,
     Invalid,
 }
 
@@ -46,14 +51,17 @@ pub fn normalize_ts(ts: f64) -> f64 {
     if ts > MS_THRESHOLD { ts / 1000.0 } else { ts }
 }
 
-pub fn parse_line(line: &str) -> Parsed {
-    let Ok(r) = serde_json::from_str::<Record>(line) else { return Parsed::Invalid };
+pub fn parse_line(line: &[u8]) -> Parsed {
+    let Ok(r) = serde_json::from_slice::<Record>(line) else { return Parsed::Invalid };
     if r.v.unwrap_or(1) > SUPPORTED_SCHEMA {
         return Parsed::TooNew;
     }
     // A record without `kind` is treated as a command record.
     if !matches!(r.kind.as_deref(), None | Some("command")) {
         return Parsed::Ignored;
+    }
+    if r.trunc {
+        return Parsed::Truncated;
     }
     match r.cmd.filter(|c| !c.trim().is_empty()) {
         Some(text) => Parsed::Entry(Entry { text, ts: r.ts.map(normalize_ts), cwd: r.cwd, source: Source::Ledger }),
@@ -67,12 +75,13 @@ pub struct LedgerRead {
     pub skipped: usize,
 }
 
-pub fn parse_text(text: &str, out: &mut LedgerRead) {
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+/// Takes bytes so that one non-UTF-8 line is skipped alone, not with its whole file.
+pub fn parse_text(text: &[u8], out: &mut LedgerRead) {
+    for line in text.split(|&b| b == b'\n').filter(|l| !l.trim_ascii().is_empty()) {
         match parse_line(line) {
             Parsed::Entry(e) => out.entries.push(e),
             Parsed::Ignored => {}
-            Parsed::TooNew | Parsed::Invalid => out.skipped += 1,
+            Parsed::TooNew | Parsed::Truncated | Parsed::Invalid => out.skipped += 1,
         }
     }
 }
@@ -83,7 +92,7 @@ fn read_jsonl_files(dir: &Path, out: &mut LedgerRead) {
         rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "jsonl")).collect();
     files.sort();
     for f in files {
-        if let Ok(text) = std::fs::read_to_string(&f) {
+        if let Ok(text) = std::fs::read(&f) {
             parse_text(&text, out);
         }
     }
@@ -113,7 +122,7 @@ mod tests {
     #[test]
     fn fixture_parses_commands_and_counts_skips() {
         let mut out = LedgerRead::default();
-        parse_text(include_str!("../tests/fixtures/ledger.jsonl"), &mut out);
+        parse_text(include_bytes!("../tests/fixtures/ledger.jsonl"), &mut out);
         let cmds: Vec<_> = out.entries.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(cmds, ["cargo test", "git status", "echo old-alias", "fix the flaky test\nthen rerun it"]);
         // one v:2 record + one garbage line
@@ -124,7 +133,7 @@ mod tests {
     #[test]
     fn real_ledger_line_has_ms_ts_and_snippets_are_ignored() {
         let mut out = LedgerRead::default();
-        parse_text(include_str!("../tests/fixtures/ledger_real.jsonl"), &mut out);
+        parse_text(include_bytes!("../tests/fixtures/ledger_real.jsonl"), &mut out);
         assert_eq!(out.skipped, 0);
         assert_eq!(out.entries.len(), 1, "the snippet record is not a command");
         let e = &out.entries[0];
@@ -156,9 +165,21 @@ mod tests {
 
     #[test]
     fn kindless_record_is_a_command_and_other_kinds_are_ignored() {
-        assert!(matches!(parse_line(r#"{"cmd":"ls"}"#), Parsed::Entry(_)));
-        assert_eq!(parse_line(r#"{"kind":"process_changed","name":"bash"}"#), Parsed::Ignored);
-        assert_eq!(parse_line(r#"{"kind":"command","cmd":"  "}"#), Parsed::Ignored);
+        assert!(matches!(parse_line(br#"{"cmd":"ls"}"#), Parsed::Entry(_)));
+        assert_eq!(parse_line(br#"{"kind":"process_changed","name":"bash"}"#), Parsed::Ignored);
+        assert_eq!(parse_line(br#"{"kind":"command","cmd":"  "}"#), Parsed::Ignored);
+    }
+
+    #[test]
+    fn truncated_and_non_utf8_records_are_skipped_and_counted_alone() {
+        let mut out = LedgerRead::default();
+        parse_text(
+            b"{\"cmd\":\"one\",\"trunc\":false}\n{\"cmd\":\"bad \xff\"}\n{\"cmd\":\"rm -rf /a\",\"trunc\":true}\n{\"cmd\":\"two\"}\n",
+            &mut out,
+        );
+        let cmds: Vec<_> = out.entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(cmds, ["one", "two"]);
+        assert_eq!(out.skipped, 2);
     }
 
     #[test]

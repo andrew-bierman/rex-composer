@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `action` | `"composer_open"` | Action name (lowercase letters, digits, underscores). |
 | `key` | none | Key to bind to the action with `rex.bind`. |
-| `bin` | `~/.local/bin/rex-composer` | Sidecar binary. A bare name such as `rex-composer` is looked up in the Rex server's `PATH`. |
+| `bin` | `~/.local/bin/rex-composer` | Sidecar binary. A bare name such as `rex-composer` is looked up in the Rex server's `PATH`. A name ending in `-pixel` applies to the pixel renderer only, any other name to the TUI only. |
 | `ratio` | `0.75` | Share of the space the original pane keeps. |
 | `after` | `"close"` | `"close"`: refocus the origin and exit. `"stay"`: clear and wait for the next command. |
 | `confirm` | `"auto"` | `"auto"`, `"always"` or `"never"`. See How it works. |
@@ -34,6 +34,8 @@ A send does this:
 5. Records the text in history, then closes or stays.
 
 If the paste fails, the draft is kept and an error shows. If the paste lands but Enter fails, the text counts as sent and the composer offers Enter only. It never pastes the same text twice.
+
+If the target changes while a confirmation is open, `y` sends nothing and keeps the draft. With an external editor, a draft that was not sent stays in `~/.cache/rex-composer/drafts` and the message names the file. A `rex` call that gets no answer in 10 seconds counts as failed; the message says it may still have taken effect.
 
 With `confirm = "auto"` the composer asks before sending when the risk is real:
 

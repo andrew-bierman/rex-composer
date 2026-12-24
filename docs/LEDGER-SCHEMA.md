@@ -47,6 +47,7 @@ One JSON object per line.
 | `cmd` | string | yes | The command text. May contain newlines. Blank text is ignored. Alias: `command`. |
 | `ts` | number | no | Start time. Epoch milliseconds (real ledger) or Unix seconds; values above 1e11 are read as ms. Orders history. |
 | `cwd` | string | no | Directory it ran in. Entries from the target pane's cwd rank higher. |
+| `trunc` | boolean | no (default false) | The hook cut `cmd` to fit its line limit. Such records are skipped and counted, so half a command is never offered. |
 
 Other fields (`exit`, `block`, `session`, `host`, `end`, ...) are accepted and
 ignored. Unparseable lines are skipped and counted; the count is shown in the

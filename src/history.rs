@@ -15,7 +15,7 @@ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,9 +124,11 @@ struct Saved {
 }
 
 pub fn read_own(path: &Path) -> Vec<Entry> {
-    let Ok(text) = std::fs::read_to_string(path) else { return vec![] };
-    text.lines()
-        .filter_map(|l| serde_json::from_str::<Saved>(l).ok())
+    // Parse per line from bytes: one torn or non-UTF-8 line must not hide the rest.
+    let Ok(bytes) = std::fs::read(path) else { return vec![] };
+    bytes
+        .split(|&b| b == b'\n')
+        .filter_map(|l| serde_json::from_slice::<Saved>(l).ok())
         .map(|s| Entry { text: s.text, ts: Some(s.ts), cwd: s.cwd, source: Source::Composer })
         .collect()
 }
@@ -141,13 +143,13 @@ pub fn should_record(text: &str, kind: &Kind, enabled: bool) -> bool {
 }
 
 #[cfg(unix)]
-fn private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
 #[cfg(not(unix))]
-fn private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
@@ -155,7 +157,8 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
 /// version with looser permissions is tightened.
 fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
-    o.create(true).append(true);
+    // Read access lets `append_own` see whether the last line was torn.
+    o.create(true).append(true).read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -177,7 +180,26 @@ pub fn append_own(path: &Path, text: &str, cwd: Option<&str>) -> std::io::Result
     let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     let rec = Saved { v: 1, ts, text: text.to_string(), cwd: cwd.map(str::to_string) };
     let mut f = open_private_append(path)?;
-    writeln!(f, "{}", serde_json::to_string(&rec).expect("serializable"))
+    let line = serde_json::to_string(&rec).expect("serializable");
+    let torn = ends_mid_line(&mut f)?;
+    f.write_all(&record_bytes(&line, torn))
+}
+
+/// One record as a single buffer, so one `O_APPEND` write keeps composers that
+/// send at the same time from interleaving. After a torn last line it starts on
+/// a fresh line, or both records would be unreadable.
+fn record_bytes(line: &str, after_torn_line: bool) -> Vec<u8> {
+    format!("{}{line}\n", if after_torn_line { "\n" } else { "" }).into_bytes()
+}
+
+fn ends_mid_line(f: &mut std::fs::File) -> std::io::Result<bool> {
+    if f.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    let mut last = [0u8];
+    f.seek(SeekFrom::End(-1))?;
+    f.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
 }
 
 // ---- locations -------------------------------------------------------------
@@ -231,11 +253,27 @@ fn default_ledger_dir_with(rex_ledger_dir: Option<&std::ffi::OsStr>, xdg_data: &
     xdg_data.join("rex-ledger")
 }
 
+/// Undo zsh's "metafied" storage: it writes some bytes (0x83..=0xA2, which occur
+/// in the UTF-8 for `à`, `—` and most emoji) as 0x83 followed by the byte XOR 0x20.
+fn unmetafy(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut it = bytes.iter().copied();
+    while let Some(b) = it.next() {
+        match b {
+            0x83 => out.extend(it.next().map(|n| n ^ 0x20)),
+            _ => out.push(b),
+        }
+    }
+    out
+}
+
 fn parse_shell_file(path: &Path) -> Vec<Entry> {
-    // Shell history files may contain non-UTF-8 bytes; lossy is fine for display.
     let Ok(bytes) = std::fs::read(path) else { return vec![] };
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let bytes = if name.contains("zsh") { unmetafy(&bytes) } else { bytes };
+    // Anything still not UTF-8 was not UTF-8 in the shell either.
     let text = String::from_utf8_lossy(&bytes);
-    match path.file_name().and_then(|n| n.to_str()).unwrap_or("") {
+    match name {
         n if n.contains("zsh") => parse_zsh(&text),
         n if n.contains("fish") => parse_fish(&text),
         _ => parse_bash(&text),
@@ -396,6 +434,30 @@ mod tests {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         append_own(&p, "more", None).unwrap();
         assert_eq!(mode(&p), 0o600);
+    }
+
+    #[test]
+    fn one_bad_line_does_not_hide_or_swallow_other_records() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let p = dir.path().join("history.jsonl");
+        // An older record, then a write cut off inside a multi-byte character.
+        std::fs::write(&p, b"{\"v\":1,\"ts\":1.0,\"text\":\"old\",\"cwd\":null}\n{\"v\":1,\"text\":\"\xe2\x80")
+            .unwrap();
+        append_own(&p, "new", None).unwrap();
+        append_own(&p, "newer", None).unwrap();
+        let texts: Vec<_> = read_own(&p).into_iter().map(|e| e.text).collect();
+        assert_eq!(texts, ["old", "new", "newer"]);
+        assert_eq!(record_bytes("{}", false), b"{}\n", "the newline is part of the same write");
+    }
+
+    #[test]
+    fn zsh_metafied_bytes_are_decoded() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let p = dir.path().join(".zsh_history");
+        // `à` is C3 A0 and `—` is E2 80 94; zsh stores A0 as 83 80 and 94 as 83 B4.
+        std::fs::write(&p, b": 10:0;cd voil\xc3\x83\x80 \xe2\x80\x83\xb4 x\n").unwrap();
+        assert_eq!(parse_shell_file(&p)[0].text, "cd voil\u{e0} \u{2014} x");
+        assert_eq!(unmetafy(b"plain\x83"), b"plain", "a truncated escape is dropped");
     }
 
     #[test]

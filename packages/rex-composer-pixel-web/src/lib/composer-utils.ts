@@ -32,6 +32,21 @@ export function filterHistory(entries: HistoryEntry[], query: string): HistoryEn
   return entries.filter((entry) => entry.text.toLowerCase().includes(needle));
 }
 
+/**
+ * What Enter does. While a confirmation is open, plain Enter and key repeat do
+ * nothing: the user has just pressed Enter to submit, and a double tap must not
+ * approve a send that was flagged as risky.
+ */
+export function enterAction(key: {
+  confirmOpen: boolean;
+  modifier: boolean;
+  repeat: boolean;
+}): "send" | "confirm" | "ignore" {
+  if (key.repeat) return "ignore";
+  if (!key.confirmOpen) return "send";
+  return key.modifier ? "confirm" : "ignore";
+}
+
 export function isOnFirstLine(text: string, selectionStart: number): boolean {
   return text.lastIndexOf("\n", Math.max(0, selectionStart - 1)) === -1;
 }

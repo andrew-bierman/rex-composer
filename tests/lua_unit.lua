@@ -131,6 +131,7 @@ do
       "--after", "close",
       "--confirm", "auto",
       "--enter-delay-ms", "80",
+      "--agent", "aider",
       "--transparent",
     },
     "M.pixel_command default"
@@ -152,11 +153,35 @@ do
       "--confirm", "auto",
       "--enter-delay-ms", "80",
       "--no-enter",
+      "--agent", "aider",
       "--theme", "tokyo-night",
       "--no-history",
       "--history-file", "/tmp/hist.jsonl",
     },
     "M.pixel_command with no-enter, no-transparent, theme, history"
+  )
+
+  opts.mouse = false
+  opts.ledger_dir = "/data/ledger"
+  opts.editor = "builtin"
+  assert_list_eq(
+    M.command(opts, ctx),
+    {
+      "/usr/local/bin/rex-composer",
+      "--target", "block:1",
+      "--session", "session:1",
+      "--after", "close",
+      "--confirm", "auto",
+      "--enter-delay-ms", "80",
+      "--no-enter",
+      "--agent", "aider",
+      "--ledger-dir", "/data/ledger",
+      "--no-history",
+      "--no-mouse",
+      "--history-file", "/tmp/hist.jsonl",
+      "--editor", "builtin",
+    },
+    "M.command with every option set"
   )
 end
 
@@ -164,6 +189,7 @@ end
 local registered_actions = {}
 local split_calls = {}
 local layer_calls = {}
+local binds = {}
 local exec_handler = function() return { ok = true } end
 local process_reply = { foreground = { name = "zsh", argv0 = "zsh" } }
 
@@ -171,7 +197,7 @@ _G.rex = {
   action = function(spec)
     registered_actions[spec.name] = spec
   end,
-  bind = function() end,
+  bind = function(key, action) binds[#binds + 1] = key .. " " .. action end,
   exec = function(cmd, opts)
     return exec_handler(cmd, opts)
   end,
@@ -211,6 +237,36 @@ assert_throws(function() M.setup({ placement = "floating" }) end, "invalid place
 assert_throws(function() M.setup({ panel_bounds = { 0.1, 0.2, 0.3 } }) end, "4-element array", "invalid panel_bounds length")
 assert_throws(function() M.setup({ panel_bounds = { 0.1, 0.2, 0, 0.3 } }) end, "width and height must be > 0", "zero panel_bounds width")
 assert_throws(function() M.setup({ panel_bounds = { -0.1, 0.2, 0.5, 0.3 } }) end, "between 0 and 1", "negative panel_bounds")
+
+assert_throws(function() M.setup({ confirm = "alway" }) end, "invalid confirm", "invalid confirm")
+assert_throws(function() M.setup({ agents = "aider" }) end, "agents must be a list", "agents as a string")
+assert_throws(function() M.setup({ agents = { 1 } }) end, "agents must be a list", "agents with a number")
+for _, delay in ipairs({ -1, 1.5, "80" }) do
+  assert_throws(function() M.setup({ enter_delay_ms = delay }) end, "enter_delay_ms", "invalid enter_delay_ms")
+end
+
+M.setup({ key = "ctrl+alt+e" })
+assert_list_eq(binds, { "ctrl+alt+e composer_open" }, "key option binds the action")
+
+-- bin for one renderer is never run with the other's arguments
+do
+  local home_getenv = os.getenv
+  os.getenv = function(name) return name == "HOME" and "/nonexistent" or nil end
+  exec_handler = function() return { ok = true } end
+  local function command_for(bin, renderer)
+    split_calls, layer_calls = {}, {}
+    M.setup({ bin = bin })
+    registered_actions.composer_open.run({ block_id = "block:b", session_id = "session:b" }, { renderer = renderer })
+    return (split_calls[1] or layer_calls[1]).layout.options.command
+  end
+  local pixel = command_for("/b/rex-composer", "pixel")
+  assert_eq(pixel[1]:match("[^/]+$"), "rex-composer-pixel", "tui bin with renderer=pixel")
+  assert_eq(pixel[2], "open", "pixel subcommand")
+  local tui = command_for("/b/rex-composer-pixel", "tui")
+  assert_eq(tui[1]:match("[^/]+$"), "rex-composer", "pixel bin with renderer=tui")
+  assert_eq(command_for("/b/my-build", "tui")[1], "/b/my-build", "custom name applies to the tui")
+  os.getenv = home_getenv
+end
 
 -- renderer = "tui", placement = "auto" -> split
 do
