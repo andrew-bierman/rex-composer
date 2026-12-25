@@ -18,6 +18,14 @@ on:
       - "tests/lua_unit.lua"
       - ".github/workflows/pixel-ui.yml"
   workflow_dispatch:
+  # release.yml calls this for a release it tagged itself: a tag made with GITHUB_TOKEN
+  # starts no workflows, so the tag trigger above only fires for a tag pushed by hand.
+  workflow_call:
+    inputs:
+      upload:
+        description: Upload the rex-composer-pixel-darwin-arm64 binary as a run artifact
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -55,11 +63,11 @@ jobs:
         run: luajit tests/lua_unit.lua
 
       - name: Upload rex-composer-pixel-darwin-arm64 binary
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        if: inputs.upload || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
         run: cp packages/rex-composer-pixel/dist/rex-composer-pixel rex-composer-pixel-darwin-arm64
 
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        if: inputs.upload || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
         with:
           name: rex-composer-pixel-darwin-arm64
           path: rex-composer-pixel-darwin-arm64

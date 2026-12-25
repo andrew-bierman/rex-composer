@@ -12,7 +12,7 @@ mod send;
 mod target;
 mod ui;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use app::{After, App, Config};
 use clap::Parser;
 use crossterm::event::{
@@ -24,8 +24,9 @@ use history::Paths;
 use notify::{RecursiveMode, Watcher};
 use rex::{Rex, RexCli};
 use send::ConfirmMode;
+use std::io::IsTerminal;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -113,7 +114,7 @@ fn main() -> Result<()> {
             args.target
         ));
     }
-    let _active_guard =
+    let active_guard =
         std::env::var("REX_BLOCK").ok().filter(|b| !b.is_empty()).and_then(|b| ActiveGuard::register(&active_dir, &b));
     let editor_choice = match editor::resolve_editor(&args.editor) {
         Ok(choice) => choice,
@@ -129,6 +130,7 @@ fn main() -> Result<()> {
             paths,
             record_history: !args.no_history,
         };
+        tidy_on_signals();
         match editor::run_external(&resolved, &ext_cfg, &rex) {
             Err(e) => refuse(&format!("{e:#}")),
             Ok(Some(kept)) => {
@@ -172,7 +174,15 @@ fn main() -> Result<()> {
     let _watcher = watch(&app);
 
     app.clipboard = Box::new(clipboard::SystemClipboard);
-    run(&mut app, &rex, &rx, &poller_handle, !args.no_mouse)
+    let result = run(&mut app, &rex, &rx, &poller_handle, !args.no_mouse);
+    // A signal ended the loop. Report it as the stuck path in `stop_on_signals`
+    // does, now that the terminal is restored and the draft saved.
+    let signal = STOP_SIGNAL.load(Ordering::SeqCst);
+    if signal != 0 && result.is_ok() {
+        drop(active_guard);
+        std::process::exit(128 + signal);
+    }
+    result
 }
 
 /// The split closes as soon as we exit, so a last message stays up this long.
@@ -180,6 +190,8 @@ const NOTICE: Duration = Duration::from_secs(6);
 
 /// Print why we cannot go on, and exit.
 fn refuse(msg: &str) -> ! {
+    // `exit` runs no destructors, so the marker would stay behind.
+    remove_active_marker();
     eprintln!("rex-composer: {msg}");
     std::thread::sleep(NOTICE);
     std::process::exit(1);
@@ -223,8 +235,20 @@ struct TerminalGuard;
 impl TerminalGuard {
     /// Takes the terminal first, then builds the guard before anything that can
     /// fail, so no `?` ever sits between `ratatui::init()` and a guard.
-    fn enter() -> (Self, ratatui::DefaultTerminal) {
-        let terminal = ratatui::init(); // also installs a panic hook that restores raw mode and the screen
+    fn enter() -> Result<(Self, ratatui::DefaultTerminal)> {
+        // Checked first: with stdout redirected, raw mode still succeeds through
+        // stdin or /dev/tty, and the editor would be drawn into the file or pipe.
+        anyhow::ensure!(std::io::stdout().is_terminal(), "stdout is not a terminal, and the editor is drawn there");
+        // `try_init`, not `init`: that one panics when there is no terminal to take.
+        let terminal = match ratatui::try_init() {
+            Ok(terminal) => terminal, // also installs a panic hook that restores raw mode and the screen
+            Err(e) => {
+                // Raw mode is on when a later step failed. Not `try_restore()`:
+                // it writes to the stdout that has just failed.
+                let _ = crossterm::terminal::disable_raw_mode();
+                return Err(e).context("could not take over the terminal");
+            }
+        };
         let guard = TerminalGuard;
         // Chain ours in front: ratatui's hook does not know about the modes below.
         let previous = std::panic::take_hook();
@@ -232,7 +256,7 @@ impl TerminalGuard {
             restore_extras();
             previous(info);
         }));
-        (guard, terminal)
+        Ok((guard, terminal))
     }
 }
 
@@ -274,14 +298,20 @@ impl Drop for Rescue {
 /// How long the event loop has to notice a signal before the process ends anyway.
 const STOP_GRACE: Duration = Duration::from_secs(1);
 
+/// The signal that set `stop`, or 0. `main` exits with it once the loop has ended.
+static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
 /// SIGTERM and SIGHUP (pane closed, process killed) set `stop`, so the loop ends
 /// normally. It may not get there: crossterm's `poll` never returns once the
 /// terminal is gone, which would leave a busy process behind.
+/// SIGINT is handled the same way: raw mode turns Ctrl+C into a key, so it only
+/// arrives from outside (`kill -INT`), and its default action would skip all of this.
 fn stop_on_signals(stop: Arc<AtomicBool>, draft: Arc<Mutex<String>>) {
-    use signal_hook::consts::{SIGHUP, SIGTERM};
-    let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP]) else { return };
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP, SIGINT]) else { return };
     std::thread::spawn(move || {
         let Some(signal) = signals.forever().next() else { return };
+        STOP_SIGNAL.store(signal, Ordering::SeqCst);
         stop.store(true, Ordering::Relaxed);
         std::thread::sleep(STOP_GRACE);
         drop(Rescue(draft));
@@ -291,6 +321,22 @@ fn stop_on_signals(stop: Arc<AtomicBool>, draft: Arc<Mutex<String>>) {
             let _ = ratatui::try_restore();
         });
         std::thread::sleep(Duration::from_millis(200));
+        // `main` never gets to drop its guard on this path.
+        remove_active_marker();
+        std::process::exit(128 + signal);
+    });
+}
+
+/// With an external editor the terminal is the editor's to restore, but the
+/// default action for these signals (the pane was closed mid-edit) runs no
+/// destructors: the active marker and a never-saved draft file would stay behind.
+fn tidy_on_signals() {
+    use signal_hook::consts::{SIGHUP, SIGTERM};
+    let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP]) else { return };
+    std::thread::spawn(move || {
+        let Some(signal) = signals.forever().next() else { return };
+        remove_active_marker();
+        editor::discard_unsaved_draft();
         std::process::exit(128 + signal);
     });
 }
@@ -305,7 +351,7 @@ fn run(
     let stop = Arc::new(AtomicBool::new(false));
     let rescue = Rescue(Arc::default());
     stop_on_signals(stop.clone(), rescue.0.clone());
-    let (_guard, mut terminal) = TerminalGuard::enter();
+    let (_guard, mut terminal) = TerminalGuard::enter()?;
     execute!(std::io::stdout(), EnableBracketedPaste)?;
     if mouse {
         execute!(std::io::stdout(), EnableMouseCapture)?;
@@ -395,12 +441,23 @@ struct ActiveGuard {
     path: PathBuf,
 }
 
+/// The marker this process registered, for the exits that run no destructors:
+/// `refuse`, and the signal thread when the event loop is stuck.
+static ACTIVE_MARKER: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn remove_active_marker() {
+    if let Some(path) = ACTIVE_MARKER.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 impl ActiveGuard {
     fn register(active_dir: &std::path::Path, block_id: &str) -> Option<Self> {
         // Runs before the first history write, so it is what creates the data directory.
         history::private_dir(active_dir).ok()?;
         let path = active_dir.join(sanitize_block_id(block_id));
         std::fs::write(&path, std::process::id().to_string()).ok()?;
+        *ACTIVE_MARKER.lock().unwrap_or_else(PoisonError::into_inner) = Some(path.clone());
         Some(Self { path })
     }
 }
@@ -408,6 +465,10 @@ impl ActiveGuard {
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        let mut marker = ACTIVE_MARKER.lock().unwrap_or_else(PoisonError::into_inner);
+        if marker.as_ref() == Some(&self.path) {
+            *marker = None;
+        }
     }
 }
 

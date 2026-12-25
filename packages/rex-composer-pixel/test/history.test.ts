@@ -18,12 +18,72 @@ describe("composer history", () => {
   });
 
   test("shouldRecordHistory respects enabled flag, leading whitespace, and target kind", () => {
-    expect(shouldRecordHistory("git status", "shell", true)).toBe(true);
-    expect(shouldRecordHistory("explain this", "agent", true)).toBe(true);
-    expect(shouldRecordHistory(" secret", "shell", true)).toBe(false);
-    expect(shouldRecordHistory("\tsecret", "shell", true)).toBe(false);
-    expect(shouldRecordHistory("password", "other", true)).toBe(false);
-    expect(shouldRecordHistory("git status", "shell", false)).toBe(false);
+    expect(shouldRecordHistory("git status", "shell", true, true)).toBe(true);
+    expect(shouldRecordHistory("explain this", "agent", true, true)).toBe(true);
+    expect(shouldRecordHistory(" secret", "shell", true, true)).toBe(false);
+    expect(shouldRecordHistory("\tsecret", "shell", true, true)).toBe(false);
+    expect(shouldRecordHistory("password", "other", true, true)).toBe(false);
+    expect(shouldRecordHistory("git status", "shell", false, true)).toBe(false);
+  });
+
+  test("shouldRecordHistory leaves out a shell with bracketed paste off, as src/history.rs does", () => {
+    expect(shouldRecordHistory("hunter2", "shell", true, false)).toBe(false);
+    expect(shouldRecordHistory("explain this", "agent", true, false)).toBe(true);
+    expect(shouldRecordHistory("x", "unknown", true, true)).toBe(false);
+  });
+
+  test("appendHistory after a torn last line starts a fresh line", () => {
+    const base = path.join(os.homedir(), ".cache", "rex-pixel", "tmp");
+    fs.mkdirSync(base, { recursive: true });
+    const dir = fs.mkdtempSync(path.join(base, "hist-torn-"));
+    try {
+      const file = path.join(dir, "history.jsonl");
+      fs.writeFileSync(file, '{"v":1,"ts":1,"text":"older","cwd":null}\n{"v":1,"ts":2,"te', { mode: 0o644 });
+      appendHistory(file, "newer", "/w");
+      appendHistory(file, "newest", null);
+      const lines = fs.readFileSync(file, "utf8").split("\n");
+      expect(lines.length).toBe(5);
+      expect(lines[1]).toBe('{"v":1,"ts":2,"te');
+      expect(JSON.parse(lines[2])).toMatchObject({ v: 1, text: "newer", cwd: "/w" });
+      expect(JSON.parse(lines[3])).toMatchObject({ text: "newest", cwd: null });
+      expect(lines[4]).toBe("");
+      expect(readHistory(file).map((e) => e.text).slice(0, 2)).toEqual(["newest", "newer"]);
+      expect(readHistory(file).map((e) => e.text)).toContain("older");
+      // A file from before is tightened
+      expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("readHistory tolerates a missing file, a directory, an empty file, and bad records", () => {
+    const base = path.join(os.homedir(), ".cache", "rex-pixel", "tmp");
+    fs.mkdirSync(base, { recursive: true });
+    const dir = fs.mkdtempSync(path.join(base, "hist-bad-"));
+    try {
+      expect(readHistory(path.join(dir, "absent.jsonl"))).toEqual([]);
+      expect(readHistory(dir)).toEqual([]);
+      const file = path.join(dir, "history.jsonl");
+      fs.writeFileSync(file, "");
+      expect(readHistory(file)).toEqual([]);
+      fs.writeFileSync(
+        file,
+        ['{"v":1,"ts":1,"text":"kept"}', '{"v":1,"ts":2,"text":5}', '{"v":1,"ts":3,"text":""}', "", '{"ts":"x","text":"odd ts","cwd":7}'].join(
+          "\r\n",
+        ),
+      );
+      expect(readHistory(file)).toEqual([
+        { text: "odd ts", ts: undefined, cwd: null, source: "composer" },
+        { text: "kept", ts: 1, cwd: null, source: "composer" },
+      ]);
+      const many = Array.from({ length: 450 }, (_, i) => JSON.stringify({ v: 1, ts: i, text: `cmd ${i}` })).join("\n");
+      fs.writeFileSync(file, many);
+      const limited = readHistory(file);
+      expect(limited.length).toBe(200);
+      expect(limited[0].text).toBe("cmd 449");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("appendHistory and readHistory round-trip newest-first and deduplicate", () => {

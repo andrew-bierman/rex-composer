@@ -265,8 +265,34 @@ for _, name in ipairs({ "enter", "mouse", "no_history" }) do
   assert_throws(function() M.setup({ [name] = "false" }) end, name .. " must be a boolean", "quoted " .. name)
 end
 assert_eq(#logs, 0, "valid options log nothing")
-M.setup({ no_histroy = true })
-assert_list_eq(logs, { "warn rex-composer: ignoring unknown option no_histroy" }, "unknown option")
+-- Rex 1.0.1 drops rex.log while it loads the config, so the warning also goes
+-- to stderr: the server's log, and what `rex config check` prints.
+do
+  local saved_stderr, written = io.stderr, {}
+  io.stderr = { write = function(_, text) written[#written + 1] = text end }
+  local ok, err = pcall(M.setup, { no_histroy = true })
+  local saved_log = rex.log
+  rex.log = nil
+  local ok_without_log, err_without_log = pcall(M.setup, { no_histroy = true })
+  rex.log = saved_log
+  io.stderr = saved_stderr
+  assert(ok, "unknown option must not fail setup: " .. tostring(err))
+  assert(ok_without_log, "unknown option without rex.log: " .. tostring(err_without_log))
+  assert_list_eq(logs, { "warn rex-composer: ignoring unknown option no_histroy" }, "unknown option")
+  assert_list_eq(written, {
+    "rex-composer: ignoring unknown option no_histroy\n",
+    "rex-composer: ignoring unknown option no_histroy\n",
+  }, "unknown option on stderr, with and without rex.log")
+end
+
+-- Options that used to pass setup and then did nothing, or broke the sidecar.
+assert_throws(function() M.setup({ agents = { aider = true } }) end, "agents must be a list", "agents as a map")
+assert_throws(function() M.setup({ agents = { "aider", extra = "x" } }) end, "agents must be a list", "agents with a named key")
+assert_throws(function() M.setup({ agents = { "-x" } }) end, 'agents must be process names, got "-x"', "agent read as a flag")
+assert_throws(function() M.setup({ agents = { "" } }) end, "agents must be process names", "empty agent")
+assert_throws(function() M.setup("ctrl+alt+e") end, "setup takes a table of options, got string", "setup with a string")
+M.setup(nil)
+M.setup({ agents = { "aider", "my-agent" } })
 
 M.setup({ key = "ctrl+alt+e" })
 assert_list_eq(binds, { "ctrl+alt+e composer_open" }, "key option binds the action")
@@ -408,7 +434,9 @@ end
 do
   local saved_open = io.open
   io.open = function(path, mode)
-    if path == "/custom/.amber/bin/rex-composer" then return { close = function() end } end
+    if path == "/custom/.amber/bin/rex-composer" then
+      return { close = function() end, read = function() return "#" end }
+    end
     return saved_open(path, mode)
   end
   split_calls = {}
@@ -416,6 +444,61 @@ do
   registered_actions.composer_open.run({ block_id = "block:t5", session_id = "session:s5" }, {})
   io.open = saved_open
   assert_eq(split_calls[1].layout.options.command[1], "/custom/.amber/bin/rex-composer", "Amber-built binary")
+end
+
+-- A directory or an empty file named like the binary is not the binary.
+do
+  local scratch = os.getenv("TMPDIR")
+  if not scratch or scratch == "" then scratch = os.getenv("HOME") .. "/.cache/rex-composer/tmp" end
+  local root = scratch .. "/lua-unit-" .. tostring(os.time()) .. "-" .. tostring(math.random(1e6))
+  local made = os.execute("mkdir -p '" .. root .. "/first/rex-composer' '" .. root .. "/second' '" .. root .. "/third'")
+  assert(made == 0 or made == true, "cannot create " .. root)
+  assert(io.open(root .. "/second/rex-composer", "w")):close()
+  local real = assert(io.open(root .. "/third/rex-composer", "w"))
+  real:write("#!/bin/sh\n")
+  real:close()
+  local env = { path = root .. "/first:" .. root .. "/second:" .. root .. "/third",
+    home = "/nonexistent", amber_prefix = "", xdg_data_home = "" }
+  local found = M.resolve_binary("rex-composer", env)
+  env.path = root .. "/first"
+  local unfound = M.resolve_binary("rex-composer", env)
+  os.execute("rm -rf '" .. root .. "'")
+  assert_eq(found, root .. "/third/rex-composer", "a directory and an empty file on PATH are skipped")
+  assert_eq(unfound, "rex-composer", "a directory alone leaves the bare name")
+end
+
+-- A probe that fails without stderr still says why.
+do
+  local function failure(reply, err)
+    exec_handler = function() return reply, err end
+    M.setup({ bin = "/opt/bin/rex-composer" })
+    local ok, message = pcall(registered_actions.composer_open.run,
+      { block_id = "block:b", session_id = "session:b" }, {})
+    assert(not ok, "a failed probe must stop the action")
+    return message
+  end
+  split_calls, layer_calls = {}, {}
+  assert_eq(failure({ ok = false, code = -1, signal = "SIGTERM", stderr = "", timed_out = true }),
+    "rex-composer binary not usable at /opt/bin/rex-composer: no answer to --version in 3 seconds (run `mise run install`)",
+    "timed-out probe")
+  assert_eq(failure({ ok = false, code = -1, signal = "SIGKILL", stderr = "" }),
+    "rex-composer binary not usable at /opt/bin/rex-composer: killed by SIGKILL (run `mise run install`)",
+    "signalled probe")
+  assert_eq(failure({ ok = false, code = 3, stderr = "" }),
+    "rex-composer binary not usable at /opt/bin/rex-composer: exit code 3 (run `mise run install`)",
+    "silent failing probe")
+  assert_eq(failure({ ok = false, code = 3, stderr = "boom\n" }),
+    "rex-composer binary not usable at /opt/bin/rex-composer: boom (run `mise run install`)",
+    "stderr is trimmed")
+  assert_eq(failure(nil, "fork/exec: no such file"),
+    "rex-composer binary not usable at /opt/bin/rex-composer: fork/exec: no such file (run `mise run install`)",
+    "exec error")
+  exec_handler = function() return { ok = false, code = -1, stderr = "", timed_out = true } end
+  M.setup({ renderer = "pixel", bin = "/opt/bin/rex-composer-pixel" })
+  local ok, pixel = pcall(registered_actions.composer_open.run, { block_id = "block:b", session_id = "session:b" }, {})
+  assert(not ok and pixel:find("rex-composer-pixel: no answer to --version in 3 seconds", 1, true), tostring(pixel))
+  assert_eq(#split_calls + #layer_calls, 0, "no pane opens after a failed probe")
+  exec_handler = function() return { ok = true } end
 end
 
 -- init.lua loads lua/rex_composer.lua via REX_COMPOSER_DIR when debug.getinfo has no directory and ./lua/rex_composer.lua is absent

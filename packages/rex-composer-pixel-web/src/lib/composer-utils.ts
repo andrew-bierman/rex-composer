@@ -48,7 +48,10 @@ export function enterAction(key: {
 }
 
 export function isOnFirstLine(text: string, selectionStart: number): boolean {
-  return text.lastIndexOf("\n", Math.max(0, selectionStart - 1)) === -1;
+  // lastIndexOf(…, 0) still looks at index 0, so a draft that starts with a
+  // newline needs the cursor-at-start case spelled out.
+  if (selectionStart <= 0) return true;
+  return text.lastIndexOf("\n", selectionStart - 1) === -1;
 }
 
 export function isOnLastLine(text: string, selectionEnd: number): boolean {

@@ -103,6 +103,48 @@ describe("rex sanitization, normalization, and confirmation policy", () => {
     }
   });
 
+  test("a paste that rex accepted succeeds whatever rex printed; a reply that is read must be JSON", async () => {
+    const base = path.join(os.homedir(), ".cache", "rex-pixel", "tmp");
+    fs.mkdirSync(base, { recursive: true });
+    const dir = fs.mkdtempSync(path.join(base, "rex-reply-"));
+    const saved = process.env.REX_BIN_DIR;
+    try {
+      fs.writeFileSync(path.join(dir, "rex"), "#!/bin/sh\ncat >/dev/null\necho 'ok, done'\n", { mode: 0o755 });
+      process.env.REX_BIN_DIR = dir;
+      const transport = new RexCliTransport("session:1", "block:1");
+      await expect(transport.paste("ls")).resolves.toBeUndefined();
+      await expect(transport.focusOrigin()).resolves.toBeUndefined();
+      await expect(transport.process()).rejects.toThrow("rex api block.method: reply is not JSON");
+      await expect(transport.modes()).rejects.toThrow("rex api block.method: reply is not JSON");
+    } finally {
+      if (saved === undefined) delete process.env.REX_BIN_DIR;
+      else process.env.REX_BIN_DIR = saved;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a reply split in the middle of a character is decoded whole", async () => {
+    const base = path.join(os.homedir(), ".cache", "rex-pixel", "tmp");
+    fs.mkdirSync(base, { recursive: true });
+    const dir = fs.mkdtempSync(path.join(base, "rex-utf8-"));
+    const saved = process.env.REX_BIN_DIR;
+    try {
+      // {"result":{"foreground":{"name":"zsh","cwd":"/caf\xc3 | \xa9"}}}
+      fs.writeFileSync(
+        path.join(dir, "rex"),
+        `#!/bin/sh\ncat >/dev/null\nprintf '{"result":{"foreground":{"name":"zsh","cwd":"/caf\\303'\nsleep 0.2\nprintf '\\251"}}}'\n`,
+        { mode: 0o755 },
+      );
+      process.env.REX_BIN_DIR = dir;
+      const reply = await new RexCliTransport("session:1", "block:1").process();
+      expect(reply.foreground?.cwd).toBe("/caf\u00e9");
+    } finally {
+      if (saved === undefined) delete process.env.REX_BIN_DIR;
+      else process.env.REX_BIN_DIR = saved;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("resolveRexBin prefers REX_BIN_DIR then PATH then fallbacks", () => {
     const existing = new Set(["/bundle/rex", "/home/u/.local/bin/rex"]);
     const exists = (p: string) => existing.has(p);

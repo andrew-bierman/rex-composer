@@ -146,6 +146,9 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
   // Text that reached the target without its Enter. Sending it again presses
   // Enter only.
   let awaitingEnter: string | null = null;
+  // Set once the window was told to close. Nothing may reach the target after
+  // a cancel, or after a send that closes the composer.
+  let closing = false;
 
   const getSnapshot = (): ComposerState => ({
     target: {
@@ -205,7 +208,15 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
     return false;
   };
 
+  // The request URL is built from the Host header. A page that rebinds its
+  // own name to 127.0.0.1 arrives with that name, and would otherwise pass the
+  // Origin check below as "same origin".
+  const isLocalHost = (url: URL, port: number): boolean =>
+    (url.hostname === "127.0.0.1" || url.hostname === "localhost") &&
+    Number(url.port || 80) === port;
+
   const triggerClose = () => {
+    closing = true;
     broadcast("close", { ok: true });
     setTimeout(() => {
       options.onRequestClose?.();
@@ -217,8 +228,25 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
     port: options.port ?? 0,
     // Bun's default of 10 s is shorter than the keepalive and drops the event stream.
     idleTimeout: 0,
-    async fetch(req) {
-      const url = new URL(req.url);
+    // The default error page prints the stack and source paths.
+    development: false,
+    // Bun shares the port between processes once development is off. A second
+    // composer asked for a taken port must fail, not split requests with us.
+    reusePort: false,
+    error() {
+      return jsonResponse(500, { ok: false, error: "Internal error" });
+    },
+    async fetch(req, srv) {
+      let url: URL;
+      try {
+        url = new URL(req.url);
+      } catch {
+        // No Host header, or one that is not a host
+        return jsonResponse(400, { ok: false, error: "Bad Request" });
+      }
+      if (!isLocalHost(url, srv.port ?? 0)) {
+        return jsonResponse(403, { ok: false, error: "Forbidden host" });
+      }
 
       // Static assets & root HTML
       if (!url.pathname.startsWith("/api/")) {
@@ -267,8 +295,16 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
           return jsonResponse(400, { ok: false, error: "Invalid JSON body" });
         }
 
-        if (typeof body.text !== "string") {
+        // `null` is valid JSON too
+        if (body === null || typeof body !== "object" || typeof body.text !== "string") {
           return jsonResponse(400, { ok: false, error: "Missing text field" });
+        }
+        // A mistyped "false" must not fall back to pressing Enter.
+        if (body.enter !== undefined && typeof body.enter !== "boolean") {
+          return jsonResponse(400, { ok: false, error: "enter must be a boolean" });
+        }
+        if (closing) {
+          return jsonResponse(409, { ok: false, error: "Composer is closing" });
         }
 
         const enter = typeof body.enter === "boolean" ? body.enter : defaultEnter;
@@ -303,6 +339,11 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
           });
         }
 
+        // A cancel may have landed while the target was being looked at.
+        if (closing) {
+          return jsonResponse(409, { ok: false, error: "Composer is closing" });
+        }
+
         // Two sends at once would interleave as paste, paste, Enter, Enter.
         if (sending) {
           return jsonResponse(409, { ok: false, error: "Another send is in progress" });
@@ -312,10 +353,14 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
         lastError = null;
         broadcast("state", getSnapshot());
 
+        // What this send saw: a refused concurrent request refreshes the
+        // shared copies.
+        const sentTo = targetInfo;
+        const sentModes = modes;
         const record = () => {
-          if (!shouldRecordHistory(plan.text, targetInfo.kind, historyEnabled)) return;
+          if (!shouldRecordHistory(plan.text, sentTo.kind, historyEnabled, sentModes.bracketedPaste)) return;
           try {
-            appendHistory(historyFile, plan.text, targetInfo.cwd);
+            appendHistory(historyFile, plan.text, sentTo.cwd);
             history = readHistory(historyFile);
           } catch {
             // History write failure should not fail the send

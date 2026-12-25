@@ -224,7 +224,8 @@ def target_closes(s):
     s.wait(composer, "echo kept-draft")
     s.close(target)
     rex("send-key", "-s", s.id, "-b", composer, "enter")
-    time.sleep(1.5)
+    # The refusal proves the send was tried; a sleep alone passes when Enter did nothing.
+    s.wait(composer, "Target unreachable, draft kept")
     assert composer in s.blocks(), "the composer closed and lost the draft"
     s.wait(composer, "echo kept-draft")
     assert "kept-draft" not in s.capture(s.origin), "the draft went to another pane"

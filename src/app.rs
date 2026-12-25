@@ -501,7 +501,11 @@ impl App {
         // Re-probe at send time: the foreground process may have changed since
         // the last refresh, and that decides whether a confirmation is needed.
         let Some(modes) = self.probe(rex) else { return };
-        let Some(plan) = send::plan(&text, &self.target, &modes, self.cfg.confirm, enter) else { return };
+        let Some(plan) = send::plan(&text, &self.target, &modes, self.cfg.confirm, enter) else {
+            // Only control characters, which are never sent: say so, or Enter looks dead.
+            self.status = Some("Nothing to send: the draft holds only control characters".into());
+            return;
+        };
         if plan.confirm.is_some() {
             self.confirming = Some(self.target.clone());
             self.mode = Mode::Confirm(plan);
@@ -1957,5 +1961,225 @@ mod tests {
         a.editor_area.set(Rect::new(5, 5, 0, 0)); // pane resized away mid-drag
         a.on_mouse(mouse(MouseEventKind::Drag(LEFT), 9, 9));
         a.on_mouse(mouse(MouseEventKind::Up(LEFT), 9, 9));
+    }
+
+    #[test]
+    fn a_draft_of_only_control_characters_says_why_nothing_was_sent() {
+        let (mut a, _d) = app(After::Stay);
+        let rex = Mock::new(BASH, true);
+        a.on_paste("\u{1b}\u{7}");
+        for press in [key(KeyCode::Enter, NONE), key(KeyCode::Char('o'), KeyModifiers::CONTROL)] {
+            a.status = None;
+            a.on_key(press, &rex);
+            assert!(a.status.as_deref().is_some_and(|s| s.starts_with("Nothing to send")), "{:?}", a.status);
+            assert!(matches!(a.mode, Mode::Compose));
+        }
+        assert!(rex.calls().is_empty());
+        assert_eq!(a.text(), "\u{1b}\u{7}", "the draft is left alone");
+    }
+
+    // ---- random input must never panic -------------------------------------
+
+    /// Small deterministic generator, so a failure names a seed that replays.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn pick<T: Copy>(&mut self, xs: &[T]) -> T {
+            xs[self.below(xs.len())]
+        }
+    }
+
+    /// Text that is awkward for an editor: wide, combining, joined, zero-width,
+    /// control, tab, CRLF and a line far wider than any pane.
+    const NASTY: &[&str] = &[
+        "",
+        "a",
+        " ",
+        "\t",
+        "\n",
+        "\r\n",
+        "\r",
+        "one\r\ntwo\rthree\n",
+        "\tindented\ttabs\t",
+        "日本語のテキスト",
+        "e\u{301}e\u{301}",
+        "👨‍👩‍👧‍👦🏳️‍🌈👍🏽",
+        "\u{200b}\u{200d}\u{feff}",
+        "\u{1b}[201~\u{0}\u{7}\u{7f}",
+        "اختبار עברית",
+        "word_one word-two  three\n\n\nfour",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    ];
+
+    fn random_key(r: &mut Rng) -> KeyEvent {
+        let code = match r.below(22) {
+            0 => KeyCode::Enter,
+            1 => KeyCode::Esc,
+            2 => KeyCode::Backspace,
+            3 => KeyCode::Delete,
+            4 => KeyCode::Left,
+            5 => KeyCode::Right,
+            6 => KeyCode::Up,
+            7 => KeyCode::Down,
+            8 => KeyCode::Home,
+            9 => KeyCode::End,
+            10 => KeyCode::PageUp,
+            11 => KeyCode::PageDown,
+            12 => KeyCode::Tab,
+            13 => KeyCode::BackTab,
+            14 => KeyCode::F(r.below(12) as u8 + 1),
+            15 => KeyCode::Null,
+            16 | 17 => KeyCode::Char(r.pick(&['é', '日', '👍', '\u{301}', '\u{200d}', ' ', '_', '-', 'x', 'Q'])),
+            _ => KeyCode::Char((b'a' + r.below(26) as u8) as char),
+        };
+        let mut m = KeyModifiers::NONE;
+        for bit in [KeyModifiers::CONTROL, KeyModifiers::ALT, KeyModifiers::SHIFT] {
+            if r.below(4) == 0 {
+                m |= bit;
+            }
+        }
+        key(code, m)
+    }
+
+    fn random_mouse(r: &mut Rng) -> MouseEvent {
+        let button = r.pick(&[MouseButton::Left, MouseButton::Left, MouseButton::Right, MouseButton::Middle]);
+        let kind = match r.below(8) {
+            0 | 1 => MouseEventKind::Down(button),
+            2 | 3 => MouseEventKind::Drag(button),
+            4 => MouseEventKind::Up(button),
+            5 => MouseEventKind::ScrollUp,
+            6 => MouseEventKind::ScrollDown,
+            _ => MouseEventKind::Moved,
+        };
+        let cell = |r: &mut Rng| if r.below(20) == 0 { u16::MAX - r.below(2) as u16 } else { r.below(30) as u16 };
+        let modifiers = if r.below(4) == 0 { KeyModifiers::SHIFT } else { KeyModifiers::NONE };
+        MouseEvent { kind, column: cell(r), row: cell(r), modifiers }
+    }
+
+    /// Runs `steps` random events against a fresh app; returns the log on a panic.
+    fn fuzz_once(seed: u64, steps: usize, target: &'static str, after: After) -> Result<(), String> {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let own = dir.path().join("history.jsonl");
+        for t in ["plain", "two\nlines", "日本語 👍", "tab\there", ""] {
+            let _ = history::append_own(&own, t, None);
+        }
+        let mut a = app_in(&dir, after);
+        let rex = Mock::new(target, true);
+        // `sleep` is neither a shell nor an agent, so every send to it is confirmed first.
+        let risky_target = target == SLEEP;
+        let mut r = Rng(seed | 1);
+        let log = RefCell::new(Vec::<String>::new());
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for _ in 0..steps {
+                let before = rex.calls().len();
+                let was = match a.mode {
+                    Mode::Compose => 'c',
+                    Mode::Search(_) => 's',
+                    Mode::Confirm(_) => 'y',
+                    Mode::EnterRetry(_) => 'r',
+                };
+                let mut pressed = None;
+                match r.below(16) {
+                    0..=8 => {
+                        let k = random_key(&mut r);
+                        log.borrow_mut().push(format!("key {:?} {:?}", k.code, k.modifiers));
+                        pressed = Some(k);
+                        a.on_key(k, &rex);
+                    }
+                    9 | 10 => {
+                        let s = r.pick(NASTY);
+                        log.borrow_mut().push(format!("paste {s:?}"));
+                        a.on_paste(s);
+                    }
+                    11 | 12 => {
+                        let m = random_mouse(&mut r);
+                        log.borrow_mut().push(format!("mouse {m:?}"));
+                        a.on_mouse(m);
+                    }
+                    13 => {
+                        rex.fail_paste.set(r.below(3) == 0);
+                        rex.fail_enter.set(r.below(3) == 0);
+                        rex.fail_process.set(r.below(5) == 0);
+                        a.on_target_update(if r.below(2) == 0 {
+                            Err("gone".into())
+                        } else {
+                            Ok(TargetInfo::unknown())
+                        });
+                        a.history_dirty.store(true, Ordering::Relaxed);
+                        log.borrow_mut().push("faults".into());
+                    }
+                    _ => {
+                        let (w, h) = (r.below(40) as u16, r.below(14) as u16);
+                        log.borrow_mut().push(format!("draw {w}x{h}"));
+                        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+                        t.draw(|f| crate::ui::draw(f, &a)).unwrap();
+                    }
+                }
+                // Nothing reaches the target except through the keys that say so.
+                let sent = rex.calls()[before..].to_vec();
+                let plain = pressed.is_some_and(|k| !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT));
+                let is = |c: KeyCode| pressed.is_some_and(|k| k.code == c);
+                let send_key = is(KeyCode::Enter) || (is(KeyCode::Char('o')) && !plain);
+                let yes = plain && (is(KeyCode::Char('y')) || is(KeyCode::Char('Y')));
+                if sent.iter().any(|c| c.starts_with("paste:")) {
+                    assert!(was != 's' && was != 'r', "pasted from mode {was}: {sent:?}");
+                    assert!(
+                        if was == 'y' { yes } else { send_key },
+                        "pasted on the wrong key from mode {was}: {sent:?}"
+                    );
+                    assert!(was == 'y' || !risky_target, "sent to a risky target without asking: {sent:?}");
+                    assert_eq!(sent.iter().filter(|c| c.starts_with("paste:")).count(), 1, "{sent:?}");
+                }
+                if sent.iter().any(|c| c == "enter") {
+                    assert!(
+                        if was == 'y' { yes } else { is(KeyCode::Enter) || send_key },
+                        "Enter pressed on the wrong key: {sent:?}"
+                    );
+                    assert!(was != 's', "{sent:?}");
+                }
+                // Invariants that hold whatever was pressed.
+                let (row, col) = (a.editor.cursor().0, a.editor.cursor().1);
+                assert!(row < a.editor.lines().len(), "cursor row {row} past the last line");
+                assert!(col <= a.editor.lines()[row].chars().count(), "cursor col {col} past the line end");
+                let _ = a.unsent_text();
+                if a.quit {
+                    break;
+                }
+            }
+        }));
+        run.map_err(|payload| {
+            let why = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()));
+            let log = log.borrow();
+            let tail = &log[log.len().saturating_sub(25)..];
+            format!("seed {seed} panicked ({why:?}) after {} events; last:\n{}", log.len(), tail.join("\n"))
+        })
+    }
+
+    #[test]
+    fn random_keys_pastes_clicks_and_resizes_never_panic() {
+        let seeds: u64 = std::env::var("REX_COMPOSER_FUZZ_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(150);
+        let mut failures = vec![];
+        for seed in 1..=seeds {
+            let target = [BASH, SLEEP, CLAUDE][(seed % 3) as usize];
+            let after = if seed % 5 == 0 { After::Close } else { After::Stay };
+            if let Err(e) = fuzz_once(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), 400, target, after) {
+                failures.push(e);
+                if failures.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n\n"));
     }
 }

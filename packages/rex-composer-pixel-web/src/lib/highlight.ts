@@ -19,11 +19,22 @@ export function getComposerHighlighter(): Promise<HighlighterCore> {
   return highlighterPromise;
 }
 
-function escapeHtml(raw: string): string {
+export function escapeHtml(raw: string): string {
   return raw
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;");
+}
+
+/**
+ * What the preview shows. Until the first highlight arrives there is only the
+ * raw draft, and that is text, not markup.
+ */
+export function previewHtml(highlightedHtml: string, text: string): string {
+  return (
+    highlightedHtml ||
+    `<pre class="shiki"><code>${escapeHtml(text) || "Nothing to preview"}</code></pre>`
+  );
 }
 
 export async function highlightCode(

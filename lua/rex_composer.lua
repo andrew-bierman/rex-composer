@@ -45,8 +45,10 @@ end
 local function default_exists(path)
   local f = io.open(path, "rb")
   if f then
+    -- io.open also opens a directory; only a file gives up a byte.
+    local readable = f:read(1) ~= nil
     f:close()
-    return true
+    return readable
   end
   return false
 end
@@ -258,8 +260,12 @@ for name in pairs(defaults) do KNOWN[name] = true end
 -- A warning, not an error: an error here would stop the rest of init.lua.
 local function warn_unknown(opts)
   for name in pairs(opts) do
-    if not KNOWN[name] and rex.log then
-      rex.log("warn", "rex-composer: ignoring unknown option " .. tostring(name))
+    if not KNOWN[name] then
+      local message = "rex-composer: ignoring unknown option " .. tostring(name)
+      if rex.log then rex.log("warn", message) end
+      -- Rex 1.0.1 drops rex.log while it loads the config. The server's stderr
+      -- is its log, and `rex config check` shows it too.
+      if io.stderr then io.stderr:write(message .. "\n") end
     end
   end
 end
@@ -307,11 +313,34 @@ local function validate_send_options(o)
   if type(o.agents) ~= "table" then
     error("composer_open: agents must be a list of process names, got " .. type(o.agents), 0)
   end
+  -- ipairs skips named keys, so { aider = true } would add no agent at all.
+  local entries = 0
+  for _ in pairs(o.agents) do entries = entries + 1 end
+  if entries ~= #o.agents then
+    error('composer_open: agents must be a list of process names, such as { "aider" }', 0)
+  end
   for _, a in ipairs(o.agents) do
     if type(a) ~= "string" then
       error("composer_open: agents must be a list of process names, got a " .. type(a), 0)
     end
+    -- The sidecar would read a leading dash as one of its own flags and exit.
+    if a == "" or a:sub(1, 1) == "-" then
+      error("composer_open: agents must be process names, got " .. string.format("%q", a), 0)
+    end
   end
+end
+
+local PROBE_TIMEOUT = 3 -- seconds; well under the 30 s action limit
+
+-- Why a `--version` probe failed. A timeout or a signal leaves stderr empty.
+local function probe_failure(probe, err)
+  if err ~= nil then return tostring(err) end
+  if type(probe) ~= "table" then return "it did not run" end
+  local stderr = type(probe.stderr) == "string" and probe.stderr:gsub("%s+$", "") or ""
+  if stderr ~= "" then return stderr end
+  if probe.timed_out then return "no answer to --version in " .. PROBE_TIMEOUT .. " seconds" end
+  if probe.signal then return "killed by " .. tostring(probe.signal) end
+  return "exit code " .. tostring(probe.code)
 end
 
 -- The binary for a renderer. `bin` names one of the two programs, and each
@@ -337,6 +366,9 @@ function M.resolve_placement(o, use_pixel)
 end
 
 function M.setup(opts, plugin)
+  if opts ~= nil and type(opts) ~= "table" then
+    error("composer_open: setup takes a table of options, got " .. type(opts), 0)
+  end
   local o = {}
   for k, v in pairs(defaults) do o[k] = v end
   for k, v in pairs(opts or {}) do o[k] = v end
@@ -407,25 +439,25 @@ function M.setup(opts, plugin)
       local use_pixel = false
       if run_opts.renderer == "pixel" then
         local pixel_bin = binary_for("pixel", raw_bin, prefix)
-        local probe, perr = rex.exec({ pixel_bin, "--version" }, { timeout = 3 })
+        local probe, perr = rex.exec({ pixel_bin, "--version" }, { timeout = PROBE_TIMEOUT })
         if probe == nil or not probe.ok then
           error("rex-composer-pixel binary not usable at " .. pixel_bin .. ": " ..
-            tostring(perr or (probe and probe.stderr)) .. " (install rex-composer-pixel)", 0)
+            probe_failure(probe, perr) .. " (install rex-composer-pixel)", 0)
         end
         use_pixel = true
         command = M.pixel_command(run_opts, ctx, pixel_bin)
       elseif run_opts.renderer == "auto" then
         local pixel_bin = binary_for("pixel", raw_bin, prefix)
-        local probe = rex.exec({ pixel_bin, "--version" }, { timeout = 3 })
+        local probe = rex.exec({ pixel_bin, "--version" }, { timeout = PROBE_TIMEOUT })
         if probe ~= nil and probe.ok then
           use_pixel = true
           command = M.pixel_command(run_opts, ctx, pixel_bin)
         else
           local tui_bin = binary_for("tui", raw_bin, prefix)
-          local tprobe, tperr = rex.exec({ tui_bin, "--version" }, { timeout = 3 })
+          local tprobe, tperr = rex.exec({ tui_bin, "--version" }, { timeout = PROBE_TIMEOUT })
           if tprobe == nil or not tprobe.ok then
             error("rex-composer binary not usable at " .. tui_bin .. ": " ..
-              tostring(tperr or (tprobe and tprobe.stderr)) .. " (run `mise run install`)", 0)
+              probe_failure(tprobe, tperr) .. " (run `mise run install`)", 0)
           end
           run_opts.bin = tui_bin
           command = M.command(run_opts, ctx)
@@ -434,10 +466,10 @@ function M.setup(opts, plugin)
         local tui_bin = binary_for("tui", raw_bin, prefix)
         -- Fail with a readable message instead of a split that closes at once.
         -- rex.exec: reference/lua.md. Bounded well under the 30 s action limit.
-        local probe, perr = rex.exec({ tui_bin, "--version" }, { timeout = 3 })
+        local probe, perr = rex.exec({ tui_bin, "--version" }, { timeout = PROBE_TIMEOUT })
         if probe == nil or not probe.ok then
           error("rex-composer binary not usable at " .. tui_bin .. ": " ..
-            tostring(perr or (probe and probe.stderr)) .. " (run `mise run install`)", 0)
+            probe_failure(probe, perr) .. " (run `mise run install`)", 0)
         end
         run_opts.bin = tui_bin
         command = M.command(run_opts, ctx)

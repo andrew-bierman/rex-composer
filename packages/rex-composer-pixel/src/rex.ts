@@ -313,13 +313,14 @@ export class RexCliTransport implements RexTransport {
         timeout: CALL_LIMIT_MS,
         killSignal: "SIGKILL",
       });
-      let stdout = "";
-      let stderr = "";
+      // Decoded once at the end: a chunk may end in the middle of a character.
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
       child.stdout?.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8");
+        stdoutChunks.push(chunk);
       });
       child.stderr?.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString("utf8");
+        stderrChunks.push(chunk);
       });
       child.on("error", (err) => reject(new Error(`spawning rex: ${err.message}`)));
       child.on("close", (code, signal) => {
@@ -328,10 +329,11 @@ export class RexCliTransport implements RexTransport {
           return;
         }
         if (code !== 0) {
+          const stderr = Buffer.concat(stderrChunks).toString("utf8");
           reject(new Error(`rex ${args[0] ?? ""}: ${stderr.trim() || `exit ${code}`}`));
           return;
         }
-        resolve(stdout);
+        resolve(Buffer.concat(stdoutChunks).toString("utf8"));
       });
       if (stdinData !== undefined && child.stdin) {
         // Without a listener, EPIPE from a rex that exits early would end this
@@ -343,11 +345,19 @@ export class RexCliTransport implements RexTransport {
     });
   }
 
-  private async api(method: string, payload: Record<string, unknown>): Promise<unknown> {
+  private call(method: string, payload: Record<string, unknown>): Promise<string> {
     const body = JSON.stringify({ ...payload, session_id: this.session });
-    const out = await this.run(["api", "call", "--session", this.session, method, "-"], body);
+    return this.run(["api", "call", "--session", this.session, method, "-"], body);
+  }
+
+  private async api(method: string, payload: Record<string, unknown>): Promise<unknown> {
+    const out = await this.call(method, payload);
     if (!out.trim()) return null;
-    return JSON.parse(out);
+    try {
+      return JSON.parse(out);
+    } catch {
+      throw new Error(`rex api ${method}: reply is not JSON`);
+    }
   }
 
   async process(): Promise<ProcessReply> {
@@ -363,8 +373,10 @@ export class RexCliTransport implements RexTransport {
     return { bracketedPaste: bp };
   }
 
+  // The reply to a paste or a focus is not used. Rex exited 0, so it took
+  // effect: failing on what it printed would invite a second paste.
   async paste(text: string): Promise<void> {
-    await this.api("block.event", {
+    await this.call("block.event", {
       block_id: this.target,
       event: { type: "paste", payload: { text } },
     });
@@ -375,6 +387,6 @@ export class RexCliTransport implements RexTransport {
   }
 
   async focusOrigin(): Promise<void> {
-    await this.api("session.focus_block", { block_id: this.target });
+    await this.call("session.focus_block", { block_id: this.target });
   }
 }

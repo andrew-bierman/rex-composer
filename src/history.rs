@@ -39,10 +39,15 @@ pub struct Entry {
 /// bash: one command per line; with HISTTIMEFORMAT, a `#<unix ts>` line
 /// precedes each command. Multi-line commands are stored split by bash.
 pub fn parse_bash(text: &str) -> Vec<Entry> {
+    // Digits only, as bash writes it. `#inf`, `#nan` or `#-5` typed as a comment
+    // would parse as a number too, and an infinite time sorts first for good.
+    let stamp = |line: &str| {
+        line.strip_prefix('#').filter(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))?.parse::<f64>().ok()
+    };
     let mut ts = None;
     let mut out = Vec::new();
     for line in text.lines() {
-        if let Some(n) = line.strip_prefix('#').and_then(|r| r.parse::<f64>().ok()) {
+        if let Some(n) = stamp(line) {
             ts = Some(n);
         } else if !line.trim().is_empty() {
             out.push(Entry { text: line.to_string(), ts: ts.take(), cwd: None, source: Source::Shell });
@@ -65,7 +70,14 @@ pub fn parse_zsh(text: &str) -> Vec<Entry> {
             continuing = body.is_some();
             continue;
         }
-        let (ts, cmd) = match line.strip_prefix(": ").and_then(|r| r.split_once(';')) {
+        // Only `: <digits>:<digits>;` is the extended prefix. Without
+        // EXTENDED_HISTORY a command such as `: > log; make` is stored bare and
+        // must not lose everything up to its first semicolon.
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let extended = line.strip_prefix(": ").and_then(|r| r.split_once(';')).filter(|(meta, _)| {
+            meta.split_once(':').is_some_and(|(start, elapsed)| digits(start.trim()) && digits(elapsed))
+        });
+        let (ts, cmd) = match extended {
             Some((meta, cmd)) => (meta.split(':').next().and_then(|t| t.trim().parse().ok()), cmd),
             None => (None, line),
         };
@@ -123,9 +135,23 @@ struct Saved {
     cwd: Option<String>,
 }
 
+/// Whether `path` is (or links to) a regular file. Reading a FIFO waits for a
+/// writer that may never come, and a history source is read on the UI thread.
+pub(crate) fn is_regular_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// The bytes of a regular file; `None` for anything else or unreadable.
+fn read_regular(path: &Path) -> Option<Vec<u8>> {
+    if !is_regular_file(path) {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
 pub fn read_own(path: &Path) -> Vec<Entry> {
     // Parse per line from bytes: one torn or non-UTF-8 line must not hide the rest.
-    let Ok(bytes) = std::fs::read(path) else { return vec![] };
+    let Some(bytes) = read_regular(path) else { return vec![] };
     bytes
         .split(|&b| b == b'\n')
         .filter_map(|l| serde_json::from_slice::<Saved>(l).ok())
@@ -170,7 +196,10 @@ fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         o.mode(0o600);
         let f = o.open(path)?;
-        if f.metadata()?.permissions().mode() & 0o077 != 0 {
+        let meta = f.metadata()?;
+        // Only a regular file: a history file pointed at /dev/null must not
+        // fail on, or as root change, the mode of the device.
+        if meta.is_file() && meta.permissions().mode() & 0o077 != 0 {
             f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
         Ok(f)
@@ -274,7 +303,7 @@ fn unmetafy(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn parse_shell_file(path: &Path) -> Vec<Entry> {
-    let Ok(bytes) = std::fs::read(path) else { return vec![] };
+    let Some(bytes) = read_regular(path) else { return vec![] };
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let bytes = if name.contains("zsh") { unmetafy(&bytes) } else { bytes };
     // Anything still not UTF-8 was not UTF-8 in the shell either.
@@ -491,6 +520,271 @@ mod tests {
         let custom_xdg = xdg_data_home_with(Some(OsStr::new("/xdg/data")), home, Some(mac_app_support));
         assert_eq!(custom_xdg, PathBuf::from("/xdg/data"));
         assert_eq!(default_ledger_dir_with(None, &custom_xdg), PathBuf::from("/xdg/data/rex-ledger"));
+    }
+
+    fn tmp() -> tempfile::TempDir {
+        tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap()
+    }
+
+    /// Run `f` on another thread and fail if it is still going after `limit`.
+    /// `unblock` runs on a timeout so a stuck reader does not outlive the test.
+    #[cfg(unix)]
+    fn within<T: Send + 'static>(
+        limit: std::time::Duration,
+        f: impl FnOnce() -> T + Send + 'static,
+        unblock: impl FnOnce(),
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(f()));
+        match rx.recv_timeout(limit) {
+            Ok(v) => v,
+            Err(_) => {
+                unblock();
+                panic!("still blocked after {limit:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn mkfifo(path: &Path) -> bool {
+        std::process::Command::new("mkfifo").arg(path).status().is_ok_and(|s| s.success())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_file_that_is_a_device_is_written_without_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+        // `ln -s /dev/null history.jsonl` and `--history-file /dev/null` are the
+        // usual ways to keep a history file empty.
+        let dir = tmp();
+        let link = dir.path().join("history.jsonl");
+        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+        let before = std::fs::metadata("/dev/null").unwrap().permissions().mode();
+        append_own(&link, "echo discarded", None).expect("a device takes the write");
+        append_own(Path::new("/dev/null"), "echo discarded", None).expect("a device takes the write");
+        assert_eq!(std::fs::metadata("/dev/null").unwrap().permissions().mode(), before);
+        assert!(read_own(&link).is_empty());
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link is not replaced");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_sources_do_not_block_the_load() {
+        let dir = tmp();
+        let own = dir.path().join("history.jsonl");
+        let bash = dir.path().join(".bash_history");
+        let zsh = dir.path().join(".zsh_history");
+        let real = dir.path().join("real_history");
+        if !(mkfifo(&own) && mkfifo(&bash) && mkfifo(&zsh)) {
+            eprintln!("skipped: mkfifo is not available");
+            return;
+        }
+        std::fs::write(&real, "echo from-a-regular-file\n").unwrap();
+        let paths = Paths { own, ledger_dir: dir.path().join("ledger"), shell_files: vec![bash, zsh, real] };
+        let fifos = [paths.own.clone(), paths.shell_files[0].clone(), paths.shell_files[1].clone()];
+        let p = paths.clone();
+        let h = within(
+            std::time::Duration::from_secs(5),
+            move || History::load(&p),
+            || {
+                for f in &fifos {
+                    // A writer end gives the stuck reader its end of file.
+                    let _ = std::fs::OpenOptions::new().write(true).open(f);
+                }
+            },
+        );
+        let texts: Vec<_> = h.entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, ["echo from-a-regular-file"]);
+    }
+
+    #[test]
+    fn bash_comment_that_reads_as_a_float_is_a_command_not_a_timestamp() {
+        // Typed as comments at a prompt; bash only takes `#<digits>` as a time.
+        let e =
+            parse_bash("#1795498100\necho timed\n#inf\necho after-inf\n#nan\necho after-nan\n#1e400\n#-5\necho x\n");
+        let got: Vec<_> = e.iter().map(|e| (e.text.as_str(), e.ts)).collect();
+        assert_eq!(
+            got,
+            [
+                ("echo timed", Some(1795498100.0)),
+                ("#inf", None),
+                ("echo after-inf", None),
+                ("#nan", None),
+                ("echo after-nan", None),
+                ("#1e400", None),
+                ("#-5", None),
+                ("echo x", None),
+            ]
+        );
+        // End to end: the entry after `#inf` used to sort above every real one, for good.
+        let dir = tmp();
+        let bash = dir.path().join(".bash_history");
+        std::fs::write(&bash, "#inf\necho pinned-forever\n#1795498100\necho real-newest\n").unwrap();
+        let paths =
+            Paths { own: dir.path().join("none.jsonl"), ledger_dir: dir.path().join("none"), shell_files: vec![bash] };
+        assert_eq!(History::load(&paths).entries[0].text, "echo real-newest");
+    }
+
+    #[test]
+    fn zsh_command_starting_with_a_colon_keeps_its_text() {
+        // The first two are what a zsh without EXTENDED_HISTORY writes for these commands.
+        let e = parse_zsh(
+            ": > build.log; make\n: ${EDITOR:=vi}; echo $EDITOR\n: 1795498100:0;: > build.log; make\n: inf:0;x\n",
+        );
+        let got: Vec<_> = e.iter().map(|e| (e.text.as_str(), e.ts)).collect();
+        assert_eq!(
+            got,
+            [
+                (": > build.log; make", None),
+                (": ${EDITOR:=vi}; echo $EDITOR", None),
+                (": > build.log; make", Some(1795498100.0)),
+                (": inf:0;x", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn search_survives_queries_made_of_pattern_syntax() {
+        let h = History {
+            entries: vec![
+                entry("git status", Some(3.0), Some("/x")),
+                entry("", Some(2.5), None),
+                entry("echo 'a' !b ^c $d \\e", Some(2.0), None),
+                entry("multi\nline\n\u{1f389} \u{e0}\u{301}", Some(1.0), None),
+            ],
+            ledger_skipped: 0,
+        };
+        for q in [
+            "!",
+            "^",
+            "$",
+            "'",
+            "\\",
+            "^$",
+            "!^",
+            "'!",
+            " ! ",
+            "!!",
+            "^^git",
+            "git$",
+            "\\ ",
+            "\u{301}",
+            "\0",
+            "a b !c ^d e$",
+        ] {
+            let r = h.search(q, Some("/x"));
+            assert!(r.len() <= h.entries.len(), "{q:?}");
+        }
+        assert_eq!(h.search("^git", None)[0].text, "git status");
+    }
+
+    #[test]
+    fn append_recovers_from_a_last_record_cut_at_any_byte() {
+        let dir = tmp();
+        let p = dir.path().join("history.jsonl");
+        append_own(&p, "keep-1", Some("/a")).unwrap();
+        append_own(&p, "keep-2 \u{e0} \u{2014} \u{1f389} \"q\" \\ \n second line\ttab", Some("/b \u{e9}")).unwrap();
+        let whole = std::fs::read(&p).unwrap();
+        let first_len = whole.iter().position(|&b| b == b'\n').unwrap() + 1;
+        // Every way a crash, a full disk or a kill can leave the second record,
+        // then a tail of NUL bytes as a journalled file system may leave it.
+        let mut cases: Vec<Vec<u8>> = (first_len..whole.len()).map(|cut| whole[..cut].to_vec()).collect();
+        cases.push([&whole[..whole.len() - 7], &[0u8; 4096][..]].concat());
+        cases.push([&whole[..], &[0u8; 512][..]].concat());
+        for (i, bytes) in cases.iter().enumerate() {
+            std::fs::write(&p, bytes).unwrap();
+            append_own(&p, "after-crash", None).unwrap();
+            let texts: Vec<_> = read_own(&p).into_iter().map(|e| e.text).collect();
+            assert_eq!(texts.first().map(String::as_str), Some("keep-1"), "case {i}");
+            assert_eq!(texts.last().map(String::as_str), Some("after-crash"), "case {i}");
+            assert!(texts.len() == 2 || (texts.len() == 3 && texts[1].starts_with("keep-2")), "case {i}: {texts:?}");
+        }
+    }
+
+    const WORKERS: usize = 6;
+    const PER_WORKER: usize = 120;
+
+    fn worker_text(worker: usize, i: usize) -> String {
+        // From a few bytes to well past PIPE_BUF and a page, with a newline and
+        // multi-byte characters so a split write would show.
+        let pad = "\u{e9}x\n".repeat((i * 37 + worker * 11) % 3000);
+        format!("w{worker}:{i}:{pad}:end")
+    }
+
+    /// Not a test of its own: `processes_appending_at_once_never_tear_a_record`
+    /// re-runs this test binary with these variables set, once per worker.
+    #[test]
+    #[ignore = "helper process for processes_appending_at_once_never_tear_a_record"]
+    fn append_worker() {
+        let (Ok(path), Ok(worker)) = (std::env::var("PERSIST_APPEND_FILE"), std::env::var("PERSIST_APPEND_WORKER"))
+        else {
+            return;
+        };
+        let worker: usize = worker.parse().unwrap();
+        for i in 0..PER_WORKER {
+            append_own(Path::new(&path), &worker_text(worker, i), Some("/w")).unwrap();
+        }
+    }
+
+    #[test]
+    fn processes_appending_at_once_never_tear_a_record() {
+        let dir = tmp();
+        let p = dir.path().join("shared dir/history.jsonl");
+        let exe = std::env::current_exe().unwrap();
+        let children: Vec<_> = (0..WORKERS)
+            .map(|w| {
+                std::process::Command::new(&exe)
+                    .args(["--exact", "history::tests::append_worker", "--ignored", "--test-threads=1"])
+                    .env("PERSIST_APPEND_FILE", &p)
+                    .env("PERSIST_APPEND_WORKER", w.to_string())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let expected: HashSet<String> =
+            (0..WORKERS).flat_map(|w| (0..PER_WORKER).map(move |i| worker_text(w, i))).collect();
+        // A reader running against the writers sees only whole records.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (p, stop, expected) = (p.clone(), stop.clone(), expected.clone());
+            std::thread::spawn(move || {
+                let mut reads = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for e in read_own(&p) {
+                        assert!(
+                            expected.contains(&e.text),
+                            "a partial record was read: {:?}",
+                            &e.text[..e.text.len().min(40)]
+                        );
+                    }
+                    reads += 1;
+                }
+                reads
+            })
+        };
+        for mut c in children {
+            assert!(c.wait().unwrap().success(), "a worker failed");
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(reader.join().unwrap() > 0);
+        let raw = std::fs::read(&p).unwrap();
+        let lines: Vec<_> = raw.split(|&b| b == b'\n').filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines.len(), WORKERS * PER_WORKER, "one line per record, none merged or lost");
+        let got = read_own(&p);
+        assert_eq!(got.len(), WORKERS * PER_WORKER, "every line is a readable record");
+        assert_eq!(got.iter().map(|e| e.text.clone()).collect::<HashSet<_>>(), expected);
+        // Each worker's records stay in the order it wrote them.
+        for w in 0..WORKERS {
+            let prefix = format!("w{w}:");
+            let order: Vec<usize> = got
+                .iter()
+                .filter(|e| e.text.starts_with(&prefix))
+                .map(|e| e.text.split(':').nth(1).unwrap().parse().unwrap())
+                .collect();
+            assert_eq!(order, (0..PER_WORKER).collect::<Vec<_>>());
+        }
     }
 
     #[test]

@@ -33,6 +33,21 @@ pub fn resolve_rex_bin(bin: &str) -> String {
     )
 }
 
+/// A regular file the current user may execute. A `rex` that cannot run (a
+/// stray data file, a download without its execute bit) must not win the
+/// lookup: `execvp` would skip it for the next directory, and so do we.
+fn is_runnable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 fn resolve_rex_bin_with(
     bin: &str,
     rex_bin_dir: Option<&OsStr>,
@@ -44,14 +59,14 @@ fn resolve_rex_bin_with(
     }
     if let Some(dir) = rex_bin_dir.filter(|d| !d.is_empty()) {
         let candidate = Path::new(dir).join(bin);
-        if candidate.is_file() {
+        if is_runnable(&candidate) {
             return candidate.to_string_lossy().into_owned();
         }
     }
     if let Some(paths) = path_env {
         for dir in std::env::split_paths(paths) {
             let candidate = dir.join(bin);
-            if candidate.is_file() {
+            if is_runnable(&candidate) {
                 return candidate.to_string_lossy().into_owned();
             }
         }
@@ -69,7 +84,7 @@ fn resolve_rex_bin_with(
     fallbacks.push(Path::new("/opt/homebrew/bin").join(bin));
     fallbacks.push(Path::new("/usr/local/bin").join(bin));
     for candidate in fallbacks {
-        if candidate.is_file() {
+        if is_runnable(&candidate) {
             return candidate.to_string_lossy().into_owned();
         }
     }
@@ -106,17 +121,28 @@ impl RexCli {
         let what = || format!("rex {}", args.first().unwrap_or(&""));
         let out = proc::run(cmd, input.map(str::as_bytes), CALL_LIMIT).with_context(what)?;
         if !out.status.success() {
-            bail!("{}: {}", what(), String::from_utf8_lossy(&out.stderr).trim());
+            let said = String::from_utf8_lossy(&out.stderr);
+            // A rex that dies without a word (killed, or a wrapper's bare `exit`)
+            // still has a status worth showing.
+            match said.trim() {
+                "" => bail!("{}: {}", what(), out.status),
+                said => bail!("{}: {said}", what()),
+            }
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     /// The JSON body goes on stdin (`-`), not argv: argv is world-readable via
     /// `ps` and /proc, and a single argument is capped at 128 KiB.
-    fn api(&self, method: &str, mut args: Value) -> Result<Value> {
+    fn call(&self, method: &str, mut args: Value) -> Result<String> {
         args["session_id"] = json!(self.session);
         let body = args.to_string();
-        let text = self.run(&["api", "call", "--session", &self.session, method, "-"], Some(&body))?;
+        self.run(&["api", "call", "--session", &self.session, method, "-"], Some(&body))
+    }
+
+    /// `call`, for a method whose reply is read.
+    fn api(&self, method: &str, args: Value) -> Result<Value> {
+        let text = self.call(method, args)?;
         if text.trim().is_empty() {
             return Ok(Value::Null);
         }
@@ -125,22 +151,31 @@ impl RexCli {
 
     /// Docs: "Block methods" (`block.method`).
     fn block_method(&self, method: &str) -> Result<Value> {
-        self.api("block.method", json!({ "block_id": self.target, "method": method }))
+        let reply = unwrap_result(self.api("block.method", json!({ "block_id": self.target, "method": method }))?);
+        // Both methods answer with an object. serde would also read a struct out
+        // of an array, by position, and call an empty one "no modes set".
+        if !reply.is_object() {
+            bail!("unexpected reply from {method}: {}", brief(&reply));
+        }
+        Ok(reply)
     }
 }
 
 impl Rex for RexCli {
     fn process(&self) -> Result<ProcessReply> {
-        Ok(serde_json::from_value(unwrap_result(self.block_method("process")?))?)
+        Ok(serde_json::from_value(self.block_method("process")?)?)
     }
 
     fn modes(&self) -> Result<Modes> {
-        Ok(serde_json::from_value(unwrap_result(self.block_method("modes")?))?)
+        Ok(serde_json::from_value(self.block_method("modes")?)?)
     }
 
     fn paste(&self, text: &str) -> Result<()> {
         // Docs: `block.event`, "Send an input event, such as a key press or a paste".
-        self.api(
+        // The exit status is the answer. The reply is not read: output we cannot
+        // parse must not turn a paste Rex accepted into a "failed" one, which
+        // the user would send again.
+        self.call(
             "block.event",
             json!({ "block_id": self.target, "event": { "type": "paste", "payload": { "text": text } } }),
         )
@@ -154,7 +189,7 @@ impl Rex for RexCli {
 
     fn focus_origin(&self) -> Result<()> {
         // Docs: `session.focus_block`.
-        self.api("session.focus_block", json!({ "block_id": self.target })).map(drop)
+        self.call("session.focus_block", json!({ "block_id": self.target })).map(drop)
     }
 }
 
@@ -166,9 +201,28 @@ fn unwrap_result(v: Value) -> Value {
     }
 }
 
+/// A reply cut short enough for a status line.
+fn brief(v: &Value) -> String {
+    let text = v.to_string();
+    match text.char_indices().nth(60) {
+        Some((cut, _)) => format!("{}...", &text[..cut]),
+        None => text,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in `rex` that the lookup may pick: executable, like the real one.
+    fn fake_rex(path: &Path) {
+        std::fs::write(path, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
 
     #[test]
     fn unwraps_result_envelope_only_when_alone() {
@@ -181,12 +235,12 @@ mod tests {
         let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
         let local_bin = dir.path().join(".local/bin");
         std::fs::create_dir_all(&local_bin).unwrap();
-        let fake_rex = local_bin.join("rex");
-        std::fs::write(&fake_rex, "#!/bin/sh\n").unwrap();
+        let installed = local_bin.join("rex");
+        fake_rex(&installed);
 
         let resolved =
             resolve_rex_bin_with("rex", None, Some(OsStr::new("/usr/bin:/bin")), Some(dir.path().as_os_str()));
-        assert_eq!(resolved, fake_rex.to_string_lossy());
+        assert_eq!(resolved, installed.to_string_lossy());
     }
 
     #[test]
@@ -197,8 +251,8 @@ mod tests {
         std::fs::create_dir_all(&rex_bin_dir).unwrap();
         std::fs::create_dir_all(&local_bin).unwrap();
         let bundled = rex_bin_dir.join("rex");
-        std::fs::write(&bundled, "#!/bin/sh\n").unwrap();
-        std::fs::write(local_bin.join("rex"), "#!/bin/sh\n").unwrap();
+        fake_rex(&bundled);
+        fake_rex(&local_bin.join("rex"));
 
         let resolved = resolve_rex_bin_with(
             "rex",
@@ -207,5 +261,28 @@ mod tests {
             Some(dir.path().as_os_str()),
         );
         assert_eq!(resolved, bundled.to_string_lossy());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_a_rex_that_is_not_executable_or_not_a_file() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let (stale, folder, good) = (dir.path().join("stale"), dir.path().join("folder"), dir.path().join("good"));
+        std::fs::create_dir_all(folder.join("rex")).unwrap();
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::write(stale.join("rex"), "data, mode 0644").unwrap();
+        fake_rex(&good.join("rex"));
+
+        let path = std::env::join_paths([&stale, &folder, &good]).unwrap();
+        let resolved = resolve_rex_bin_with("rex", Some(stale.as_os_str()), Some(&path), None);
+        assert_eq!(resolved, good.join("rex").to_string_lossy());
+    }
+
+    #[test]
+    fn brief_cuts_long_replies_on_a_character_boundary() {
+        assert_eq!(brief(&json!([])), "[]");
+        let long = brief(&json!("\u{e9}".repeat(200)));
+        assert!(long.ends_with("...") && long.chars().count() == 63, "{long}");
     }
 }

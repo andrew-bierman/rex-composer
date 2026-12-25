@@ -9,6 +9,9 @@
 #      $XDG_CONFIG_HOME/rex, else ~/.config/rex).
 set -euo pipefail
 
+# The braces make the shell read the whole script before running any of it, so a download cut off
+# anywhere is a syntax error and not a silent exit 0 with main() defined and never called.
+{
 main() {
 
   case "${1:-}" in
@@ -25,6 +28,10 @@ USAGE
     *) echo "unknown argument: $1 (try --help)" >&2; exit 2 ;;
   esac
 
+  # Every default below hangs off HOME; without it they would land in /.local and /.config.
+  [ -n "${HOME:-}" ] || { echo "HOME is not set; set it (or run as a user with a home directory)" >&2; exit 1; }
+
+  REPO_URL_GIVEN="${REPO_URL:-}"
   REPO_URL="${REPO_URL:-https://github.com/andrew-bierman/rex-composer}"
   PLUGIN_DIR="${REX_COMPOSER_DIR:-$HOME/.local/share/rex-plugins/rex-composer}"
   CONFIG_DIR="${REX_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/rex}"
@@ -36,13 +43,26 @@ USAGE
   command -v git >/dev/null || { echo "git is required" >&2; exit 1; }
 
   mkdir -p "$(dirname "$PLUGIN_DIR")"
+  # The revision an earlier run left, to go back to if this run's build fails.
+  PREV=""
   if [ -d "$PLUGIN_DIR/.git" ]; then
-    git -C "$PLUGIN_DIR" fetch -q --tags origin
+    PREV="$(git -C "$PLUGIN_DIR" rev-parse -q --verify 'HEAD^{commit}' || true)"
+    # An explicit REPO_URL wins over the remote an earlier run cloned from.
+    if [ -n "$REPO_URL_GIVEN" ] && [ "$(git -C "$PLUGIN_DIR" remote get-url origin 2>/dev/null || true)" != "$REPO_URL" ]; then
+      echo "==> pointing origin in $PLUGIN_DIR at $REPO_URL"
+      git -C "$PLUGIN_DIR" remote set-url origin "$REPO_URL" 2>/dev/null || git -C "$PLUGIN_DIR" remote add origin "$REPO_URL"
+    fi
+    # --force: a tag moved upstream would otherwise be rejected ("would clobber existing tag"), and -q hides why.
+    git -C "$PLUGIN_DIR" fetch -q --tags --force origin
   else
     git clone -q "$REPO_URL" "$PLUGIN_DIR"
   fi
 
-  REF="${REF:-$(git -C "$PLUGIN_DIR" -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname | head -n1)}"
+  # Newest release tag first. A tag with a hyphen is a prerelease (the release workflow marks it so);
+  # it is the default only when no other v* tag exists. REF=<tag> still installs one.
+  TAGS="$(git -C "$PLUGIN_DIR" -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname)"
+  REF="${REF:-$(printf '%s\n' "$TAGS" | awk '!/-/ && !seen { print; seen = 1 }')}"
+  [ -n "$REF" ] || REF="$(printf '%s\n' "$TAGS" | awk 'NR == 1')"
   [ -n "$REF" ] || REF="$(git -C "$PLUGIN_DIR" symbolic-ref --short -q refs/remotes/origin/HEAD | sed 's#^origin/##' || true)"
   [ -n "$REF" ] || { echo "cannot determine default branch" >&2; exit 1; }
   # A branch name resolves to the remote tip so re-runs pick up new commits.
@@ -53,12 +73,22 @@ USAGE
   fi
   echo "==> installed rex-composer $REF ($(git -C "$PLUGIN_DIR" rev-parse --short HEAD)) in $PLUGIN_DIR"
 
+  # A failed build must not leave the new Lua next to the old sidecar: the two ship as one revision.
+  build_failed() {
+    echo "error: the sidecar build failed (exit $1); $PREFIX/bin/rex-composer was not replaced" >&2
+    if [ -n "$PREV" ] && [ "$PREV" != "$(git -C "$PLUGIN_DIR" rev-parse HEAD)" ]; then
+      git -C "$PLUGIN_DIR" -c advice.detachedHead=false checkout -q --detach "$PREV" &&
+        echo "error: put $PLUGIN_DIR back on $(git -C "$PLUGIN_DIR" rev-parse --short HEAD), the revision it had before this run" >&2
+    fi
+    exit "$1"
+  }
+
   if [ "${NO_BUILD:-}" = 1 ]; then
     echo "==> NO_BUILD=1: skipped the build. To build later:"
-    echo "    cd $PLUGIN_DIR && mise trust && mise install && mise run install"
+    echo "    cd \"$PLUGIN_DIR\" && mise trust && mise install && mise run install"
   elif command -v mise >/dev/null; then
     echo "==> building the sidecar (mise install && mise run install, PREFIX=$PREFIX)"
-    (cd "$PLUGIN_DIR" && mise trust -q && mise install && PREFIX="$PREFIX" mise run install) </dev/null
+    (cd "$PLUGIN_DIR" && mise trust -q && mise install && PREFIX="$PREFIX" mise run install) </dev/null || build_failed "$?"
   elif command -v cargo >/dev/null; then
     echo "==> mise not found on PATH; building the sidecar with cargo (PREFIX=$PREFIX)"
     (
@@ -66,20 +96,22 @@ USAGE
       cargo build --release --locked -j 3 --target-dir "${CARGO_TARGET_DIR:-target}" &&
       mkdir -p "$PREFIX/bin" &&
       install -m 755 "${CARGO_TARGET_DIR:-target}/release/rex-composer" "$PREFIX/bin/rex-composer"
-    ) </dev/null
+    ) </dev/null || build_failed "$?"
   else
     echo "==> neither mise nor cargo found on PATH; install mise (https://mise.jdx.dev) or Rust/cargo, then build the sidecar:"
-    echo "    cd $PLUGIN_DIR && mise trust && mise install && mise run install"
-    echo "    # or: cd $PLUGIN_DIR && cargo build --release --locked -j 3 --target-dir \"\${CARGO_TARGET_DIR:-target}\" && mkdir -p \"$PREFIX/bin\" && install -m 755 \"\${CARGO_TARGET_DIR:-target}/release/rex-composer\" \"$PREFIX/bin/rex-composer\""
+    echo "    cd \"$PLUGIN_DIR\" && mise trust && mise install && mise run install"
+    echo "    # or: cd \"$PLUGIN_DIR\" && cargo build --release --locked -j 3 --target-dir \"\${CARGO_TARGET_DIR:-target}\" && mkdir -p \"$PREFIX/bin\" && install -m 755 \"\${CARGO_TARGET_DIR:-target}/release/rex-composer\" \"$PREFIX/bin/rex-composer\""
   fi
 
   if [ "$PREFIX" != "$HOME/.local" ]; then
     echo "==> note: PREFIX is not ~/.local, so the binary is $PREFIX/bin/rex-composer."
     echo "    The plugin looks in ~/.local/bin; set bin = \"$PREFIX/bin/rex-composer\" in setup{} below."
   fi
+  # shellcheck disable=SC2088  # a label for the message, never a path
+  if [ "$PREFIX" = "$HOME/.local" ]; then BIN_LABEL='~/.local/bin'; else BIN_LABEL="$PREFIX/bin"; fi
   case ":$PATH:" in
-    *":$HOME/.local/bin:"*) ;;
-    *) echo "warning: ~/.local/bin is not on PATH (the plugin finds its binary by full path, but 'rex-composer --version' needs it)" >&2 ;;
+    *":$PREFIX/bin:"*) ;;
+    *) echo "warning: $BIN_LABEL is not on PATH (the plugin finds its binary by full path, but 'rex-composer --version' needs it)" >&2 ;;
   esac
 
   case "$PLUGIN_DIR" in
@@ -94,3 +126,4 @@ USAGE
 }
 
 main "$@"
+}
