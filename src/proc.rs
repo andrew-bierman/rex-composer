@@ -138,8 +138,11 @@ mod tests {
     #[test]
     fn exit_status_survives_a_launcher_that_ignores_sigchld() {
         let exe = std::env::current_exe().unwrap();
-        let out = Command::new("/bin/sh")
-            .args(["-c", "trap '' CHLD; exec \"$0\" \"$@\""])
+        let out = Command::new("python3")
+            .args([
+                "-c",
+                "import os, signal, sys; signal.signal(signal.SIGCHLD, signal.SIG_IGN); os.execv(sys.argv[1], sys.argv[1:])",
+            ])
             .arg(&exe)
             .args(["--exact", "proc::tests::sigchld_ignored_worker", "--ignored", "--test-threads=1"])
             .env("PERSIST_SIGCHLD_WORKER", "1")

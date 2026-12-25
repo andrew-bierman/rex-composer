@@ -751,7 +751,7 @@ mod tests {
             let (p, stop, expected) = (p.clone(), stop.clone(), expected.clone());
             std::thread::spawn(move || {
                 let mut reads = 0;
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) || reads == 0 {
                     for e in read_own(&p) {
                         assert!(
                             expected.contains(&e.text),
