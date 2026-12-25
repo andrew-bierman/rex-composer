@@ -32,7 +32,7 @@ amber.setup({
       "andrew-bierman/rex-composer",
       main = "rex_composer",
       -- version = "^0.4.0",
-      build = 'cargo build --release --locked && mkdir -p "$AMBER_PREFIX/bin" && cp "${CARGO_TARGET_DIR:-target}/release/rex-composer" "$AMBER_PREFIX/bin/rex-composer"',
+      build = 'cargo build --release --locked --target-dir "${CARGO_TARGET_DIR:-target}" && mkdir -p "$AMBER_PREFIX/bin" && cp "${CARGO_TARGET_DIR:-target}/release/rex-composer" "$AMBER_PREFIX/bin/rex-composer"',
       opts = {
         key = "ctrl+alt+e", -- optional
       },

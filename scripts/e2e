@@ -13,7 +13,8 @@ cat > "$AMBER_INIT" <<EOF
 package.path = "$REPO_ROOT/lua/?.lua;$REPO_ROOT/lua/?/init.lua;" .. package.path
 local mod = require("rex_composer")
 assert(type(mod) == "table" and type(mod.setup) == "function", "module must return table with setup")
-local ctx = { path = "$REPO_ROOT", plugin_dir = "$REPO_ROOT", prefix = "$REPO_ROOT/target/debug" }
+-- The fields Amber passes; it has no prefix or plugin_dir.
+local ctx = { name = "rex-composer", dir = "$REPO_ROOT", module_dir = "$REPO_ROOT/lua" }
 mod.setup({}, ctx)
 mod.setup({}, ctx)
 
@@ -61,6 +62,7 @@ print(f"AMBER_COMPAT_E2E_OK ({len(actions)} actions verified)")
 
 cargo build --locked -j 3
 REX_COMPOSER_BIN=target/debug/rex-composer python3 -I tests/minimal-path-e2e.py
+REX_COMPOSER_BIN=target/debug/rex-composer python3 -I tests/workflow-e2e.py
 REX_COMPOSER_BIN=target/debug/rex-composer bash scripts/smoke.sh
 bash tests/install_one_liner.sh
 python3 -I tests/amber-readme-e2e.py

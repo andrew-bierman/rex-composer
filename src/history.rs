@@ -136,10 +136,16 @@ pub fn read_own(path: &Path) -> Vec<Entry> {
 /// Whether a send goes into the composer's own history. Sends are recorded in
 /// plaintext, so the default is conservative: nothing for targets that are
 /// neither a shell nor an agent (a password or token prompt looks like
-/// "running" or "unknown"), and nothing for text that starts with a space
+/// "running" or "unknown"), nothing for a shell with bracketed paste off (a
+/// `bash -c` script reading a password looks like a prompt otherwise), and nothing for text that starts with a space
 /// (like bash's HISTCONTROL=ignorespace) or when `--no-history` is given.
-pub fn should_record(text: &str, kind: &Kind, enabled: bool) -> bool {
-    enabled && !text.starts_with([' ', '\t']) && matches!(kind, Kind::Shell | Kind::Agent(_))
+pub fn should_record(text: &str, kind: &Kind, bracketed_paste: bool, enabled: bool) -> bool {
+    let known = match kind {
+        Kind::Shell => bracketed_paste,
+        Kind::Agent(_) => true,
+        Kind::Other | Kind::Unknown => false,
+    };
+    enabled && known && !text.starts_with([' ', '\t'])
 }
 
 #[cfg(unix)]
@@ -463,12 +469,13 @@ mod tests {
     #[test]
     fn record_policy() {
         let agent = Kind::Agent("claude".into());
-        assert!(should_record("ls", &Kind::Shell, true));
-        assert!(should_record("fix it", &agent, true));
-        assert!(!should_record("ls", &Kind::Shell, false), "--no-history");
-        assert!(!should_record("hunter2", &Kind::Other, true), "password prompts look like running programs");
-        assert!(!should_record("hunter2", &Kind::Unknown, true));
-        assert!(!should_record(" export TOKEN=x", &Kind::Shell, true), "leading space opts out");
+        assert!(should_record("ls", &Kind::Shell, true, true));
+        assert!(should_record("fix it", &agent, false, true));
+        assert!(!should_record("ls", &Kind::Shell, true, false), "--no-history");
+        assert!(!should_record("hunter2", &Kind::Other, true, true), "password prompts look like running programs");
+        assert!(!should_record("hunter2", &Kind::Unknown, true, true));
+        assert!(!should_record("hunter2", &Kind::Shell, false, true), "read -s inside bash -c");
+        assert!(!should_record(" export TOKEN=x", &Kind::Shell, true, true), "leading space opts out");
     }
 
     #[test]

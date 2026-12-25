@@ -77,8 +77,13 @@ pub struct App {
     /// Set by the file watcher; the history reloads lazily when search opens.
     pub history_dirty: Arc<AtomicBool>,
     browse: Option<Browse>,
-    /// The target the open confirmation was about.
+    /// The target the open confirmation or Enter retry is about.
     confirming: Option<TargetInfo>,
+    /// Whether the target had bracketed paste on when last probed.
+    bracketed: bool,
+    /// A send failed, perhaps after a long wait. Keys pressed during the wait
+    /// were not an answer to the message, so the event loop drops them.
+    pub drop_queued_input: bool,
     discard_armed: bool,
     /// Where copy, cut and paste go. `main` installs the system clipboard.
     pub clipboard: Box<dyn Clipboard>,
@@ -118,6 +123,8 @@ impl App {
             cfg,
             browse: None,
             confirming: None,
+            bracketed: false,
+            drop_queued_input: false,
             discard_armed: false,
             clipboard: Box::new(NullClipboard),
             editor_area: Cell::new(Rect::default()),
@@ -136,6 +143,11 @@ impl App {
 
     pub fn text(&self) -> String {
         self.editor.lines().join("\n")
+    }
+
+    /// The draft, unless its text is already in the target.
+    pub fn unsent_text(&self) -> String {
+        if self.quit || matches!(self.mode, Mode::EnterRetry(_)) { String::new() } else { self.text() }
     }
 
     /// Replace the editor contents but keep undo history.
@@ -470,6 +482,7 @@ impl App {
         match rex.process().and_then(|p| Ok((p, rex.modes()?))) {
             Ok((reply, modes)) => {
                 self.target = target::classify(&reply, &self.cfg.agents);
+                self.bracketed = modes.bracketed_paste;
                 Some(modes)
             }
             Err(e) => {
@@ -512,13 +525,11 @@ impl App {
         }
     }
 
-    /// The question may have been open for a while. The answer only covers the
-    /// target and risk it named: a password meant for `sudo` must not reach the
-    /// shell that replaced it.
+    /// The answer only covers the target and risk the question named.
     fn send_confirmed(&mut self, plan: Plan, rex: &dyn Rex) {
         let asked = self.confirming.take();
         let Some(modes) = self.probe(rex) else { return };
-        let same_target = asked.is_some_and(|t| t.kind == self.target.kind && t.name == self.target.name);
+        let same_target = asked.is_some_and(|t| send::same_target(&t, &self.target));
         // The draft cannot change while the question is open, so a different plan
         // means a different risk.
         let now = send::plan(&self.text(), &self.target, &modes, self.cfg.confirm, plan.enter);
@@ -532,9 +543,21 @@ impl App {
     fn enter_retry_key(&mut self, key: KeyEvent, rex: &dyn Rex) {
         match key.code {
             KeyCode::Enter => {
+                // The prompt may have been open for a while, and a failed Enter may
+                // have landed after all: never press it into something else.
+                if self.probe(rex).is_none() {
+                    self.drop_queued_input = true;
+                    return;
+                }
+                if !self.confirming.as_ref().is_some_and(|t| send::same_target(t, &self.target)) {
+                    self.status = Some("The target changed, so Enter was not pressed. Esc gives up".into());
+                    return;
+                }
                 if let Err(e) = rex.press_enter() {
-                    self.status =
-                        Some(format!("Enter failed again: {e}. Enter retries, Esc gives up (text is already pasted)"));
+                    self.drop_queued_input = true;
+                    self.status = Some(format!(
+                        "Enter failed again: {e:#}. Enter retries, Esc gives up (text is already pasted)"
+                    ));
                     return;
                 }
                 let Mode::EnterRetry(plan) = std::mem::replace(&mut self.mode, Mode::Compose) else { return };
@@ -556,17 +579,22 @@ impl App {
                 let note = self.record(&plan);
                 self.finish(&plan, note, rex);
             }
-            Err(send::SendError::Paste(e)) => self.status = Some(format!("Send failed, draft kept: {e:#}")),
+            Err(send::SendError::Paste(e)) => {
+                self.drop_queued_input = true;
+                self.status = Some(format!("Send failed, draft kept: {e:#}"));
+            }
             Err(send::SendError::Enter(e)) => {
                 // The paste landed, so it counts as sent: keep the record, and
                 // only offer Enter again.
                 let note = self.record(&plan);
                 self.status = Some(match note {
-                    None => format!("Pasted, but Enter failed: {e}. Enter retries Enter only, Esc gives up"),
+                    None => format!("Pasted, but Enter failed: {e:#}. Enter retries Enter only, Esc gives up"),
                     Some(h) => {
-                        format!("Pasted, but Enter failed: {e}; history not saved: {h}. Enter retries, Esc gives up")
+                        format!("Pasted, but Enter failed: {e:#}; history not saved: {h}. Enter retries, Esc gives up")
                     }
                 });
+                self.drop_queued_input = true;
+                self.confirming = Some(self.target.clone());
                 self.mode = Mode::EnterRetry(plan);
             }
         }
@@ -574,7 +602,7 @@ impl App {
 
     /// Append to the composer's history when policy allows; returns a write error.
     fn record(&mut self, plan: &Plan) -> Option<std::io::Error> {
-        if !history::should_record(&plan.text, &self.target.kind, self.cfg.record_history) {
+        if !history::should_record(&plan.text, &self.target.kind, self.bracketed, self.cfg.record_history) {
             return None;
         }
         let err = history::append_own(&self.cfg.paths.own, &plan.text, self.target.cwd.as_deref()).err();
@@ -927,6 +955,44 @@ mod tests {
         assert_eq!(rex.calls(), ["paste:ls", "enter", "focus"]);
         assert!(a.quit);
         assert_eq!(history::read_own(&a.paths().own).len(), 1);
+    }
+
+    #[test]
+    fn enter_retry_is_not_pressed_into_a_different_target() {
+        let (mut a, _d) = app(After::Close);
+        let rex = Mock::new(BASH, true);
+        rex.fail_enter.set(true);
+        type_str(&mut a, &rex, "ls");
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        let other = Mock::new(SLEEP, true);
+        a.on_key(key(KeyCode::Enter, NONE), &other);
+        assert!(other.calls().is_empty(), "{:?}", other.calls());
+        assert!(matches!(a.mode, Mode::EnterRetry(_)));
+        assert!(a.status.as_deref().unwrap().contains("target changed"));
+    }
+
+    #[test]
+    fn failed_sends_drop_the_keys_pressed_while_waiting() {
+        for (paste, enter, dropped) in [(true, false, true), (false, true, true), (false, false, false)] {
+            let (mut a, _d) = app(After::Close);
+            let rex = Mock::new(BASH, true);
+            rex.fail_paste.set(paste);
+            rex.fail_enter.set(enter);
+            type_str(&mut a, &rex, "ls");
+            a.on_key(key(KeyCode::Enter, NONE), &rex);
+            assert_eq!(a.drop_queued_input, dropped, "paste fails: {paste}, enter fails: {enter}");
+        }
+    }
+
+    #[test]
+    fn unsent_text_leaves_out_what_the_target_already_has() {
+        let (mut a, _d) = app(After::Close);
+        let rex = Mock::new(BASH, true);
+        rex.fail_enter.set(true);
+        type_str(&mut a, &rex, "ls");
+        assert_eq!(a.unsent_text(), "ls");
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert_eq!(a.unsent_text(), "", "pasted; only Enter is missing");
     }
 
     #[test]

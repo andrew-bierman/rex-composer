@@ -5,7 +5,7 @@ set -euo pipefail
 
 # mise exports CARGO_TARGET_DIR=<repo>/target. The stub cargo below would write
 # its fake binary there, over the real release build.
-unset CARGO_TARGET_DIR PREFIX REF
+unset CARGO_TARGET_DIR PREFIX REF XDG_CONFIG_HOME
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SCRATCH_BASE="${REX_COMPOSER_TEST_TMP:-$HOME/.cache/rex-composer/tmp}"
@@ -118,7 +118,7 @@ chmod +x "$target_dir/release/rex-composer"
 STUB
 chmod +x "$WORK/cargo-bin/cargo"
 CARGO_LOG="$WORK/cargo.log" PATH="$WORK/cargo-bin:$NO_TOOL_PATH" PREFIX="$WORK/p-cargo" NO_BUILD='' run >/dev/null 2>&1
-grep -q "^build --release --locked -j 3 PWD=.*install-test.*/rex-composer$" "$WORK/cargo.log" || fail "cargo fallback did not run expected build: $(cat "$WORK/cargo.log")"
+grep -q "^build --release --locked -j 3 --target-dir target PWD=.*install-test.*/rex-composer$" "$WORK/cargo.log" || fail "cargo fallback did not run expected build: $(cat "$WORK/cargo.log")"
 [ -x "$WORK/p-cargo/bin/rex-composer" ] || fail "cargo fallback did not install binary into PREFIX/bin"
 
 # Cargo fallback also honors a custom CARGO_TARGET_DIR.
@@ -126,5 +126,12 @@ rm -rf "$PLUG/target"
 CARGO_TARGET_DIR="$WORK/custom-target" CARGO_LOG="$WORK/cargo-custom.log" PATH="$WORK/cargo-bin:$NO_TOOL_PATH" PREFIX="$WORK/p-cargo-custom" NO_BUILD='' run >/dev/null 2>&1
 [ -x "$WORK/p-cargo-custom/bin/rex-composer" ] || fail "cargo fallback did not honor CARGO_TARGET_DIR"
 [ ! -e "$PLUG/target/release/rex-composer" ] || fail "custom CARGO_TARGET_DIR unexpectedly wrote to default target/"
+
+# Relative paths mean the caller's directory, and Rex reads $XDG_CONFIG_HOME/rex.
+OUT5=$(cd "$WORK" && HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/xdg" REX_COMPOSER_DIR=rel-plug PREFIX=rel-pfx \
+  REPO_URL="$SRC" NO_BUILD='' CARGO_LOG="$WORK/cargo-rel.log" PATH="$WORK/cargo-bin:$NO_TOOL_PATH" bash "$ROOT/install.sh" 2>/dev/null)
+[ -x "$WORK/rel-pfx/bin/rex-composer" ] || fail "relative PREFIX not resolved from the caller's directory"
+grep -qF "dofile(\"$WORK/rel-plug/lua/rex_composer.lua\")" <<<"$OUT5" || fail "snippet path is not absolute"
+grep -qF "add this to $WORK/xdg/rex/init.lua" <<<"$OUT5" || fail "XDG_CONFIG_HOME ignored"
 
 echo INSTALL_SH_OK

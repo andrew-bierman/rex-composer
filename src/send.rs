@@ -54,8 +54,19 @@ pub fn sanitize(text: &str) -> (String, usize) {
 /// Normalize line endings and drop trailing blank space. None when empty.
 pub fn normalize(text: &str) -> Option<String> {
     let t = text.replace("\r\n", "\n").replace('\r', "\n");
-    let t = t.trim_end().to_string();
-    (!t.trim().is_empty()).then_some(t)
+    let kept = t.trim_end();
+    // `dir\ ` ends in an escaped space; without the space, the backslash would
+    // escape the Enter instead.
+    let escapes = kept.len() - kept.trim_end_matches('\\').len();
+    let space = if escapes % 2 == 1 && t[kept.len()..].starts_with(' ') { " " } else { "" };
+    (!kept.is_empty()).then(|| format!("{kept}{space}"))
+}
+
+/// Whether a confirmation given for `asked` still covers the target. The
+/// question may have been open for a while: a password meant for `sudo` must
+/// not reach the shell that replaced it.
+pub fn same_target(asked: &TargetInfo, now: &TargetInfo) -> bool {
+    asked.kind == now.kind && asked.name == now.name
 }
 
 pub fn plan(text: &str, target: &TargetInfo, modes: &Modes, mode: ConfirmMode, enter: bool) -> Option<Plan> {
@@ -73,6 +84,9 @@ pub fn plan(text: &str, target: &TargetInfo, modes: &Modes, mode: ConfirmMode, e
         ConfirmMode::Always => Some("confirm each send (--confirm always)".to_string()),
         // Even one line is risky for an unrecognised target: it may be vim,
         // a password prompt or a REPL, and Enter is pressed for the user.
+        ConfirmMode::Auto if !modes.bracketed_paste && !multiline && text.contains('\t') => {
+            Some("target has bracketed paste off: a tab may trigger completion".to_string())
+        }
         ConfirmMode::Auto if !multiline => unsure_target(),
         ConfirmMode::Auto if !modes.bracketed_paste => {
             Some("target has bracketed paste off: every newline will run as Enter".to_string())
@@ -115,6 +129,21 @@ mod tests {
     }
     fn modes(bp: bool) -> Modes {
         Modes { bracketed_paste: bp }
+    }
+
+    #[test]
+    fn normalize_keeps_an_escaped_trailing_space() {
+        assert_eq!(normalize("ls dir\\ "), Some("ls dir\\ ".into()));
+        assert_eq!(normalize("ls dir\\  \n"), Some("ls dir\\ ".into()));
+        assert_eq!(normalize("ls dir\\\\ "), Some("ls dir\\\\".into()));
+        assert_eq!(normalize("ls dir\\\n"), Some("ls dir\\".into()));
+    }
+
+    #[test]
+    fn a_tab_is_only_safe_inside_a_bracketed_paste() {
+        let ask = |bp| plan("echo on\tly", &t(Kind::Shell), &modes(bp), ConfirmMode::Auto, true).unwrap().confirm;
+        assert!(ask(false).unwrap().contains("tab"));
+        assert_eq!(ask(true), None);
     }
 
     #[test]

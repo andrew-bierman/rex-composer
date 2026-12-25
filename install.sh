@@ -5,7 +5,8 @@
 #   REF=v0.1.0 bash install.sh       # a specific tag/branch/commit
 #   NO_BUILD=1 bash install.sh       # skip `mise install && mise run install`
 # Env: REPO_URL (GitHub repo), REF, REX_COMPOSER_DIR (default ~/.local/share/rex-plugins/rex-composer),
-#      PREFIX (binary goes to $PREFIX/bin, default ~/.local), NO_BUILD, REX_CONFIG_DIR (default ~/.config/rex).
+#      PREFIX (binary goes to $PREFIX/bin, default ~/.local), NO_BUILD, REX_CONFIG_DIR (default
+#      $XDG_CONFIG_HOME/rex, else ~/.config/rex).
 set -euo pipefail
 
 main() {
@@ -26,8 +27,11 @@ USAGE
 
   REPO_URL="${REPO_URL:-https://github.com/andrew-bierman/rex-composer}"
   PLUGIN_DIR="${REX_COMPOSER_DIR:-$HOME/.local/share/rex-plugins/rex-composer}"
-  CONFIG_DIR="${REX_CONFIG_DIR:-$HOME/.config/rex}"
+  CONFIG_DIR="${REX_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/rex}"
   PREFIX="${PREFIX:-$HOME/.local}"
+  # The build runs in PLUGIN_DIR and Rex reads the snippet from anywhere.
+  case "$PLUGIN_DIR" in /*) ;; *) PLUGIN_DIR="$PWD/$PLUGIN_DIR" ;; esac
+  case "$PREFIX" in /*) ;; *) PREFIX="$PWD/$PREFIX" ;; esac
 
   command -v git >/dev/null || { echo "git is required" >&2; exit 1; }
 
@@ -59,14 +63,14 @@ USAGE
     echo "==> mise not found on PATH; building the sidecar with cargo (PREFIX=$PREFIX)"
     (
       cd "$PLUGIN_DIR" &&
-      cargo build --release --locked -j 3 &&
+      cargo build --release --locked -j 3 --target-dir "${CARGO_TARGET_DIR:-target}" &&
       mkdir -p "$PREFIX/bin" &&
       install -m 755 "${CARGO_TARGET_DIR:-target}/release/rex-composer" "$PREFIX/bin/rex-composer"
     ) </dev/null
   else
     echo "==> neither mise nor cargo found on PATH; install mise (https://mise.jdx.dev) or Rust/cargo, then build the sidecar:"
     echo "    cd $PLUGIN_DIR && mise trust && mise install && mise run install"
-    echo "    # or: cd $PLUGIN_DIR && cargo build --release --locked -j 3 && mkdir -p \"$PREFIX/bin\" && install -m 755 \"\${CARGO_TARGET_DIR:-target}/release/rex-composer\" \"$PREFIX/bin/rex-composer\""
+    echo "    # or: cd $PLUGIN_DIR && cargo build --release --locked -j 3 --target-dir \"\${CARGO_TARGET_DIR:-target}\" && mkdir -p \"$PREFIX/bin\" && install -m 755 \"\${CARGO_TARGET_DIR:-target}/release/rex-composer\" \"$PREFIX/bin/rex-composer\""
   fi
 
   if [ "$PREFIX" != "$HOME/.local" ]; then

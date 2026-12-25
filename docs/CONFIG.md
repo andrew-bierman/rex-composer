@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `action` | `"composer_open"` | Action name (lowercase letters, digits, underscores). |
 | `key` | none | Key to bind to the action with `rex.bind`. |
-| `bin` | `~/.local/bin/rex-composer` | Sidecar binary. A bare name such as `rex-composer` is looked up in the Rex server's `PATH`. A name ending in `-pixel` applies to the pixel renderer only, any other name to the TUI only. |
+| `bin` | found by name | Sidecar binary. When unset, the copy built with the plugin (Amber), then `rex-composer` in the Rex server's `PATH`, then the usual install directories such as `~/.local/bin`. A bare name is looked up the same way, starting at `PATH`. A name ending in `-pixel` applies to the pixel renderer only, any other name to the TUI only. |
 | `ratio` | `0.75` | Share of the space the original pane keeps. |
 | `after` | `"close"` | `"close"`: refocus the origin and exit. `"stay"`: clear and wait for the next command. |
 | `confirm` | `"auto"` | `"auto"`, `"always"` or `"never"`. See How it works. |
@@ -20,6 +20,13 @@
 | `no_history` | `false` | `true`: never write the composer's own history. |
 | `mouse` | `true` | `false`: leave mouse capture off, so the terminal's own selection works without `Shift`. |
 | `editor` | `"auto"` | `"auto"` (`edit`/`msedit` -> `micro` -> `fresh` -> `$VISUAL`/`$EDITOR`, else built-in), `"builtin"`, or an explicit editor command/path. |
+| `renderer` | `"tui"` | `"tui"`, `"pixel"` (needs `rex-composer-pixel`), or `"auto"`: pixel if installed, else TUI. The pixel renderer ignores `editor`, `mouse` and `ledger_dir`. |
+| `placement` | `"auto"` | `"split"`, `"panel"` (a floating layer over the target's window), or `"auto"`: a panel for pixel, a split for the TUI. |
+| `panel_bounds` | `{ 0.12, 0.56, 0.76, 0.36 }` | Panel `{ x, y, width, height }` as fractions of the window. |
+| `transparent` | `true` | Transparent pixel window. |
+| `theme` | none | Pixel theme preset. |
+
+A wrong type or value fails `rex config check`. An unknown option name is ignored, with a warning in the Rex server log.
 
 ## How it works
 
@@ -35,7 +42,7 @@ A send does this:
 
 If the paste fails, the draft is kept and an error shows. If the paste lands but Enter fails, the text counts as sent and the composer offers Enter only. It never pastes the same text twice.
 
-If the target changes while a confirmation is open, `y` sends nothing and keeps the draft. With an external editor, a draft that was not sent stays in `~/.cache/rex-composer/drafts` and the message names the file. A `rex` call that gets no answer in 10 seconds counts as failed; the message says it may still have taken effect.
+If the target changes while a confirmation is open, `y` sends nothing and keeps the draft. A draft that was not sent stays in `~/.cache/rex-composer/drafts` (plaintext, mode `0600`) when an external editor crashed or its send was refused, and when the composer pane was closed or its process ended with text in the built-in editor. Discarding with `Esc` leaves no file, and neither does an external editor that exits with an error code, such as `:cq`. A `rex` call that gets no answer in 10 seconds counts as failed; the message says it may still have taken effect.
 
 With `confirm = "auto"` the composer asks before sending when the risk is real:
 
@@ -45,7 +52,7 @@ With `confirm = "auto"` the composer asks before sending when the risk is real:
 | Multi-line to claude, codex, gemini or opencode, bracketed paste on | Send. |
 | Single line to a shell prompt or known agent | Send. |
 | Other foreground program, or unknown (even one line) | Ask. It may be vim, a password prompt or a REPL. |
-| Multi-line to any target with bracketed paste off | Ask. Each newline would run as Enter. |
+| Multi-line, or text with a tab, to any target with bracketed paste off | Ask. Each newline would run as Enter, and a tab may trigger completion. |
 
 Agent detection is exact: the foreground executable name (or argv0) is an agent name, or `node`, `bun` or `deno` runs a script named for the agent or installed in an agent's npm package. A shell running a script, and lookalikes such as `claude-deploy.sh`, count as "running" and ask.
 
@@ -56,7 +63,7 @@ Agent detection is exact: the foreground executable name (or argv0) is an agent 
 Sends are saved in **plaintext** in `history.jsonl`, like a shell history file.
 
 - The file is created `0600` and its directory `0700`. An older, looser file is tightened on the next write.
-- A send is recorded only when the target is a shell or a known agent. Text typed at a password or token prompt is not saved.
+- A send is recorded only when the target is a shell with bracketed paste on, or a known agent. Plain `sh` and the bash 3.2 that ships with macOS never turn it on, so sends to them are not recorded: Rex cannot tell such a prompt from a script asking for a password. Text typed at a password or token prompt is not saved.
 - Text that starts with a space is not saved, like bash `HISTCONTROL=ignorespace`.
 - `no_history = true` turns recording off.
 

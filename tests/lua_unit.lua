@@ -190,6 +190,16 @@ local registered_actions = {}
 local split_calls = {}
 local layer_calls = {}
 local binds = {}
+local logs = {}
+-- Every block the action tests aim at is in window:target; window:active has none.
+local session_view = { windows = {
+  { window_id = "window:active", layers = { { blocks = { { block_id = "block:elsewhere" } } } } },
+  { window_id = "window:target", layers = { { blocks = {} } } },
+} }
+for _, id in ipairs({ "b", "t2", "t4", "t6", "t7" }) do
+  local blocks = session_view.windows[2].layers[1].blocks
+  blocks[#blocks + 1] = { block_id = "block:" .. id }
+end
 local exec_handler = function() return { ok = true } end
 local process_reply = { foreground = { name = "zsh", argv0 = "zsh" } }
 
@@ -209,7 +219,9 @@ _G.rex = {
   layout = {
     block = function(spec) return spec end,
   },
+  log = function(level, message) logs[#logs + 1] = level .. " " .. message end,
   session = {
+    view = function() return session_view end,
     new_split = function(spec)
       split_calls[#split_calls + 1] = spec
       return { ok = true }, nil
@@ -244,6 +256,17 @@ assert_throws(function() M.setup({ agents = { 1 } }) end, "agents must be a list
 for _, delay in ipairs({ -1, 1.5, "80" }) do
   assert_throws(function() M.setup({ enter_delay_ms = delay }) end, "enter_delay_ms", "invalid enter_delay_ms")
 end
+
+assert_throws(function() M.setup({ panel_bounds = { 0.5, 0.5, 0.8, 0.8 } }) end, "fit in the window", "panel outside window")
+assert_throws(function() M.setup({ ratio = 2 }) end, "ratio must be", "setup ratio")
+assert_throws(function() M.setup({ after = "cloze" }) end, "invalid after", "setup after")
+assert_throws(function() M.setup({ ledger_dir = 5 }) end, "ledger_dir must be a string", "setup ledger_dir")
+for _, name in ipairs({ "enter", "mouse", "no_history" }) do
+  assert_throws(function() M.setup({ [name] = "false" }) end, name .. " must be a boolean", "quoted " .. name)
+end
+assert_eq(#logs, 0, "valid options log nothing")
+M.setup({ no_histroy = true })
+assert_list_eq(logs, { "warn rex-composer: ignoring unknown option no_histroy" }, "unknown option")
 
 M.setup({ key = "ctrl+alt+e" })
 assert_list_eq(binds, { "ctrl+alt+e composer_open" }, "key option binds the action")
@@ -300,6 +323,7 @@ do
   assert_eq(#layer_calls, 1, "pixel auto layer count")
   assert_eq(#split_calls, 0, "pixel auto split count")
   assert_eq(layer_calls[1].session_id, "session:s2", "pixel layer session_id")
+  assert_eq(layer_calls[1].window_id, "window:target", "panel opens over the target, not the active window")
   assert_eq(layer_calls[1].focus, true, "pixel layer focus")
   assert_list_eq(layer_calls[1].bounds, { 0.12, 0.56, 0.76, 0.36 }, "default panel_bounds")
   assert_eq(layer_calls[1].layout.options.command[1], "/opt/bin/rex-composer-pixel", "pixel bin")
@@ -327,9 +351,7 @@ end
 do
   split_calls = {}
   layer_calls = {}
-  exec_handler = function(cmd)
-    return { ok = true }
-  end
+  exec_handler = function() return { ok = true } end
   M.setup({ renderer = "auto", bin = "/custom/rex-composer-pixel" })
   registered_actions.composer_open.run({ block_id = "block:t4", session_id = "session:s4" }, {})
   assert_eq(#layer_calls, 1, "auto -pixel layer count")
@@ -375,7 +397,25 @@ do
   assert_throws(function()
     registered_actions.composer_open.run({ block_id = "block:t5", session_id = "session:s5" }, {})
   end, "already a composer", "guard rejects rex-composer-pixel")
+  -- A program that only lives in a rex-composer directory is a normal target.
+  process_reply = { foreground = { name = "mytool", argv0 = "/src/rex-composer/bin/mytool" } }
+  M.setup({ renderer = "tui" })
+  registered_actions.composer_open.run({ block_id = "block:t5", session_id = "session:s5" }, {})
   process_reply = { foreground = { name = "zsh", argv0 = "zsh" } }
+end
+
+-- Amber passes only the checkout; the copy it built beats an older one on PATH.
+do
+  local saved_open = io.open
+  io.open = function(path, mode)
+    if path == "/custom/.amber/bin/rex-composer" then return { close = function() end } end
+    return saved_open(path, mode)
+  end
+  split_calls = {}
+  M.setup({}, { name = "rex-composer", dir = "/custom/andrew-bierman/rex-composer" })
+  registered_actions.composer_open.run({ block_id = "block:t5", session_id = "session:s5" }, {})
+  io.open = saved_open
+  assert_eq(split_calls[1].layout.options.command[1], "/custom/.amber/bin/rex-composer", "Amber-built binary")
 end
 
 -- init.lua loads lua/rex_composer.lua via REX_COMPOSER_DIR when debug.getinfo has no directory and ./lua/rex_composer.lua is absent

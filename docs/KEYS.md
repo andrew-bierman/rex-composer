@@ -2,7 +2,7 @@
 
 ## Action
 
-The Rex action is `composer_open`. It takes three optional arguments: `ratio` (the share of the space the original pane keeps, for example `ratio=0.6`), `after` (`close` or `stay`), and `editor` (`"auto"`, `"builtin"`, `"edit"`, `"msedit"`, `"micro"`, `"fresh"`, or a custom command). Example: `rex do composer_open after=stay editor=micro`.
+The Rex action is `composer_open`. It takes six optional arguments: `ratio` (the share of the space the original pane keeps, for example `ratio=0.6`), `after` (`close` or `stay`), and `editor` (`"auto"`, `"builtin"`, `"edit"`, `"msedit"`, `"micro"`, `"fresh"`, or a custom command), plus `renderer`, `placement` and `theme` (see [CONFIG.md](CONFIG.md)). Example: `rex do composer_open after=stay editor=micro`.
 
 ## Keys
 

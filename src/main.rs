@@ -26,7 +26,7 @@ use rex::{Rex, RexCli};
 use send::ConfirmMode;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use target::TargetInfo;
@@ -239,8 +239,60 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         restore_extras();
-        ratatui::restore();
+        // Not `restore()`: it panics when stderr is gone along with the terminal.
+        let _ = ratatui::try_restore();
     }
+}
+
+/// Holds the unsent draft and writes it to the drafts directory when dropped,
+/// so a closed pane, an error or a panic does not lose it. Sending or discarding
+/// clears it.
+struct Rescue(Arc<Mutex<String>>);
+
+impl Rescue {
+    fn set(&self, text: String) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = text;
+    }
+
+    fn save(&self, dir: &std::path::Path) -> Option<PathBuf> {
+        let text = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        if text.trim().is_empty() {
+            return None;
+        }
+        let draft = editor::DraftFile::create_in(dir).ok()?;
+        std::fs::write(draft.path(), text).ok()?;
+        Some(draft.keep())
+    }
+}
+
+impl Drop for Rescue {
+    fn drop(&mut self) {
+        self.save(&editor::drafts_dir());
+    }
+}
+
+/// How long the event loop has to notice a signal before the process ends anyway.
+const STOP_GRACE: Duration = Duration::from_secs(1);
+
+/// SIGTERM and SIGHUP (pane closed, process killed) set `stop`, so the loop ends
+/// normally. It may not get there: crossterm's `poll` never returns once the
+/// terminal is gone, which would leave a busy process behind.
+fn stop_on_signals(stop: Arc<AtomicBool>, draft: Arc<Mutex<String>>) {
+    use signal_hook::consts::{SIGHUP, SIGTERM};
+    let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP]) else { return };
+    std::thread::spawn(move || {
+        let Some(signal) = signals.forever().next() else { return };
+        stop.store(true, Ordering::Relaxed);
+        std::thread::sleep(STOP_GRACE);
+        drop(Rescue(draft));
+        // On its own thread: the stuck loop may hold stdout.
+        std::thread::spawn(|| {
+            restore_extras();
+            let _ = ratatui::try_restore();
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        std::process::exit(128 + signal);
+    });
 }
 
 fn run(
@@ -250,12 +302,9 @@ fn run(
     poller: &JoinHandle<()>,
     mouse: bool,
 ) -> Result<()> {
-    // SIGTERM and SIGHUP (pane closed, process killed) end the loop normally so
-    // the guard can restore the terminal. SIGKILL cannot be handled.
     let stop = Arc::new(AtomicBool::new(false));
-    for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGHUP] {
-        let _ = signal_hook::flag::register(sig, stop.clone());
-    }
+    let rescue = Rescue(Arc::default());
+    stop_on_signals(stop.clone(), rescue.0.clone());
     let (_guard, mut terminal) = TerminalGuard::enter();
     execute!(std::io::stdout(), EnableBracketedPaste)?;
     if mouse {
@@ -270,6 +319,7 @@ fn run(
     }
     let mut poller_reported = false;
     while !app.quit && !stop.load(Ordering::Relaxed) {
+        rescue.set(app.unsent_text());
         terminal.draw(|f| ui::draw(f, app))?;
         if event::poll(Duration::from_millis(150))? {
             match event::read()? {
@@ -277,6 +327,11 @@ fn run(
                 Event::Paste(s) => app.on_paste(&s),
                 Event::Mouse(m) => app.on_mouse(m),
                 _ => {}
+            }
+            if std::mem::take(&mut app.drop_queued_input) {
+                while event::poll(Duration::ZERO)? {
+                    event::read()?;
+                }
             }
         }
         while let Ok(update) = rx.try_recv() {
@@ -288,6 +343,7 @@ fn run(
             app.status = Some("Target refresh stopped; the header may be stale".into());
         }
     }
+    rescue.set(app.unsent_text());
     Ok(())
 }
 
@@ -379,6 +435,17 @@ mod tests {
         let data = dir.path().join("data");
         let _g = ActiveGuard::register(&data.join("active"), "block:1").unwrap();
         assert_eq!(std::fs::metadata(&data).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn rescue_saves_an_unsent_draft_once_and_skips_a_blank_one() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let rescue = Rescue(Arc::default());
+        assert_eq!(rescue.save(dir.path()), None);
+        rescue.set("keep me".into());
+        let path = rescue.save(dir.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "keep me");
+        assert_eq!(rescue.save(dir.path()), None);
     }
 
     #[test]

@@ -1,4 +1,11 @@
-"""Run a smoke fixture against a fresh local Rex server (Python 3.9+)."""
+"""Run a smoke fixture against a fresh local Rex server (Python 3.9+).
+
+    isolated-rex.py [--config INIT_LUA] COMMAND [ARG...]
+
+The server loads an empty configuration unless --config names a file. A config
+finds its sidecar through REX_COMPOSER_BIN, which points at bin/rex-composer in
+the sandbox: the fixture puts one there before it opens a composer.
+"""
 
 import json
 import os
@@ -27,16 +34,18 @@ def interrupted(signum, _frame):
     raise SystemExit(128 + signum)
 
 
-def run(root, binary, fixture):
+def run(root, binary, fixture, config=None):
     socket_path = root / "rex.sock"
     endpoint = f"unix://{quote_from_bytes(os.fsencode(socket_path), safe='/')}"
-    config = root / "init.lua"
-    config.write_text("-- Empty smoke configuration.\n")
+    if config is None:
+        config = root / "init.lua"
+        config.write_text("-- Empty smoke configuration.\n")
     (root / "bin").mkdir()
     env = {
         "HOME": str(root),
         "REX_TEST_SOCKET": str(socket_path),
         "REX_SERVER": endpoint,
+        "REX_COMPOSER_BIN": str(root / "bin/rex-composer"),
         "PATH": f"{root}/bin:{os.environ.get('PATH', os.defpath)}",
         "SHELL": "/bin/sh",
         "TMPDIR": str(root),
@@ -121,6 +130,9 @@ def run(root, binary, fixture):
 if __name__ == "__main__":
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, interrupted)
+    fixture, config = sys.argv[1:], None
+    if fixture[:1] == ["--config"]:
+        config, fixture = Path(fixture[1]).resolve(strict=True), fixture[2:]
     rex = shutil.which("rex")
     if rex is None:
         raise SystemExit("Rex is required on PATH (verified on Linux with Rex 1.0.1 / API 31)")
@@ -149,4 +161,4 @@ if __name__ == "__main__":
                 f"Rex smoke socket path is {length} bytes (limit {limit}): {socket_path}\n"
                 "Set TMPDIR to a shorter existing SSD-backed directory."
             )
-        raise SystemExit(run(root, os.path.abspath(rex), sys.argv[1:]))
+        raise SystemExit(run(root, os.path.abspath(rex), fixture, config))

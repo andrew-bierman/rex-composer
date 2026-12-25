@@ -6,6 +6,7 @@ use crate::proc;
 use base64::Engine;
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::Duration;
 
 pub trait Clipboard {
@@ -30,6 +31,8 @@ const WRITERS: &[&[&str]] = &[&["pbcopy"], &["wl-copy"], &["xclip", "-selection"
 const READERS: &[&[&str]] =
     &[&["pbpaste"], &["wl-paste", "-n"], &["xclip", "-selection", "clipboard", "-o"], &["xsel", "-ob"]];
 
+/// How long a copy may hold up the UI. A helper that needs longer keeps running.
+const WRITE_WAIT: Duration = Duration::from_millis(500);
 const READ_LIMIT: Duration = Duration::from_secs(2);
 
 /// The OSC 52 sequence that sets the clipboard, with an ST terminator.
@@ -42,22 +45,14 @@ impl Clipboard for SystemClipboard {
         let mut out = std::io::stdout();
         let _ = out.write_all(osc52(text).as_bytes());
         let _ = out.flush();
-        for argv in WRITERS {
-            let spawned = Command::new(argv[0])
-                .args(&argv[1..])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-            // A missing helper fails to spawn; try the next one. Stop at the first that works.
-            let Ok(mut child) = spawned else { continue };
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            if child.wait().is_ok_and(|s| s.success()) {
-                break;
-            }
-        }
+        let text = text.to_owned();
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            copy_with_helper(&text);
+            let _ = done.send(());
+        });
+        // Usually done in milliseconds. Waiting keeps a quick exit from cutting the copy short.
+        let _ = finished.recv_timeout(WRITE_WAIT);
     }
 
     fn read(&self) -> Option<String> {
@@ -68,6 +63,25 @@ impl Clipboard for SystemClipboard {
             let out = proc::run(cmd, None, READ_LIMIT).ok().filter(|o| o.status.success())?;
             String::from_utf8(out.stdout).ok()
         })
+    }
+}
+
+fn copy_with_helper(text: &str) {
+    for argv in WRITERS {
+        let spawned = Command::new(argv[0])
+            .args(&argv[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        // A missing helper fails to spawn; try the next one. Stop at the first that works.
+        let Ok(mut child) = spawned else { continue };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        if child.wait().is_ok_and(|s| s.success()) {
+            break;
+        }
     }
 }
 

@@ -15,3 +15,5 @@ On macOS the system `/bin/bash` is 3.2, which has no bracketed paste, so section
 In earlier macOS verification with Rex preview.25 (API 24), the mode-off fixture observed zero bytes on cancellation and exactly one confirmed paste without a trailing Enter.
 
 `scripts/smoke.sh` starts a fresh local Rex server with a private Unix socket, temporary home, explicit config, and restore disabled. It drives the real sidecar in fake terminal panes, checks the status screens and recorded bytes, and verifies session and server cleanup.
+
+`tests/workflow-e2e.py` has that server load the repo's own `init.lua` and checks which pane a composer writes to when the focus is on another pane, window or session. `scripts/e2e` runs every real-Rex test, as CI does on each pull request; it builds a debug sidecar first. `mise run lint-lua` runs luacheck, which CI requires.
