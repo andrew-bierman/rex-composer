@@ -41,3 +41,7 @@ Check the reported Rex and API versions, smoke totals, and the empty session lis
 ## Decide go-live
 
 Andrew Bierman owns the decision. Use the published candidate's latest-head results, required merges, and source-install proof. Resolve the hosted verification, attached-client, and agent-delivery gates against the intended launch support before naming a supported release revision. Verify the merged contents on `origin/main`, including the merge SHA after a squash, and rerun affected proof if the candidate changed. The person installing the checked revision applies the README's Lua setup to their own Rex configuration. [Roadmap and gate owners](ROADMAP.md)
+
+## Publish
+
+Bump the version in `Cargo.toml` and `Cargo.lock` in a PR and complete the checks on this page before merging it. Merging publishes: the [release workflow](../.github/workflows/release.yml) reruns CI on the merged commit, then creates the `v<version>` tag and a GitHub release with generated notes. A version containing a hyphen becomes a prerelease. Pushes that leave the version alone release nothing. If a run fails, rerun it or merge a fix; the next push to `main` retries while the tag is missing. Pushing a matching `v*` tag by hand also publishes, after the same CI.
