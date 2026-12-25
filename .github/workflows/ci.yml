@@ -32,14 +32,15 @@ jobs:
       - name: Formatting
         run: cargo fmt --check
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests
         id: unit
         run: cargo test --locked
-      - name: Lua plugin tests
+      - name: Lua lint and plugin tests
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq luajit
+          sudo apt-get install -yq luajit lua-check
+          luacheck lua init.lua tests
           luajit tests/lua_unit.lua
       - name: Installer test
         run: bash scripts/install-test.sh

@@ -1402,6 +1402,7 @@ dependencies = [
  "ratatui-textarea",
  "serde",
  "serde_json",
+ "shlex",
  "signal-hook",
  "tempfile",
  "unicode-width",

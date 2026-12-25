@@ -172,10 +172,13 @@ fn resolve_command_in(cmd_spec: &str, env: &SearchEnv<'_>, automatic: bool) -> O
         }
     }
 
-    let mut parts = trimmed.split_whitespace();
+    // Quotes work as in a shell, which is how git and others read $EDITOR.
+    let words =
+        shlex::split(trimmed).unwrap_or_else(|| trimmed.split_whitespace().map(str::to_owned).collect::<Vec<_>>());
+    let mut parts = words.into_iter();
     let raw_prog = parts.next()?;
-    let extra_args: Vec<String> = parts.map(str::to_owned).collect();
-    let prog = expand_home(raw_prog, env.home);
+    let extra_args: Vec<String> = parts.collect();
+    let prog = expand_home(&raw_prog, env.home);
 
     if has_path_sep(&prog) {
         let p = PathBuf::from(&prog);
@@ -283,7 +286,7 @@ impl DraftFile {
     }
 
     /// Leave the file on disk: it holds the only copy of unsent text.
-    fn keep(mut self) -> PathBuf {
+    pub fn keep(mut self) -> PathBuf {
         self.keep = true;
         self.path.clone()
     }
@@ -320,21 +323,27 @@ where
     let Some(plan) = send::plan(raw, &target_info, &modes, cfg.confirm, cfg.enter) else {
         return Ok(ExternalOutcome::Empty);
     };
-    if let Some(reason) = &plan.confirm
-        && !confirm_fn(reason)
-    {
-        return Ok(ExternalOutcome::Cancelled);
+    if let Some(reason) = &plan.confirm {
+        if !confirm_fn(reason) {
+            return Ok(ExternalOutcome::Cancelled);
+        }
+        // The answer only covers the target and risk it named.
+        let reply = rex.process().context("probing target process")?;
+        let modes = rex.modes().context("probing target terminal modes")?;
+        let now = target::classify(&reply, &cfg.agents);
+        let same_plan = send::plan(raw, &now, &modes, cfg.confirm, cfg.enter).as_ref() == Some(&plan);
+        anyhow::ensure!(send::same_target(&target_info, &now) && same_plan, "the target changed before you confirmed");
     }
     match send::execute(rex, &plan, cfg.enter_delay) {
         Ok(()) => {
-            if history::should_record(&plan.text, &target_info.kind, cfg.record_history) {
+            if history::should_record(&plan.text, &target_info.kind, modes.bracketed_paste, cfg.record_history) {
                 let _ = history::append_own(&cfg.paths.own, &plan.text, target_info.cwd.as_deref());
             }
             Ok(ExternalOutcome::Delivered(plan.text.lines().count()))
         }
         Err(SendError::Paste(e)) => Err(e).context("pasting draft to target pane"),
         Err(SendError::Enter(e)) => {
-            if history::should_record(&plan.text, &target_info.kind, cfg.record_history) {
+            if history::should_record(&plan.text, &target_info.kind, modes.bracketed_paste, cfg.record_history) {
                 let _ = history::append_own(&cfg.paths.own, &plan.text, target_info.cwd.as_deref());
             }
             Err(e).context(PastedWithoutEnter)
@@ -374,7 +383,11 @@ fn run_external_in(
             .with_context(|| format!("launching editor `{}`", editor.program.display()))?;
         if !status.success() {
             let _ = rex.focus_origin();
-            return Ok(None);
+            // An exit code is the user's cancel (`:cq`). No code means a signal
+            // killed the editor, and the file may hold what they had saved.
+            let crashed = status.code().is_none();
+            let has_text = std::fs::read_to_string(draft.path()).is_ok_and(|t| !t.trim().is_empty());
+            return Ok((crashed && has_text).then(|| draft.keep()));
         }
         let outcome = std::fs::read_to_string(draft.path())
             .context("reading draft file")
@@ -415,7 +428,7 @@ mod tests {
     }
 
     struct MockRex {
-        reply: ProcessReply,
+        reply: RefCell<ProcessReply>,
         modes: Modes,
         pasted: RefCell<Vec<String>>,
         enters: RefCell<usize>,
@@ -426,7 +439,7 @@ mod tests {
     impl MockRex {
         fn shell() -> Self {
             Self {
-                reply: ProcessReply {
+                reply: RefCell::new(ProcessReply {
                     foreground: Some(Proc {
                         name: Some("bash".into()),
                         cwd: Some("/work".into()),
@@ -434,7 +447,7 @@ mod tests {
                     }),
                     child: None,
                     home: None,
-                },
+                }),
                 modes: Modes { bracketed_paste: true },
                 pasted: RefCell::new(vec![]),
                 enters: RefCell::new(0),
@@ -450,7 +463,7 @@ mod tests {
     impl Rex for MockRex {
         fn process(&self) -> Result<ProcessReply> {
             self.check("process")?;
-            Ok(self.reply.clone())
+            Ok(self.reply.borrow().clone())
         }
         fn modes(&self) -> Result<Modes> {
             Ok(self.modes.clone())
@@ -600,8 +613,8 @@ mod tests {
 
         // Non-shell target triggers confirm; declining cancels delivery.
         let mut other_rex = MockRex::shell();
-        other_rex.reply.foreground = Some(Proc { name: Some("python".into()), ..Default::default() });
-        assert_eq!(target::classify(&other_rex.reply, &[]).kind, Kind::Other);
+        other_rex.reply.get_mut().foreground = Some(Proc { name: Some("python".into()), ..Default::default() });
+        assert_eq!(target::classify(&other_rex.reply.borrow(), &[]).kind, Kind::Other);
         assert_eq!(deliver_draft("print(1)", &cfg, &other_rex, |_| false).unwrap(), ExternalOutcome::Cancelled);
         assert!(other_rex.pasted.borrow().is_empty());
 
@@ -613,6 +626,42 @@ mod tests {
         assert!(cfg.paths.own.is_file());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn confirmation_does_not_carry_over_to_a_different_target() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let rex = MockRex::shell();
+        let shell = rex.reply.replace(serde_json::from_str(r#"{"foreground":{"name":"sudo"}}"#).unwrap());
+        let sudo_exits = |_: &str| {
+            rex.reply.replace(shell.clone());
+            true
+        };
+        let err = deliver_draft("hunter2", &test_cfg(dir.path()), &rex, sudo_exits).unwrap_err();
+        assert!(err.to_string().contains("target changed"), "{err}");
+        assert!(rex.pasted.borrow().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_crashed_editor_leaves_the_saved_draft_on_disk() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        // `sh -c SCRIPT DRAFT` passes the draft as $0.
+        let ed = ResolvedEditor {
+            program: "/bin/sh".into(),
+            extra_args: vec!["-c".into(), "echo saved > \"$0\"; kill -9 $$".into()],
+        };
+        let rex = MockRex::shell();
+        let kept = run_external_in(&ed, &test_cfg(dir.path()), &rex, dir.path(), |_| true).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "saved\n");
+        assert!(rex.pasted.borrow().is_empty());
+    }
+
+    #[test]
+    fn editor_arguments_may_be_quoted() {
+        let got = resolve_editor_with("/bin/sh -c 'set tw=72' \"\"", None, None, None, None).unwrap();
+        let EditorChoice::External(ed) = got else { panic!("{got:?}") };
+        assert_eq!(ed.extra_args, ["-c", "set tw=72", ""]);
     }
 
     #[test]
@@ -676,7 +725,7 @@ mod tests {
     #[test]
     fn declined_draft_is_kept_and_delivered_or_pasted_ones_are_not() {
         let mut vim = MockRex::shell();
-        vim.reply.foreground = Some(Proc { name: Some("vim".into()), ..Default::default() });
+        vim.reply.get_mut().foreground = Some(Proc { name: Some("vim".into()), ..Default::default() });
         let (result, left) = edit_and_send("text", &vim, |_| false);
         assert!(result.unwrap().is_some());
         assert_eq!(left, [b"text"]);

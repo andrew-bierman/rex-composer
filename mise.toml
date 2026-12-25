@@ -30,6 +30,10 @@ run = [
   "rex config check init.lua",
 ]
 
+[tasks.lint-lua]
+description = "luacheck on the plugin and its tests (needs luacheck; CI always runs it)"
+run = "luacheck lua init.lua tests"
+
 [tasks.install]
 description = "Install rex-composer into $PREFIX/bin (default ~/.local/bin)"
 depends = ["build"]

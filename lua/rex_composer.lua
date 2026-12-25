@@ -216,6 +216,84 @@ local function validate_panel_bounds(bounds)
   if bounds[3] <= 0 or bounds[4] <= 0 then
     error("composer_open: panel_bounds width and height must be > 0", 0)
   end
+  -- Rex refuses a layer that leaves the window; the slack absorbs rounding.
+  if bounds[1] + bounds[3] > 1 + 1e-9 or bounds[2] + bounds[4] > 1 + 1e-9 then
+    error("composer_open: panel_bounds must fit in the window (x + w and y + h at most 1)", 0)
+  end
+end
+
+local function validate_after(after)
+  if after ~= "close" and after ~= "stay" then
+    error("composer_open: invalid after=" .. tostring(after) .. " (expected 'close' or 'stay')", 0)
+  end
+end
+
+local function validate_ratio(ratio)
+  if type(ratio) ~= "number" or not (ratio > 0 and ratio < 1) then
+    error("composer_open: ratio must be between 0 and 1, got " .. tostring(ratio), 0)
+  end
+end
+
+-- "false" is a true value in Lua, so a quoted boolean would do the opposite of
+-- what it says.
+local function validate_types(o)
+  for _, name in ipairs({ "transparent", "enter", "mouse", "no_history" }) do
+    if type(o[name]) ~= "boolean" then
+      error("composer_open: " .. name .. " must be a boolean, got " .. type(o[name]), 0)
+    end
+  end
+  for _, name in ipairs({ "bin", "theme", "key", "ledger_dir", "history_file" }) do
+    if o[name] ~= nil and type(o[name]) ~= "string" then
+      error("composer_open: " .. name .. " must be a string, got " .. type(o[name]), 0)
+    end
+  end
+  if type(o.editor) ~= "string" or o.editor == "" then
+    error("composer_open: editor must be a non-empty string", 0)
+  end
+end
+
+local KNOWN = { bin = true, theme = true, key = true, ledger_dir = true, history_file = true }
+for name in pairs(defaults) do KNOWN[name] = true end
+
+-- A warning, not an error: an error here would stop the rest of init.lua.
+local function warn_unknown(opts)
+  for name in pairs(opts) do
+    if not KNOWN[name] and rex.log then
+      rex.log("warn", "rex-composer: ignoring unknown option " .. tostring(name))
+    end
+  end
+end
+
+-- Whether a process name or path is a composer. The whole file name must match,
+-- so a tool that only lives in a rex-composer directory does not. Linux cuts
+-- process names to 15 bytes, hence "rex-composer-pi".
+local function is_composer_name(path)
+  local name = path:match("([^/]*)$"):gsub("^%-", ""):gsub("%.exe$", "")
+  return name == "rex-composer" or name == "rex-composer-pi" or name == "rex-composer-pixel"
+end
+
+-- The window that shows a block. A layer goes to the active window unless told
+-- otherwise, and that need not be the one with the target in it.
+local function window_of(session_id, block_id)
+  local view, err = rex.session.view{ session_id = session_id }
+  if not view then error(err or "rex-composer: cannot read the session", 0) end
+  for _, window in ipairs(view.windows or {}) do
+    for _, layer in ipairs(window.layers or {}) do
+      for _, block in ipairs(layer.blocks or {}) do
+        if block.block_id == block_id then return window.window_id end
+      end
+    end
+  end
+  error("composer_open: the target pane is not in a window", 0)
+end
+
+-- Where the plugin manager put binaries it built. Amber passes only the
+-- checkout, <root>/<owner>/<repo>, and builds into <root>/.amber.
+local function plugin_prefix(plugin)
+  if type(plugin) ~= "table" then return nil end
+  if plugin.prefix then return plugin.prefix end
+  local root = type(plugin.dir) == "string" and plugin.dir:match("^(.*)/[^/]+/[^/]+/?$")
+  return root and root .. "/.amber" or plugin.plugin_dir
 end
 
 local function validate_send_options(o)
@@ -241,7 +319,12 @@ end
 local function binary_for(renderer, raw_bin, prefix)
   local is_pixel = raw_bin ~= nil and raw_bin:match("%-pixel$") ~= nil
   local name = renderer == "pixel" and "rex-composer-pixel" or "rex-composer"
-  if raw_bin and is_pixel == (renderer == "pixel") then name = raw_bin end
+  if raw_bin and is_pixel == (renderer == "pixel") then
+    name = raw_bin
+  elseif prefix and default_exists(prefix .. "/bin/" .. name) then
+    -- Built with this plugin, so it beats an older copy on PATH.
+    return prefix .. "/bin/" .. name
+  end
   return M.resolve_binary(name, { prefix = prefix })
 end
 
@@ -253,7 +336,7 @@ function M.resolve_placement(o, use_pixel)
   return "split"
 end
 
-function M.setup(opts, ctx)
+function M.setup(opts, plugin)
   local o = {}
   for k, v in pairs(defaults) do o[k] = v end
   for k, v in pairs(opts or {}) do o[k] = v end
@@ -261,13 +344,11 @@ function M.setup(opts, ctx)
   validate_placement(o.placement)
   validate_panel_bounds(o.panel_bounds)
   validate_send_options(o)
-  if type(o.transparent) ~= "boolean" then
-    error("composer_open: transparent must be a boolean, got " .. type(o.transparent), 0)
-  end
-  if o.theme ~= nil and type(o.theme) ~= "string" then
-    error("composer_open: theme must be a string, got " .. type(o.theme), 0)
-  end
-  local prefix = type(ctx) == "table" and (ctx.prefix or ctx.plugin_dir) or nil
+  validate_types(o)
+  validate_after(o.after)
+  validate_ratio(o.ratio)
+  warn_unknown(opts or {})
+  local prefix = plugin_prefix(plugin)
   local raw_bin = (type(o.bin) == "string" and o.bin ~= "") and o.bin or nil
   o.bin = M.resolve_binary(raw_bin or "rex-composer", { prefix = prefix })
 
@@ -285,15 +366,15 @@ function M.setup(opts, ctx)
         error("composer needs a pane to write to; run it from a pane", 0)
       end
       -- Running the action inside a composer would aim the new composer at the
-      -- old one. Ask the focused block what runs in it; if the call fails, the
-      -- sidecar makes the same check itself and refuses.
-      -- rex.block.call: reference/lua.md. UNTESTED against a live server beyond
-      -- `rex do`; it fills in the focused block, which is ctx.block_id for a hotkey.
+      -- old one. Ask the target what runs in it; if the call fails, the sidecar
+      -- makes the same check itself and refuses.
+      -- rex.block.call: reference/lua.md. It fills in ctx.block_id, also when the
+      -- focus is elsewhere (tests/workflow-e2e.py).
       local ok, proc = pcall(rex.block.call, "com.superlogical.terminal", "process", {})
       if ok and type(proc) == "table" then
         for _, p in ipairs({ proc.foreground or {}, proc.child or {} }) do
           for _, f in ipairs({ p.name or "", p.argv0 or "" }) do
-            if f:match("rex%-composer") then
+            if is_composer_name(f) then
               error("this pane is already a composer; run the action from the pane you want to type into", 0)
             end
           end
@@ -306,13 +387,9 @@ function M.setup(opts, ctx)
       local run_opts = {}
       for k, v in pairs(o) do run_opts[k] = v end
       run_opts.after = args.after or o.after
-      if run_opts.after ~= "close" and run_opts.after ~= "stay" then
-        error("composer_open: invalid after=" .. tostring(run_opts.after) .. " (expected 'close' or 'stay')", 0)
-      end
+      validate_after(run_opts.after)
       local ratio = args.ratio or o.ratio
-      if type(ratio) ~= "number" or ratio <= 0 or ratio >= 1 then
-        error("composer_open: ratio must be between 0 and 1, got " .. tostring(ratio), 0)
-      end
+      validate_ratio(ratio)
       run_opts.editor = args.editor or o.editor
       if type(run_opts.editor) ~= "string" or run_opts.editor == "" then
         error("composer_open: editor must be a non-empty string", 0)
@@ -377,6 +454,7 @@ function M.setup(opts, ctx)
       if M.resolve_placement(run_opts, use_pixel) == "panel" then
         result, err = rex.session.new_layer{
           session_id = ctx.session_id,
+          window_id = window_of(ctx.session_id, ctx.block_id),
           bounds = run_opts.panel_bounds,
           focus = true,
           layout = block_layout,

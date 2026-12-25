@@ -1,6 +1,6 @@
 # Limitations and what is untested
 
-All unit tests use a fake `rex` and fake pane output. Only `scripts/smoke.sh` talks to a real Rex server, and only in a throwaway session with no client attached.
+All unit tests use a fake `rex` and fake pane output. The end-to-end tests (`scripts/e2e`) talk to a real Rex server, but only a throwaway one with no client attached.
 
 ## Untested
 
@@ -20,6 +20,7 @@ All unit tests use a fake `rex` and fake pane output. Only `scripts/smoke.sh` ta
 
 ## Known limits
 
+- A mouse click after a joined emoji (such as a family emoji) puts the cursor a few characters too far left, and clicks do not work past line or column 65,535.
 - **The mouse is captured.** Terminal-native selection needs `Shift` (or `Option` on macOS terminals) held while dragging, or `mouse = false`. See [KEYS.md](KEYS.md).
 - Same session only. The sidecar talks to the server it started on. Remote servers (`-S`) and cross-session targets are not handled.
 - A paste lands after anything already typed at the target's prompt.
