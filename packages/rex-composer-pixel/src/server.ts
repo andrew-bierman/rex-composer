@@ -10,6 +10,7 @@ import {
 import {
   classifyTarget,
   displayCwd,
+  EnterError,
   executeSend,
   planSend,
   type ConfirmMode,
@@ -141,6 +142,10 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
   let history: HistoryEntry[] = historyEnabled ? readHistory(historyFile) : [];
   let status: ComposerState["status"] = "ready";
   let lastError: string | null = null;
+  let sending = false;
+  // Text that reached the target without its Enter. Sending it again presses
+  // Enter only.
+  let awaitingEnter: string | null = null;
 
   const getSnapshot = (): ComposerState => ({
     target: {
@@ -187,6 +192,10 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
   }, keepaliveMs);
 
   const isAuthorized = (req: Request, url: URL): boolean => {
+    // Cookies ignore the port, so a page on another local port would otherwise
+    // be able to submit with ours.
+    const reqOrigin = req.headers.get("Origin");
+    if (reqOrigin && reqOrigin !== url.origin) return false;
     const headerToken = req.headers.get("X-Rex-Token");
     if (headerToken && timingSafeEqualStr(headerToken, token)) return true;
     const cookieToken = parseCookies(req.headers.get("Cookie")).rex_composer_token;
@@ -206,6 +215,8 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: options.port ?? 0,
+    // Bun's default of 10 s is shorter than the keepalive and drops the event stream.
+    idleTimeout: 0,
     async fetch(req) {
       const url = new URL(req.url);
 
@@ -263,16 +274,18 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
         const enter = typeof body.enter === "boolean" ? body.enter : defaultEnter;
         const force = body.force === true;
 
-        // Refresh target info/modes before planning
+        // The target may have changed since the last look, and that decides
+        // whether to ask. Without a fresh answer, send nothing.
         try {
           const [procReply, modesReply] = await Promise.all([
-            options.transport.process().catch(() => null),
-            options.transport.modes().catch(() => null),
+            options.transport.process(),
+            options.transport.modes(),
           ]);
-          if (procReply) targetInfo = classifyTarget(procReply, options.extraAgents ?? []);
-          if (modesReply) modes = modesReply;
-        } catch {
-          // Use cached targetInfo/modes
+          targetInfo = classifyTarget(procReply, options.extraAgents ?? []);
+          modes = modesReply;
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          return jsonResponse(502, { ok: false, error: `Target unreachable, draft kept: ${reason}` });
         }
 
         const plan = planSend(body.text, targetInfo, modes, confirmMode, enter);
@@ -290,21 +303,45 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
           });
         }
 
+        // Two sends at once would interleave as paste, paste, Enter, Enter.
+        if (sending) {
+          return jsonResponse(409, { ok: false, error: "Another send is in progress" });
+        }
+        sending = true;
         status = "submitting";
         lastError = null;
         broadcast("state", getSnapshot());
 
+        const record = () => {
+          if (!shouldRecordHistory(plan.text, targetInfo.kind, historyEnabled)) return;
+          try {
+            appendHistory(historyFile, plan.text, targetInfo.cwd);
+            history = readHistory(historyFile);
+          } catch {
+            // History write failure should not fail the send
+          }
+        };
+
         try {
           await options.transport.focusOrigin().catch(() => {});
-          await executeSend(options.transport, plan, enterDelayMs);
-          if (shouldRecordHistory(plan.text, targetInfo.kind, historyEnabled)) {
+          if (plan.enter && awaitingEnter === plan.text) {
+            await options.transport.pressEnter().catch((err: unknown) => {
+              throw new EnterError(err instanceof Error ? err.message : String(err));
+            });
+          } else {
+            awaitingEnter = null;
             try {
-              appendHistory(historyFile, plan.text, targetInfo.cwd);
-              history = readHistory(historyFile);
-            } catch {
-              // History write failure should not fail the send
+              await executeSend(options.transport, plan, enterDelayMs);
+            } catch (err) {
+              if (err instanceof EnterError) {
+                awaitingEnter = plan.text;
+                record();
+              }
+              throw err;
             }
+            record();
           }
+          awaitingEnter = null;
           status = after === "close" ? "submitted" : "ready";
           broadcast("state", getSnapshot());
 
@@ -315,9 +352,15 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
           return jsonResponse(200, { ok: true, submitted: true });
         } catch (err) {
           status = "error";
-          lastError = err instanceof Error ? err.message : String(err);
+          const reason = err instanceof Error ? err.message : String(err);
+          lastError =
+            err instanceof EnterError
+              ? `Pasted, but Enter failed: ${reason}. Sending the same text again presses Enter only`
+              : reason;
           broadcast("state", getSnapshot());
           return jsonResponse(500, { ok: false, error: lastError });
+        } finally {
+          sending = false;
         }
       }
 

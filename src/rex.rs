@@ -9,12 +9,17 @@
 //! `-s "$REX_BLOCK"` selects a block's session, but prototyping showed that
 //! fails with "is a block ID, not a session" on this server.
 
+use crate::proc;
 use crate::target::{Modes, ProcessReply};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
+
+/// Far above a normal call (milliseconds), so only a hung server reaches it.
+const CALL_LIMIT: Duration = Duration::from_secs(10);
 
 /// Resolve a bare executable name (e.g. `rex`) under minimal launchd/systemd
 /// `PATH=/usr/bin:/bin`. Checks `REX_BIN_DIR`, then `PATH`, then standard user
@@ -94,35 +99,14 @@ pub struct RexCli {
 }
 
 impl RexCli {
-    fn run(&self, args: &[&str]) -> Result<String> {
-        let bin = resolve_rex_bin("rex");
-        let out = Command::new(&bin).args(args).output().context("spawning `rex`")?;
+    /// Run `rex`, with `input` on its stdin so that it never shows in argv.
+    fn run(&self, args: &[&str], input: Option<&str>) -> Result<String> {
+        let mut cmd = Command::new(resolve_rex_bin("rex"));
+        cmd.args(args);
+        let what = || format!("rex {}", args.first().unwrap_or(&""));
+        let out = proc::run(cmd, input.map(str::as_bytes), CALL_LIMIT).with_context(what)?;
         if !out.status.success() {
-            bail!("rex {}: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    }
-
-    /// Like `run`, with `input` on the child's stdin so it never shows in argv.
-    fn run_stdin(&self, args: &[&str], input: &str) -> Result<String> {
-        use std::io::Write;
-        use std::process::Stdio;
-        let bin = resolve_rex_bin("rex");
-        let mut child = Command::new(&bin)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("spawning `rex`")?;
-        // Write from a thread so a full pipe cannot deadlock against output.
-        let mut stdin = child.stdin.take().context("rex stdin")?;
-        let data = input.to_owned();
-        let writer = std::thread::spawn(move || stdin.write_all(data.as_bytes()));
-        let out = child.wait_with_output().context("waiting for `rex`")?;
-        let _ = writer.join();
-        if !out.status.success() {
-            bail!("rex {}: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
+            bail!("{}: {}", what(), String::from_utf8_lossy(&out.stderr).trim());
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
@@ -132,7 +116,7 @@ impl RexCli {
     fn api(&self, method: &str, mut args: Value) -> Result<Value> {
         args["session_id"] = json!(self.session);
         let body = args.to_string();
-        let text = self.run_stdin(&["api", "call", "--session", &self.session, method, "-"], &body)?;
+        let text = self.run(&["api", "call", "--session", &self.session, method, "-"], Some(&body))?;
         if text.trim().is_empty() {
             return Ok(Value::Null);
         }
@@ -165,7 +149,7 @@ impl Rex for RexCli {
 
     fn press_enter(&self) -> Result<()> {
         // Docs: `rex send-key`.
-        self.run(&["send-key", "-s", &self.session, "-b", &self.target, "enter"]).map(drop)
+        self.run(&["send-key", "-s", &self.session, "-b", &self.target, "enter"], None).map(drop)
     }
 
     fn focus_origin(&self) -> Result<()> {

@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   classifyTarget,
   executeSend,
@@ -6,6 +9,7 @@ import {
   normalize,
   planSend,
   resolveRexBin,
+  RexCliTransport,
   sanitize,
   type RexTransport,
 } from "../src/rex";
@@ -72,6 +76,31 @@ describe("rex sanitization, normalization, and confirmation policy", () => {
     expect(isComposerProcess({ foreground: { name: "rex-composer" } })).toBe(true);
     expect(isComposerProcess({ child: { argv0: "/opt/bin/rex-composer-pixel" } })).toBe(true);
     expect(isComposerProcess({ foreground: { name: "zsh" } })).toBe(false);
+  });
+
+  test("a shell running a script is neither a prompt nor an agent", () => {
+    expect(classifyTarget({ foreground: { name: "bash", script: "/x/deploy.sh" } }).kind).toBe("other");
+    expect(
+      classifyTarget({ foreground: { name: "bash", argv0: "claude", script: "/x/claude" } }).kind,
+    ).toBe("other");
+    expect(classifyTarget({ child: { name: "bash", cwd: "/a" }, foreground: { name: "bash" } }).cwd).toBe("/a");
+  });
+
+  test("a rex that exits without reading stdin rejects instead of crashing", async () => {
+    const base = path.join(os.homedir(), ".cache", "rex-pixel", "tmp");
+    fs.mkdirSync(base, { recursive: true });
+    const dir = fs.mkdtempSync(path.join(base, "rex-epipe-"));
+    const saved = process.env.REX_BIN_DIR;
+    try {
+      fs.writeFileSync(path.join(dir, "rex"), "#!/bin/sh\nexec 0<&-\necho nope >&2\nexit 3\n", { mode: 0o755 });
+      process.env.REX_BIN_DIR = dir;
+      const transport = new RexCliTransport("session:1", "block:1");
+      await expect(transport.paste("x".repeat(300_000))).rejects.toThrow("nope");
+    } finally {
+      if (saved === undefined) delete process.env.REX_BIN_DIR;
+      else process.env.REX_BIN_DIR = saved;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("resolveRexBin prefers REX_BIN_DIR then PATH then fallbacks", () => {

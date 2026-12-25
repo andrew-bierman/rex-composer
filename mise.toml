@@ -19,12 +19,13 @@ description = "Test install.sh in throwaway dirs (never builds)"
 run = 'mkdir -p "$TMPDIR" && scripts/install-test.sh'
 
 [tasks.check]
-description = "fmt, clippy, tests, and rex config check on the Lua entrypoint"
+description = "fmt, clippy, tests (needs luajit), and rex config check on the Lua entrypoint"
 run = [
   "mkdir -p \"$TMPDIR\"",
   "cargo fmt --check",
   "cargo clippy --locked --all-targets -- -D warnings",
   "cargo test --locked",
+  "luajit tests/lua_unit.lua",
   "scripts/install-test.sh",
   "rex config check init.lua",
 ]

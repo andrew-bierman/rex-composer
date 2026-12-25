@@ -6,6 +6,7 @@ mod clipboard;
 mod editor;
 mod history;
 mod ledger;
+mod proc;
 mod rex;
 mod send;
 mod target;
@@ -128,12 +129,17 @@ fn main() -> Result<()> {
             paths,
             record_history: !args.no_history,
         };
-        if let Err(e) = editor::run_external(&resolved, &ext_cfg, &rex) {
-            refuse(&format!("{e:#}"));
+        match editor::run_external(&resolved, &ext_cfg, &rex) {
+            Err(e) => refuse(&format!("{e:#}")),
+            Ok(Some(kept)) => {
+                eprintln!("rex-composer: not sent; draft saved to {}", kept.display());
+                std::thread::sleep(NOTICE);
+            }
+            Ok(None) => {}
         }
         return Ok(());
     }
-    let first = probe.map(|p| target::classify(&p, &agents));
+    let first = probe.map(|p| target::classify(&p, &agents)).map_err(|e| format!("{e:#}"));
     let mut app = App::new(
         Config {
             after: args.after,
@@ -144,11 +150,9 @@ fn main() -> Result<()> {
             paths,
             record_history: !args.no_history,
         },
-        first.as_ref().cloned().unwrap_or_else(|_| TargetInfo::unknown()),
+        TargetInfo::unknown(),
     );
-    if let Err(e) = first {
-        app.status = Some(format!("Cannot reach target: {e}"));
-    }
+    app.on_target_update(first);
 
     // Keep the header current: poll the target's foreground process.
     let (tx, rx) = mpsc::channel();
@@ -157,7 +161,7 @@ fn main() -> Result<()> {
     let poller_handle = std::thread::spawn(move || {
         loop {
             std::thread::sleep(Duration::from_secs(2));
-            let info = poller.process().map(|p| target::classify(&p, &poll_agents)).map_err(|e| e.to_string());
+            let info = poller.process().map(|p| target::classify(&p, &poll_agents)).map_err(|e| format!("{e:#}"));
             if tx.send(info).is_err() {
                 break;
             }
@@ -171,11 +175,13 @@ fn main() -> Result<()> {
     run(&mut app, &rex, &rx, &poller_handle, !args.no_mouse)
 }
 
-/// Refuse to start. The split closes as soon as we exit, so keep the message
-/// on screen long enough to read.
+/// The split closes as soon as we exit, so a last message stays up this long.
+const NOTICE: Duration = Duration::from_secs(6);
+
+/// Print why we cannot go on, and exit.
 fn refuse(msg: &str) -> ! {
     eprintln!("rex-composer: {msg}");
-    std::thread::sleep(Duration::from_secs(6));
+    std::thread::sleep(NOTICE);
     std::process::exit(1);
 }
 
@@ -274,10 +280,7 @@ fn run(
             }
         }
         while let Ok(update) = rx.try_recv() {
-            match update {
-                Ok(info) => app.target = info,
-                Err(e) => app.status = Some(format!("Cannot reach target: {e}")),
-            }
+            app.on_target_update(update);
         }
         if poller.is_finished() && !poller_reported {
             // A panic in the poller thread would otherwise leave a stale header.
@@ -338,7 +341,8 @@ struct ActiveGuard {
 
 impl ActiveGuard {
     fn register(active_dir: &std::path::Path, block_id: &str) -> Option<Self> {
-        std::fs::create_dir_all(active_dir).ok()?;
+        // Runs before the first history write, so it is what creates the data directory.
+        history::private_dir(active_dir).ok()?;
         let path = active_dir.join(sanitize_block_id(block_id));
         std::fs::write(&path, std::process::id().to_string()).ok()?;
         Some(Self { path })
@@ -365,6 +369,16 @@ mod tests {
             assert!(!is_active_composer(&active_dir, "block:other"));
         }
         assert!(!is_active_composer(&active_dir, "block:123"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registering_creates_a_private_data_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let data = dir.path().join("data");
+        let _g = ActiveGuard::register(&data.join("active"), "block:1").unwrap();
+        assert_eq!(std::fs::metadata(&data).unwrap().permissions().mode() & 0o777, 0o700);
     }
 
     #[test]

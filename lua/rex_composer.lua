@@ -136,6 +136,7 @@ function M.pixel_command(o, ctx, pixel_bin)
     tostring(o.enter_delay_ms),
   }
   if not o.enter then cmd[#cmd + 1] = "--no-enter" end
+  for _, a in ipairs(o.agents) do cmd[#cmd + 1] = "--agent"; cmd[#cmd + 1] = a end
   if o.transparent then cmd[#cmd + 1] = "--transparent" end
   if o.theme and o.theme ~= "" then
     cmd[#cmd + 1] = "--theme"
@@ -217,6 +218,33 @@ local function validate_panel_bounds(bounds)
   end
 end
 
+local function validate_send_options(o)
+  if o.confirm ~= "auto" and o.confirm ~= "always" and o.confirm ~= "never" then
+    error("composer_open: invalid confirm=" .. tostring(o.confirm) .. " (expected 'auto', 'always', or 'never')", 0)
+  end
+  local delay = o.enter_delay_ms
+  if type(delay) ~= "number" or delay < 0 or delay % 1 ~= 0 then
+    error("composer_open: enter_delay_ms must be a whole number of milliseconds, got " .. tostring(delay), 0)
+  end
+  if type(o.agents) ~= "table" then
+    error("composer_open: agents must be a list of process names, got " .. type(o.agents), 0)
+  end
+  for _, a in ipairs(o.agents) do
+    if type(a) ~= "string" then
+      error("composer_open: agents must be a list of process names, got a " .. type(a), 0)
+    end
+  end
+end
+
+-- The binary for a renderer. `bin` names one of the two programs, and each
+-- rejects the other's arguments, so it only applies to the renderer it is for.
+local function binary_for(renderer, raw_bin, prefix)
+  local is_pixel = raw_bin ~= nil and raw_bin:match("%-pixel$") ~= nil
+  local name = renderer == "pixel" and "rex-composer-pixel" or "rex-composer"
+  if raw_bin and is_pixel == (renderer == "pixel") then name = raw_bin end
+  return M.resolve_binary(name, { prefix = prefix })
+end
+
 -- Pure placement resolver: "panel" when placement=="panel" or ("auto" with PixelGUI), else "split".
 function M.resolve_placement(o, use_pixel)
   local placement = o and o.placement or "auto"
@@ -232,6 +260,7 @@ function M.setup(opts, ctx)
   validate_renderer(o.renderer)
   validate_placement(o.placement)
   validate_panel_bounds(o.panel_bounds)
+  validate_send_options(o)
   if type(o.transparent) ~= "boolean" then
     error("composer_open: transparent must be a boolean, got " .. type(o.transparent), 0)
   end
@@ -300,7 +329,7 @@ function M.setup(opts, ctx)
       local command
       local use_pixel = false
       if run_opts.renderer == "pixel" then
-        local pixel_bin = M.resolve_binary(raw_bin or "rex-composer-pixel", { prefix = prefix })
+        local pixel_bin = binary_for("pixel", raw_bin, prefix)
         local probe, perr = rex.exec({ pixel_bin, "--version" }, { timeout = 3 })
         if probe == nil or not probe.ok then
           error("rex-composer-pixel binary not usable at " .. pixel_bin .. ": " ..
@@ -309,14 +338,13 @@ function M.setup(opts, ctx)
         use_pixel = true
         command = M.pixel_command(run_opts, ctx, pixel_bin)
       elseif run_opts.renderer == "auto" then
-        local pixel_candidate = (raw_bin and raw_bin:match("%-pixel$")) and raw_bin or "rex-composer-pixel"
-        local pixel_bin = M.resolve_binary(pixel_candidate, { prefix = prefix })
+        local pixel_bin = binary_for("pixel", raw_bin, prefix)
         local probe = rex.exec({ pixel_bin, "--version" }, { timeout = 3 })
         if probe ~= nil and probe.ok then
           use_pixel = true
           command = M.pixel_command(run_opts, ctx, pixel_bin)
         else
-          local tui_bin = M.resolve_binary(raw_bin or "rex-composer", { prefix = prefix })
+          local tui_bin = binary_for("tui", raw_bin, prefix)
           local tprobe, tperr = rex.exec({ tui_bin, "--version" }, { timeout = 3 })
           if tprobe == nil or not tprobe.ok then
             error("rex-composer binary not usable at " .. tui_bin .. ": " ..
@@ -326,7 +354,7 @@ function M.setup(opts, ctx)
           command = M.command(run_opts, ctx)
         end
       else
-        local tui_bin = M.resolve_binary(raw_bin or "rex-composer", { prefix = prefix })
+        local tui_bin = binary_for("tui", raw_bin, prefix)
         -- Fail with a readable message instead of a split that closes at once.
         -- rex.exec: reference/lua.md. Bounded well under the 30 s action limit.
         local probe, perr = rex.exec({ tui_bin, "--version" }, { timeout = 3 })

@@ -145,4 +145,114 @@ describe("bridge server", () => {
     expect(body.submitted).toBe(true);
     expect(calls).toEqual(["focus", "paste:ls -la", "enter"]);
   });
+
+  async function start(overrides: Partial<RexTransport> = {}) {
+    const base = path.join(os.homedir(), ".cache", "rex-pixel", "tmp");
+    fs.mkdirSync(base, { recursive: true });
+    tempDir = fs.mkdtempSync(path.join(base, "srv-send-"));
+    const historyFile = path.join(tempDir, "history.jsonl");
+    const calls: string[] = [];
+    const running = await startBridgeServer({
+      transport: {
+        process: async () => ({ foreground: { name: "zsh", cwd: "/w" } }),
+        modes: async () => ({ bracketedPaste: true }),
+        paste: async (text) => {
+          calls.push(`paste:${text}`);
+        },
+        pressEnter: async () => {
+          calls.push("enter");
+        },
+        focusOrigin: async () => {},
+        ...overrides,
+      },
+      session: "session:1",
+      target: "block:1",
+      after: "stay",
+      enterDelayMs: 0,
+      historyFile,
+    });
+    server = running;
+    const submit = (text: string, headers: Record<string, string> = { "X-Rex-Token": running.token }) =>
+      fetch(`${running.origin}/api/submit`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text, enter: true }),
+      });
+    return { calls, submit, historyFile };
+  }
+
+  test("after a failed Enter, sending the same text again presses Enter only", async () => {
+    let failures = 2;
+    const enters: string[] = [];
+    const { calls, submit, historyFile } = await start({
+      pressEnter: async () => {
+        if (failures > 0) {
+          failures -= 1;
+          throw new Error("pane busy");
+        }
+        enters.push("enter");
+      },
+    });
+    for (let i = 0; i < 2; i += 1) {
+      const res = await submit("ls");
+      expect(res.status).toBe(500);
+      expect(((await res.json()) as { error: string }).error).toContain("Pasted, but Enter failed: pane busy");
+    }
+    expect((await submit("ls")).status).toBe(200);
+    expect(calls).toEqual(["paste:ls"]);
+    expect(enters).toEqual(["enter"]);
+    expect(fs.readFileSync(historyFile, "utf8").trim().split("\n").length).toBe(1);
+
+    // That send is finished: the same text is a new command now.
+    expect((await submit("ls")).status).toBe(200);
+    expect(calls).toEqual(["paste:ls", "paste:ls"]);
+  });
+
+  test("an unreachable target gets nothing, whatever it was before", async () => {
+    let up = true;
+    const { calls, submit } = await start({
+      process: async () => {
+        if (!up) throw new Error("gone");
+        return { foreground: { name: "zsh" } };
+      },
+    });
+    up = false;
+    const res = await submit("ls");
+    expect(res.status).toBe(502);
+    expect(((await res.json()) as { error: string }).error).toContain("draft kept: gone");
+    expect(calls).toEqual([]);
+  });
+
+  test("a second send during the first is refused", async () => {
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let pasting = () => {};
+    const started = new Promise<void>((resolve) => {
+      pasting = resolve;
+    });
+    const pasted: string[] = [];
+    const { submit } = await start({
+      paste: async (text) => {
+        pasted.push(text);
+        pasting();
+        await gate;
+      },
+    });
+    const first = submit("one");
+    await started;
+    expect((await submit("two")).status).toBe(409);
+    release();
+    expect((await first).status).toBe(200);
+    expect(pasted).toEqual(["one"]);
+  });
+
+  test("a page on another local port cannot submit with our cookie", async () => {
+    const { calls, submit } = await start();
+    const cookie = `rex_composer_token=${server!.token}`;
+    expect((await submit("ls", { Cookie: cookie, Origin: "http://127.0.0.1:9" })).status).toBe(401);
+    expect(calls).toEqual([]);
+    expect((await submit("ls", { Cookie: cookie, Origin: server!.origin })).status).toBe(200);
+  });
 });

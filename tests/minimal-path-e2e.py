@@ -243,6 +243,10 @@ def run_test(repo_root: Path, rex_bin: str, sidecar_bin: Path):
             if not drafts_dir.is_dir() and os.uname().sysname == "Darwin":
                 # macOS /usr/bin/login resets HOME inside terminal blocks to the user's real home.
                 drafts_dir = Path.home() / ".cache/rex-composer/drafts"
+            # The draft outlives the paste on purpose: it goes once Enter has landed too.
+            deadline = time.monotonic() + 5
+            while drafts_dir.is_dir() and any(drafts_dir.iterdir()) and time.monotonic() < deadline:
+                time.sleep(0.05)
             assert drafts_dir.is_dir() and list(drafts_dir.iterdir()) == [], (
                 f"drafts dir not cleaned up: {list(drafts_dir.iterdir()) if drafts_dir.exists() else 'missing'}"
             )

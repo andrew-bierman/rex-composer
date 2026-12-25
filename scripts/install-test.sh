@@ -3,6 +3,10 @@
 #   scripts/install-test.sh
 set -euo pipefail
 
+# mise exports CARGO_TARGET_DIR=<repo>/target. The stub cargo below would write
+# its fake binary there, over the real release build.
+unset CARGO_TARGET_DIR PREFIX REF
+
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SCRATCH_BASE="${REX_COMPOSER_TEST_TMP:-$HOME/.cache/rex-composer/tmp}"
 mkdir -p "$SCRATCH_BASE"

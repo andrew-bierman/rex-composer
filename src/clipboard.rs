@@ -2,9 +2,11 @@
 //! (reaches the user's machine through SSH and Rex if the client honours it)
 //! and a local helper (`pbcopy`, `wl-copy`, `xclip`, `xsel`) when one is on PATH.
 
+use crate::proc;
 use base64::Engine;
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 pub trait Clipboard {
     fn write(&self, text: &str);
@@ -27,6 +29,8 @@ pub struct SystemClipboard;
 const WRITERS: &[&[&str]] = &[&["pbcopy"], &["wl-copy"], &["xclip", "-selection", "clipboard"], &["xsel", "-ib"]];
 const READERS: &[&[&str]] =
     &[&["pbpaste"], &["wl-paste", "-n"], &["xclip", "-selection", "clipboard", "-o"], &["xsel", "-ob"]];
+
+const READ_LIMIT: Duration = Duration::from_secs(2);
 
 /// The OSC 52 sequence that sets the clipboard, with an ST terminator.
 pub fn osc52(text: &str) -> String {
@@ -58,13 +62,10 @@ impl Clipboard for SystemClipboard {
 
     fn read(&self) -> Option<String> {
         READERS.iter().find_map(|argv| {
-            let out = Command::new(argv[0])
-                .args(&argv[1..])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .ok()
-                .filter(|o| o.status.success())?;
+            let mut cmd = Command::new(argv[0]);
+            cmd.args(&argv[1..]);
+            // The tool waits on whichever program owns the selection, which may be hung.
+            let out = proc::run(cmd, None, READ_LIMIT).ok().filter(|o| o.status.success())?;
             String::from_utf8(out.stdout).ok()
         })
     }

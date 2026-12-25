@@ -114,16 +114,18 @@ export function classifyTarget(reply: ProcessReply, extraAgents: string[] = []):
   }
   const nameRaw = proc.name ?? proc.argv0 ?? "?";
   const name = basename(nameRaw.replace(/^-+/, ""));
-  const cwd = proc.cwd ?? null;
+  const cwd = proc.cwd ?? reply.child?.cwd ?? null;
   const home = reply.home ?? null;
 
+  // As in src/target.rs: a shell running a script is neither a prompt nor an
+  // agent. It may be waiting for a password.
+  const s = stem(nameRaw.replace(/^-+/, ""));
+  if (SHELLS.has(s)) {
+    return { kind: proc.script ? "other" : "shell", name, cwd, home };
+  }
   const agent = matchAgent(proc, agents);
   if (agent) {
     return { kind: "agent", agentName: agent, name: agent, cwd, home };
-  }
-  const s = stem(nameRaw.replace(/^-+/, ""));
-  if (SHELLS.has(s)) {
-    return { kind: "shell", name, cwd, home };
   }
   return { kind: "other", name, cwd, home };
 }
@@ -260,6 +262,9 @@ export function planSend(
   return { text, enter, confirm, stripped: removed };
 }
 
+/** The paste landed but Enter failed. Sending again must not paste again. */
+export class EnterError extends Error {}
+
 export async function executeSend(
   transport: RexTransport,
   plan: SendPlan,
@@ -270,7 +275,11 @@ export async function executeSend(
     if (enterDelayMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, enterDelayMs));
     }
-    await transport.pressEnter();
+    try {
+      await transport.pressEnter();
+    } catch (err) {
+      throw new EnterError(err instanceof Error ? err.message : String(err));
+    }
   }
 }
 
@@ -287,6 +296,9 @@ function unwrapResult<T>(value: unknown): T {
   return value as T;
 }
 
+/** Far above a normal call (milliseconds), so only a hung server reaches it. */
+const CALL_LIMIT_MS = 10_000;
+
 export class RexCliTransport implements RexTransport {
   constructor(
     public readonly session: string,
@@ -298,6 +310,8 @@ export class RexCliTransport implements RexTransport {
     return new Promise((resolve, reject) => {
       const child = spawn(bin, args, {
         stdio: [stdinData !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+        timeout: CALL_LIMIT_MS,
+        killSignal: "SIGKILL",
       });
       let stdout = "";
       let stderr = "";
@@ -308,7 +322,11 @@ export class RexCliTransport implements RexTransport {
         stderr += chunk.toString("utf8");
       });
       child.on("error", (err) => reject(new Error(`spawning rex: ${err.message}`)));
-      child.on("close", (code) => {
+      child.on("close", (code, signal) => {
+        if (signal) {
+          reject(new Error(`rex ${args[0] ?? ""}: killed by ${signal}; it may still have taken effect`));
+          return;
+        }
         if (code !== 0) {
           reject(new Error(`rex ${args[0] ?? ""}: ${stderr.trim() || `exit ${code}`}`));
           return;
@@ -316,6 +334,9 @@ export class RexCliTransport implements RexTransport {
         resolve(stdout);
       });
       if (stdinData !== undefined && child.stdin) {
+        // Without a listener, EPIPE from a rex that exits early would end this
+        // process and lose the draft. "close" reports the real failure.
+        child.stdin.on("error", () => {});
         child.stdin.write(stdinData);
         child.stdin.end();
       }

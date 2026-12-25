@@ -5,7 +5,7 @@ use crate::clipboard::{Clipboard, NullClipboard};
 use crate::history::{self, Entry, History, Paths};
 use crate::rex::Rex;
 use crate::send::{self, ConfirmMode, Plan};
-use crate::target::{self, TargetInfo};
+use crate::target::{self, Modes, TargetInfo};
 use clap::ValueEnum;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
@@ -51,6 +51,16 @@ pub enum Mode {
     EnterRetry(Plan),
 }
 
+/// Where Up/Down browsing stands.
+struct Browse {
+    idx: usize,
+    /// What was in the editor before browsing, restored by Down.
+    draft: String,
+    /// The entry as loaded. When the editor no longer matches, the user has
+    /// edited it: it is a new draft, and browsing is over.
+    loaded: String,
+}
+
 pub const MAX_RESULTS: usize = 200;
 
 pub struct App {
@@ -58,13 +68,17 @@ pub struct App {
     pub mode: Mode,
     pub target: TargetInfo,
     pub status: Option<String>,
+    /// The latest background refresh failed. Separate from `status`, so it
+    /// neither hides a message that needs an answer nor outlives the outage.
+    pub target_error: Option<String>,
     pub quit: bool,
     cfg: Config,
     history: History,
     /// Set by the file watcher; the history reloads lazily when search opens.
     pub history_dirty: Arc<AtomicBool>,
-    /// Position while browsing with Up/Down, and the draft to restore.
-    browse: Option<(usize, String)>,
+    browse: Option<Browse>,
+    /// The target the open confirmation was about.
+    confirming: Option<TargetInfo>,
     discard_armed: bool,
     /// Where copy, cut and paste go. `main` installs the system clipboard.
     pub clipboard: Box<dyn Clipboard>,
@@ -97,11 +111,13 @@ impl App {
             mode: Mode::Compose,
             target,
             status: None,
+            target_error: None,
             quit: false,
             history: History::load(&cfg.paths),
             history_dirty: Arc::new(AtomicBool::new(false)),
             cfg,
             browse: None,
+            confirming: None,
             discard_armed: false,
             clipboard: Box::new(NullClipboard),
             editor_area: Cell::new(Rect::default()),
@@ -129,11 +145,30 @@ impl App {
         self.editor.insert_str(text);
     }
 
+    /// Result of a background refresh of the target.
+    pub fn on_target_update(&mut self, update: Result<TargetInfo, String>) {
+        match update {
+            Ok(info) => {
+                self.target = info;
+                self.target_error = None;
+            }
+            Err(e) => self.target_error = Some(format!("Cannot reach target: {e}")),
+        }
+    }
+
+    /// The user went back to work on the draft, so the next Esc asks again.
+    fn disarm_discard(&mut self) {
+        if std::mem::take(&mut self.discard_armed) {
+            self.status = None;
+        }
+    }
+
     pub fn on_paste(&mut self, s: &str) {
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
         match &mut self.mode {
             Mode::Compose => {
                 self.editor.insert_str(&s);
+                self.disarm_discard();
             }
             Mode::Search(_) => self.search_edit(|q| q.push_str(s.lines().next().unwrap_or(""))),
             Mode::Confirm(_) | Mode::EnterRetry(_) => {}
@@ -210,10 +245,15 @@ impl App {
                 if !ctrl
                     && !alt
                     && !shift
-                    && self.browse.is_some()
+                    && self.browsing()
                     && self.editor.cursor().0 + 1 == self.editor.lines().len() =>
             {
                 self.browse_newer()
+            }
+            // The editor library moves by word on Ctrl+arrow only.
+            KeyCode::Left | KeyCode::Right if alt && !ctrl => {
+                let m = (key.modifiers - KeyModifiers::ALT) | KeyModifiers::CONTROL;
+                self.editor.input(KeyEvent::new(key.code, m));
             }
             _ => {
                 self.editor.input(key);
@@ -301,6 +341,9 @@ impl App {
     }
 
     fn compose_mouse(&mut self, m: MouseEvent) {
+        if matches!(m.kind, MouseEventKind::Down(_)) {
+            self.disarm_discard();
+        }
         let area = self.editor_area.get();
         let inside = area.contains(Position::new(m.column, m.row));
         match m.kind {
@@ -366,10 +409,34 @@ impl App {
         self.quit = true;
     }
 
+    fn browsing(&self) -> bool {
+        self.browse.as_ref().is_some_and(|b| b.loaded == self.text())
+    }
+
+    /// Reload history if a source changed, keeping the browse position on the
+    /// same entry (indexes shift when entries are added or removed).
+    fn refresh_history(&mut self) {
+        if !self.history_dirty.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        self.history = History::load(&self.cfg.paths);
+        if let Some(b) = &mut self.browse {
+            let entries = &self.history.entries;
+            b.idx = entries
+                .iter()
+                .position(|e| e.text == b.loaded)
+                .unwrap_or_else(|| b.idx.min(entries.len().saturating_sub(1)));
+        }
+    }
+
     fn browse_older(&mut self) {
-        let (idx, draft) = match self.browse.take() {
-            Some((i, d)) => ((i + 1).min(self.history.entries.len().saturating_sub(1)), d),
-            None => (0, self.text()),
+        let (idx, draft) = if self.browsing() {
+            let b = self.browse.as_ref().expect("browsing");
+            ((b.idx + 1).min(self.history.entries.len().saturating_sub(1)), b.draft.clone())
+        } else {
+            self.browse = None;
+            self.refresh_history();
+            (0, self.text())
         };
         let Some(entry) = self.history.entries.get(idx) else {
             self.status = Some("No history yet".into());
@@ -379,23 +446,38 @@ impl App {
         self.set_text(&text);
         self.editor.move_cursor(CursorMove::Top);
         self.editor.move_cursor(CursorMove::Head);
-        self.browse = Some((idx, draft));
+        self.browse = Some(Browse { idx, draft, loaded: self.text() });
     }
 
     fn browse_newer(&mut self) {
-        let Some((idx, draft)) = self.browse.take() else { return };
-        if idx == 0 {
-            self.set_text(&draft);
-        } else {
-            let text = self.history.entries[idx - 1].text.clone();
-            self.set_text(&text);
-            self.browse = Some((idx - 1, draft));
+        let Some(Browse { idx, draft, .. }) = self.browse.take() else { return };
+        let newer = idx.checked_sub(1).and_then(|i| Some((i, self.history.entries.get(i)?.text.clone())));
+        match newer {
+            Some((idx, text)) => {
+                self.set_text(&text);
+                self.browse = Some(Browse { idx, draft, loaded: self.text() });
+            }
+            None => self.set_text(&draft),
         }
         self.editor.move_cursor(CursorMove::Bottom);
         self.editor.move_cursor(CursorMove::End);
     }
 
     // ---- submit ------------------------------------------------------------
+
+    /// Ask what the target is right now. On failure, says so and returns None.
+    fn probe(&mut self, rex: &dyn Rex) -> Option<Modes> {
+        match rex.process().and_then(|p| Ok((p, rex.modes()?))) {
+            Ok((reply, modes)) => {
+                self.target = target::classify(&reply, &self.cfg.agents);
+                Some(modes)
+            }
+            Err(e) => {
+                self.status = Some(format!("Target unreachable, draft kept: {e:#}"));
+                None
+            }
+        }
+    }
 
     fn submit(&mut self, enter: bool, rex: &dyn Rex) {
         let text = self.text();
@@ -405,17 +487,10 @@ impl App {
         }
         // Re-probe at send time: the foreground process may have changed since
         // the last refresh, and that decides whether a confirmation is needed.
-        let probed = rex.process().and_then(|p| Ok((p, rex.modes()?)));
-        let (reply, modes) = match probed {
-            Ok(v) => v,
-            Err(e) => {
-                self.status = Some(format!("Target unreachable, draft kept: {e}"));
-                return;
-            }
-        };
-        self.target = target::classify(&reply, &self.cfg.agents);
+        let Some(modes) = self.probe(rex) else { return };
         let Some(plan) = send::plan(&text, &self.target, &modes, self.cfg.confirm, enter) else { return };
         if plan.confirm.is_some() {
+            self.confirming = Some(self.target.clone());
             self.mode = Mode::Confirm(plan);
         } else {
             self.dispatch(plan, rex);
@@ -429,11 +504,28 @@ impl App {
         match key.code {
             KeyCode::Char('y' | 'Y') if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT => {
                 let Mode::Confirm(plan) = std::mem::replace(&mut self.mode, Mode::Compose) else { return };
-                self.dispatch(plan, rex);
+                self.send_confirmed(plan, rex);
             }
             KeyCode::Char('n' | 'N') | KeyCode::Esc => self.mode = Mode::Compose,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.mode = Mode::Compose,
             _ => {}
+        }
+    }
+
+    /// The question may have been open for a while. The answer only covers the
+    /// target and risk it named: a password meant for `sudo` must not reach the
+    /// shell that replaced it.
+    fn send_confirmed(&mut self, plan: Plan, rex: &dyn Rex) {
+        let asked = self.confirming.take();
+        let Some(modes) = self.probe(rex) else { return };
+        let same_target = asked.is_some_and(|t| t.kind == self.target.kind && t.name == self.target.name);
+        // The draft cannot change while the question is open, so a different plan
+        // means a different risk.
+        let now = send::plan(&self.text(), &self.target, &modes, self.cfg.confirm, plan.enter);
+        if same_target && now.as_ref() == Some(&plan) {
+            self.dispatch(plan, rex);
+        } else {
+            self.status = Some("The target changed before you confirmed. Nothing sent, draft kept".into());
         }
     }
 
@@ -464,7 +556,7 @@ impl App {
                 let note = self.record(&plan);
                 self.finish(&plan, note, rex);
             }
-            Err(send::SendError::Paste(e)) => self.status = Some(format!("Send failed, draft kept: {e}")),
+            Err(send::SendError::Paste(e)) => self.status = Some(format!("Send failed, draft kept: {e:#}")),
             Err(send::SendError::Enter(e)) => {
                 // The paste landed, so it counts as sent: keep the record, and
                 // only offer Enter again.
@@ -511,9 +603,7 @@ impl App {
     // ---- history search ----------------------------------------------------
 
     fn open_search(&mut self) {
-        if self.history_dirty.swap(false, Ordering::Relaxed) {
-            self.history = History::load(&self.cfg.paths);
-        }
+        self.refresh_history();
         let mut s = Search { query: String::new(), selected: 0, results: vec![] };
         self.refresh_results(&mut s);
         self.mode = Mode::Search(s);
@@ -1328,6 +1418,132 @@ mod tests {
         assert_eq!(a.text(), "draft");
     }
 
+    #[test]
+    fn editing_a_recalled_entry_makes_it_the_draft() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        history::append_own(&dir.path().join("history.jsonl"), "old", None).unwrap();
+        let mut a = app_in(&dir, After::Stay);
+        let rex = Mock::new(BASH, true);
+        type_str(&mut a, &rex, "draft");
+        a.on_key(key(KeyCode::Up, NONE), &rex);
+        type_str(&mut a, &rex, "new ");
+        a.on_key(key(KeyCode::Down, NONE), &rex);
+        assert_eq!(a.text(), "new old", "Down must not replace the edit with the first draft");
+        a.on_key(key(KeyCode::Up, NONE), &rex);
+        assert_eq!(a.text(), "old");
+        a.on_key(key(KeyCode::Down, NONE), &rex);
+        assert_eq!(a.text(), "new old");
+    }
+
+    #[test]
+    fn up_offers_the_command_just_sent() {
+        let (mut a, _d) = app(After::Stay);
+        let rex = Mock::new(BASH, true);
+        type_str(&mut a, &rex, "ls");
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        a.on_key(key(KeyCode::Up, NONE), &rex);
+        assert_eq!(a.text(), "ls");
+    }
+
+    #[test]
+    fn history_that_shrinks_while_browsing_still_restores_the_draft() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let own = dir.path().join("history.jsonl");
+        for t in ["one", "two", "three"] {
+            history::append_own(&own, t, None).unwrap();
+        }
+        let mut a = app_in(&dir, After::Stay);
+        let rex = Mock::new(BASH, true);
+        type_str(&mut a, &rex, "draft");
+        for _ in 0..3 {
+            a.on_key(key(KeyCode::Up, NONE), &rex);
+        }
+        std::fs::write(&own, "").unwrap();
+        a.history_dirty.store(true, Ordering::Relaxed);
+        a.on_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL), &rex);
+        a.on_key(key(KeyCode::Esc, NONE), &rex);
+        a.on_key(key(KeyCode::Down, NONE), &rex);
+        assert_eq!(a.text(), "draft");
+    }
+
+    #[test]
+    fn paste_or_click_after_the_first_esc_needs_two_presses_again() {
+        let rex = Mock::new(BASH, true);
+        for resume in [|a: &mut App| a.on_paste("more"), |a: &mut App| click(a, at(0, 0))] {
+            let (mut a, _w, _d) = mouse_app(None);
+            a.on_key(key(KeyCode::Esc, NONE), &rex);
+            assert!(a.status.is_some());
+            resume(&mut a);
+            assert!(a.status.is_none(), "the discard warning no longer applies");
+            a.on_key(key(KeyCode::Esc, NONE), &rex);
+            assert!(!a.quit);
+        }
+    }
+
+    #[test]
+    fn confirmation_does_not_carry_over_to_a_different_target() {
+        // Asked about `sleep`; by the time of `y` a shell prompt has replaced it.
+        let (mut a, _d) = app(After::Close);
+        type_str(&mut a, &Mock::new(SLEEP, true), "hunter2");
+        a.on_key(key(KeyCode::Enter, NONE), &Mock::new(SLEEP, true));
+        assert!(matches!(a.mode, Mode::Confirm(_)));
+        let shell = Mock::new(BASH, true);
+        a.on_key(key(KeyCode::Char('y'), NONE), &shell);
+        assert!(shell.calls().is_empty());
+        assert!(history::read_own(&a.paths().own).is_empty());
+        assert!(matches!(a.mode, Mode::Compose));
+        assert_eq!(a.text(), "hunter2");
+        assert!(a.status.as_deref().unwrap().contains("Nothing sent"));
+    }
+
+    #[test]
+    fn confirmation_does_not_cover_a_new_risk_in_the_same_target() {
+        // Bracketed paste went off meanwhile: every newline would now run as Enter.
+        let (mut a, _d) = app(After::Close);
+        let before = Mock::new(SLEEP, true);
+        a.on_paste("a\nb");
+        a.on_key(key(KeyCode::Enter, NONE), &before);
+        assert!(matches!(a.mode, Mode::Confirm(_)));
+        let after = Mock::new(SLEEP, false);
+        a.on_key(key(KeyCode::Char('y'), NONE), &after);
+        assert!(after.calls().is_empty());
+        // Unreachable at that moment: also nothing sent.
+        a.on_key(key(KeyCode::Enter, NONE), &before);
+        after.fail_process.set(true);
+        a.on_key(key(KeyCode::Char('y'), NONE), &after);
+        assert!(after.calls().is_empty());
+        assert!(a.status.as_deref().unwrap().contains("Target unreachable"));
+    }
+
+    #[test]
+    fn refresh_errors_keep_the_retry_prompt_and_clear_on_recovery() {
+        let (mut a, _d) = app(After::Close);
+        let rex = Mock::new(BASH, true);
+        rex.fail_enter.set(true);
+        type_str(&mut a, &rex, "ls");
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        a.on_target_update(Err("gone".into()));
+        assert!(a.status.as_deref().unwrap().contains("Enter retries"));
+        assert_eq!(a.target_error.as_deref(), Some("Cannot reach target: gone"));
+        a.on_target_update(Ok(TargetInfo::unknown()));
+        assert!(a.target_error.is_none());
+    }
+
+    #[test]
+    fn no_enter_config_swaps_enter_and_ctrl_o() {
+        for (press, expected) in [
+            (key(KeyCode::Enter, NONE), vec!["paste:ls"]),
+            (key(KeyCode::Char('o'), KeyModifiers::CONTROL), vec!["paste:ls", "enter"]),
+        ] {
+            let (mut a, _d) = app(After::Stay);
+            a.cfg.enter = false;
+            let rex = Mock::new(BASH, true);
+            type_str(&mut a, &rex, "ls");
+            a.on_key(press, &rex);
+            assert_eq!(rex.calls(), expected);
+        }
+    }
+
     // ---- mouse, selection, clipboard ----------------------------------------
 
     use std::rc::Rc;
@@ -1509,6 +1725,19 @@ mod tests {
         a.on_key(key(KeyCode::Right, KeyModifiers::CONTROL | KeyModifiers::SHIFT), &rex);
         let s = selected(&mut a);
         assert!(s.starts_with("hello") && !s.contains("world"), "{s:?}");
+    }
+
+    #[test]
+    fn alt_shift_arrows_select_by_word() {
+        let (mut a, _w, _d) = mouse_app(None);
+        let rex = Mock::new(BASH, true);
+        click(&mut a, at(0, 0));
+        a.on_key(key(KeyCode::Right, KeyModifiers::ALT | KeyModifiers::SHIFT), &rex);
+        let s = selected(&mut a);
+        assert!(s.starts_with("hello") && !s.contains("world"), "{s:?}");
+        a.on_key(key(KeyCode::End, NONE), &rex);
+        a.on_key(key(KeyCode::Left, KeyModifiers::ALT | KeyModifiers::SHIFT), &rex);
+        assert!(!selected(&mut a).is_empty());
     }
 
     #[test]

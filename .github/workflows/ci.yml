@@ -36,6 +36,11 @@ jobs:
       - name: Tests
         id: unit
         run: cargo test --locked
+      - name: Lua plugin tests
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq luajit
+          luajit tests/lua_unit.lua
       - name: Installer test
         run: bash scripts/install-test.sh
       - name: Install verified Rex 1.0.1 (API 31)
