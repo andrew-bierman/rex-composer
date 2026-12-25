@@ -49,4 +49,12 @@ describe("composer-utils", () => {
     expect(isOnLastLine(text, 13)).toBe(true);
     expect(isOnLastLine(text, text.length)).toBe(true);
   });
+
+  test("isOnFirstLine at the very start of a draft that begins with a newline", () => {
+    expect(isOnFirstLine("\nsecond", 0)).toBe(true);
+    expect(isOnFirstLine("\nsecond", 1)).toBe(false);
+    expect(isOnFirstLine("", 0)).toBe(true);
+    expect(isOnLastLine("first\n", 5)).toBe(false);
+    expect(isOnLastLine("first\n", 6)).toBe(true);
+  });
 });

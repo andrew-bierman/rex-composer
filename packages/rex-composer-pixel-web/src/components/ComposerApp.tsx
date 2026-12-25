@@ -32,7 +32,7 @@ import {
   isOnLastLine,
   type HighlightLang,
 } from "../lib/composer-utils";
-import { highlightCode } from "../lib/highlight";
+import { highlightCode, previewHtml } from "../lib/highlight";
 import {
   applyTheme,
   parseThemeParams,
@@ -151,6 +151,11 @@ export function ComposerApp() {
     document.documentElement.classList.toggle("transparent-window", state.transparent);
   }, [state.transparent]);
 
+  // Read through a ref: picking a language must not run the effect below
+  // again, which would reset the Enter toggle to the server default.
+  const langTouchedRef = useRef(langTouched);
+  langTouchedRef.current = langTouched;
+
   // Initial fetch + SSE subscription
   useEffect(() => {
     let active = true;
@@ -159,7 +164,7 @@ export function ComposerApp() {
         if (!active) return;
         setState(initial);
         setEnter(initial.defaultEnter);
-        if (!langTouched) {
+        if (!langTouchedRef.current) {
           setLang(defaultLangForTarget(initial.target.kind));
         }
       })
@@ -183,7 +188,7 @@ export function ComposerApp() {
       active = false;
       unsubscribe();
     };
-  }, [langTouched]);
+  }, []);
 
   // Focus textarea on mount
   useEffect(() => {
@@ -569,9 +574,7 @@ export function ComposerApp() {
               <div
                 className="composer-editor-layer composer-shiki-pre composer-editor-pad min-h-0 w-full flex-1 overflow-auto select-text"
                 dangerouslySetInnerHTML={{
-                  __html:
-                    highlightedHtml ||
-                    `<pre class="shiki"><code>${text || "Nothing to preview"}</code></pre>`,
+                  __html: previewHtml(highlightedHtml, text),
                 }}
               />
             ) : (

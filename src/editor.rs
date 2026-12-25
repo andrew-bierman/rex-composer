@@ -12,11 +12,14 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const AUTO_EDITORS: &[&str] = &["edit", "msedit", "micro", "fresh"];
 const SYSTEM_FALLBACK_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
 static DRAFT_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// The draft the editor has open now, for `discard_unsaved_draft`.
+static OPEN_DRAFT: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 struct SearchEnv<'a> {
     path_env: Option<&'a OsStr>,
@@ -314,6 +317,8 @@ pub fn deliver_draft<F>(raw: &str, cfg: &ExternalConfig, rex: &dyn Rex, mut conf
 where
     F: FnMut(&str) -> bool,
 {
+    // Some editors start a file with a byte order mark. It is not part of the text.
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     if send::normalize(raw).is_none() {
         return Ok(ExternalOutcome::Empty);
     }
@@ -367,6 +372,17 @@ pub fn run_external(editor: &ResolvedEditor, cfg: &ExternalConfig, rex: &dyn Rex
     run_external_in(editor, cfg, rex, &drafts_dir(), prompt_confirm)
 }
 
+/// Remove the draft the editor has open if no text was ever saved into it.
+/// For a signal that ends the process (the pane was closed mid-edit): no
+/// destructor runs then, and the empty file would stay in the drafts directory.
+/// A draft with text in it is the user's and stays.
+pub fn discard_unsaved_draft() {
+    let Some(path) = OPEN_DRAFT.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
+    if std::fs::read(&path).is_ok_and(|bytes| bytes.trim_ascii().is_empty()) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn run_external_in(
     editor: &ResolvedEditor,
     cfg: &ExternalConfig,
@@ -376,6 +392,7 @@ fn run_external_in(
 ) -> Result<Option<PathBuf>> {
     loop {
         let draft = DraftFile::create_in(dir)?;
+        *OPEN_DRAFT.lock().unwrap_or_else(PoisonError::into_inner) = Some(draft.path().to_path_buf());
         let status = Command::new(&editor.program)
             .args(&editor.extra_args)
             .arg(draft.path())
@@ -626,6 +643,18 @@ mod tests {
         assert!(cfg.paths.own.is_file());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_byte_order_mark_the_editor_wrote_is_not_sent() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let cfg = test_cfg(dir.path());
+        let rex = MockRex::shell();
+        assert_eq!(deliver_draft("\u{feff}echo hi\r\n", &cfg, &rex, |_| true).unwrap(), ExternalOutcome::Delivered(1));
+        assert_eq!(rex.pasted.borrow().as_slice(), &["echo hi"]);
+        // A file holding nothing but the mark is an empty draft.
+        assert_eq!(deliver_draft("\u{feff}\n", &cfg, &rex, |_| true).unwrap(), ExternalOutcome::Empty);
+        assert_eq!(rex.pasted.borrow().len(), 1);
     }
 
     #[test]

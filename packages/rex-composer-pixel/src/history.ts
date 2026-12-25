@@ -84,17 +84,32 @@ export function readHistory(filePath: string, limit = 200): HistoryEntry[] {
   return deduped;
 }
 
+/**
+ * As in src/history.rs: sends are stored in plaintext, so a shell with
+ * bracketed paste off is left out. A `bash -c` script reading a password
+ * looks like a prompt otherwise.
+ */
 export function shouldRecordHistory(
   text: string,
   kind: TargetKind,
   enabled: boolean,
+  bracketedPaste: boolean,
 ): boolean {
   return (
     enabled &&
     !text.startsWith(" ") &&
     !text.startsWith("\t") &&
-    (kind === "shell" || kind === "agent")
+    ((kind === "shell" && bracketedPaste) || kind === "agent")
   );
+}
+
+/** Whether the last line was torn: the file does not end in a newline. */
+function endsMidLine(fd: number): boolean {
+  const size = fs.fstatSync(fd).size;
+  if (size === 0) return false;
+  const last = Buffer.alloc(1);
+  fs.readSync(fd, last, 0, 1, size - 1);
+  return last[0] !== 0x0a;
 }
 
 export function appendHistory(
@@ -112,9 +127,12 @@ export function appendHistory(
     text,
     cwd,
   });
-  const fd = fs.openSync(filePath, "a", 0o600);
+  // Read access shows whether the last line was torn.
+  const fd = fs.openSync(filePath, "a+", 0o600);
   try {
-    fs.writeSync(fd, `${rec}\n`, undefined, "utf8");
+    // After a torn last line, start on a fresh line, or both records would be
+    // unreadable. One write, so composers sending at once do not interleave.
+    fs.writeSync(fd, `${endsMidLine(fd) ? "\n" : ""}${rec}\n`, undefined, "utf8");
     if (process.platform !== "win32") {
       try {
         fs.fchmodSync(fd, 0o600);

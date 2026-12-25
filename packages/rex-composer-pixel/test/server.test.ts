@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type { RexTransport } from "../src/rex";
@@ -246,6 +247,142 @@ describe("bridge server", () => {
     release();
     expect((await first).status).toBe(200);
     expect(pasted).toEqual(["one"]);
+  });
+
+  function raw(port: number, request: string): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const socket = net.connect(port, "127.0.0.1", () => socket.write(request));
+      let out = "";
+      socket.on("data", (chunk) => {
+        out += chunk.toString("utf8");
+      });
+      socket.on("close", () => resolve(out));
+      socket.on("error", reject);
+    });
+  }
+
+  test("a rebound host name is refused even with the token", async () => {
+    const { calls } = await start();
+    const { port, token } = server!;
+    const body = JSON.stringify({ text: "ls", enter: true });
+    const post = (host: string) =>
+      raw(
+        port,
+        `POST /api/submit HTTP/1.1\r\nHost: ${host}\r\nOrigin: http://${host}\r\nX-Rex-Token: ${token}\r\n` +
+          `Content-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`,
+      );
+    expect(await post(`evil.example:${port}`)).toStartWith("HTTP/1.1 403");
+    expect(await post(`127.0.0.1.evil.example:${port}`)).toStartWith("HTTP/1.1 403");
+    expect(await post(`127.0.0.1:${port + 1}`)).toStartWith("HTTP/1.1 403");
+    expect(calls).toEqual([]);
+    expect(await post(`localhost:${port}`)).toStartWith("HTTP/1.1 200");
+    expect(await post(`127.0.0.1:${port}`)).toStartWith("HTTP/1.1 200");
+    expect(calls).toEqual(["paste:ls", "enter", "paste:ls", "enter"]);
+  });
+
+  test("a body of null, a request without Host, and a throwing transport all answer in JSON", async () => {
+    const { calls } = await start({
+      focusOrigin: () => {
+        throw new Error("secret /home/someone/path");
+      },
+    });
+    const { port, token, origin } = server!;
+    const nul = await fetch(`${origin}/api/submit`, {
+      method: "POST",
+      headers: { "X-Rex-Token": token },
+      body: "null",
+    });
+    expect(nul.status).toBe(400);
+    expect(await nul.json()).toEqual({ ok: false, error: "Missing text field" });
+
+    const noHost = await raw(port, `GET /api/state HTTP/1.0\r\nX-Rex-Token: ${token}\r\n\r\n`);
+    expect(noHost).toStartWith("HTTP/1.1 400");
+    expect(noHost).toContain('{"ok":false,"error":"Bad Request"}');
+
+    // Anything the handler does not catch: this transport throws before it
+    // returns a promise, which the cancel route does not expect.
+    const thrown = await fetch(`${origin}/api/cancel`, { method: "POST", headers: { "X-Rex-Token": token } });
+    expect(thrown.status).toBe(500);
+    expect(thrown.headers.get("Content-Type")).toContain("application/json");
+    expect(await thrown.json()).toEqual({ ok: false, error: "Internal error" });
+    expect(calls).toEqual([]);
+  });
+
+  test("enter must be a boolean when given", async () => {
+    const { calls } = await start();
+    const send = (body: unknown) =>
+      fetch(`${server!.origin}/api/submit`, {
+        method: "POST",
+        headers: { "X-Rex-Token": server!.token },
+        body: JSON.stringify(body),
+      });
+    expect((await send({ text: "ls", enter: "false" })).status).toBe(400);
+    expect((await send({ text: "ls", enter: 0 })).status).toBe(400);
+    expect((await send({ text: "ls", enter: null })).status).toBe(400);
+    expect(calls).toEqual([]);
+    expect((await send({ text: "ls", enter: false })).status).toBe(200);
+    expect((await send({ text: "ls" })).status).toBe(200);
+    expect(calls).toEqual(["paste:ls", "paste:ls", "enter"]);
+  });
+
+  test("a cancel that lands while the target is being looked at stops that send", async () => {
+    let release = () => {};
+    let looking = () => {};
+    let gated = false;
+    const { calls, submit } = await start({
+      modes: async () => {
+        if (gated) {
+          const asked = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          looking();
+          await asked;
+        }
+        return { bracketedPaste: true };
+      },
+    });
+    gated = true;
+    const started = new Promise<void>((resolve) => {
+      looking = resolve;
+    });
+    const pending = submit("ls");
+    await started;
+    const cancel = await fetch(`${server!.origin}/api/cancel`, {
+      method: "POST",
+      headers: { "X-Rex-Token": server!.token },
+    });
+    expect(cancel.status).toBe(200);
+    release();
+    expect((await pending).status).toBe(409);
+    expect((await submit("ls")).status).toBe(409);
+    expect(calls).toEqual([]);
+  });
+
+  test("a shell with bracketed paste off is sent to but not remembered", async () => {
+    const { calls, submit, historyFile } = await start({ modes: async () => ({ bracketedPaste: false }) });
+    expect((await submit("hunter2")).status).toBe(200);
+    expect(calls).toEqual(["paste:hunter2", "enter"]);
+    expect(fs.existsSync(historyFile)).toBe(false);
+  });
+
+  test("a second server on the same port fails to start", async () => {
+    await start();
+    const first = server!;
+    await expect(
+      startBridgeServer({
+        transport: {
+          process: async () => ({}),
+          modes: async () => ({ bracketedPaste: true }),
+          paste: async () => {},
+          pressEnter: async () => {},
+          focusOrigin: async () => {},
+        },
+        session: "session:2",
+        target: "block:2",
+        port: first.port,
+        noHistory: true,
+      }),
+    ).rejects.toThrow();
   });
 
   test("a page on another local port cannot submit with our cookie", async () => {

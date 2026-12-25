@@ -108,7 +108,11 @@ def run_test(repo_root: Path, rex_bin: str, sidecar_bin: Path):
                 endpoint,
                 "--state-dir",
                 str(state_dir),
+                "--block-dir",
+                str(root / "blocks"),
                 "--restore=false",
+                "--tailscale=false",
+                "--no-fs",
                 "--config",
                 str(init_lua),
                 "--log-level",
@@ -163,6 +167,16 @@ def run_test(repo_root: Path, rex_bin: str, sidecar_bin: Path):
                         return screen
                     time.sleep(0.15)
 
+            def open_blocks():
+                view = json.loads(rex_cmd("api", "call", "session.view", json.dumps({"session_id": sid})).stdout)
+                return {b["block_id"] for w in view["windows"] for l in w["layers"] for b in l["blocks"]}
+
+            def wait_closed(block):
+                deadline = time.monotonic() + 15
+                while block in open_blocks():
+                    assert time.monotonic() < deadline, f"{block} did not close"
+                    time.sleep(0.1)
+
             # 1. composer_open (built-in editor) resolves ~/.local/bin/rex-composer under minimal PATH
             #    and connects cleanly to the target pane.
             opened = json.loads(
@@ -181,6 +195,7 @@ def run_test(repo_root: Path, rex_bin: str, sidecar_bin: Path):
             rex_cmd("send-key", "-s", sid, "-b", comp_bid, "enter")
             origin_cap = wait_screen(bid, "composer-e2e-ok")
             assert "composer-e2e-ok" in origin_cap, f"origin pane did not receive composer text:\n{origin_cap}"
+            wait_closed(comp_bid)
             print("PASS 2/10: composer_open -> typed & sent command to origin pane")
 
             # 3. composer_open_bare (explicit bare bin = "rex-composer" under minimal PATH).
@@ -198,6 +213,11 @@ def run_test(repo_root: Path, rex_bin: str, sidecar_bin: Path):
             r_bad_after = rex_cmd("do", "composer_open", "-s", sid, "-b", bid, "--json", "after=bogus", check=False)
             r_bad_ratio = rex_cmd("do", "composer_open", "-s", sid, "-b", bid, "--json", "ratio=1.5", check=False)
             assert r_miss.returncode != 0 and r_bad_after.returncode != 0 and r_bad_ratio.returncode != 0
+            # Each must fail for its own reason, and none may leave a pane behind.
+            assert "not usable at /nonexistent/rex-composer-missing" in r_miss.stderr, r_miss.stderr
+            assert "invalid after=bogus" in r_bad_after.stderr, r_bad_after.stderr
+            assert "ratio must be between 0 and 1" in r_bad_ratio.stderr, r_bad_ratio.stderr
+            assert open_blocks() == {bid, comp_bid2}, f"a refused call opened a pane: {open_blocks()}"
             print("PASS 4/10: composer_open rejects missing binary and invalid after/ratio before new_split")
 
             # 5. Targeting another rex-composer pane refuses instead of opening a nested composer.
@@ -253,10 +273,12 @@ def run_test(repo_root: Path, rex_bin: str, sidecar_bin: Path):
             print("PASS 8/10: external editor multiline draft delivered & draft file cleaned up")
 
             # 9. Empty and cancelled external editor runs are no-ops and clean up drafts.
-            rex_cmd("do", "composer_open", "-s", sid, "-b", bid, "--json", "editor=mock-empty-editor")
-            time.sleep(0.6)
-            rex_cmd("do", "composer_open", "-s", sid, "-b", bid, "--json", "editor=mock-cancel-editor")
-            time.sleep(0.6)
+            # Wait for each composer to finish: a fixed sleep can end before a wrong send starts.
+            for noop_editor in ("mock-empty-editor", "mock-cancel-editor"):
+                opened_noop = json.loads(
+                    rex_cmd("do", "composer_open", "-s", sid, "-b", bid, "--json", f"editor={noop_editor}").stdout
+                )
+                wait_closed(opened_noop["block_ids"][0])
             origin_noop = rex_cmd("capture", "-s", sid, "-b", bid, "--trim").stdout
             assert "should-not-send" not in origin_noop, f"cancelled editor unexpectedly delivered:\n{origin_noop}"
             assert list(drafts_dir.iterdir()) == [], f"drafts dir not empty after noop: {list(drafts_dir.iterdir())}"
@@ -301,6 +323,7 @@ def run_test(repo_root: Path, rex_bin: str, sidecar_bin: Path):
                     server.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     os.killpg(server.pid, signal.SIGKILL)
+                    server.wait()
 
 
 if __name__ == "__main__":

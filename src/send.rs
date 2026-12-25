@@ -87,6 +87,11 @@ pub fn plan(text: &str, target: &TargetInfo, modes: &Modes, mode: ConfirmMode, e
         ConfirmMode::Auto if !modes.bracketed_paste && !multiline && text.contains('\t') => {
             Some("target has bracketed paste off: a tab may trigger completion".to_string())
         }
+        // A shell started by the pane's shell, with bracketed paste off, is most
+        // often a script on `read` ("Really delete? "): Enter would answer it.
+        ConfirmMode::Auto if !multiline && target.subshell && !modes.bracketed_paste => {
+            Some("a script may be waiting for input here, not a prompt (bracketed paste is off)".to_string())
+        }
         ConfirmMode::Auto if !multiline => unsure_target(),
         ConfirmMode::Auto if !modes.bracketed_paste => {
             Some("target has bracketed paste off: every newline will run as Enter".to_string())
@@ -125,7 +130,7 @@ mod tests {
     use super::*;
 
     fn t(kind: Kind) -> TargetInfo {
-        TargetInfo { kind, name: "proc".into(), cwd: None, home: None }
+        TargetInfo { kind, name: "proc".into(), cwd: None, home: None, subshell: false }
     }
     fn modes(bp: bool) -> Modes {
         Modes { bracketed_paste: bp }
@@ -176,6 +181,16 @@ mod tests {
         for k in [Kind::Shell, Kind::Agent("claude".into())] {
             assert!(plan("ls", &t(k), &modes(false), ConfirmMode::Auto, true).unwrap().confirm.is_none());
         }
+    }
+
+    #[test]
+    fn single_line_to_a_shell_that_may_be_a_script_confirms_in_auto() {
+        let script = TargetInfo { subshell: true, ..t(Kind::Shell) };
+        let ask = |bp, mode| plan("y", &script, &modes(bp), mode, true).unwrap().confirm;
+        assert!(ask(false, ConfirmMode::Auto).unwrap().contains("script"));
+        // A nested interactive shell turns bracketed paste on at its prompt.
+        assert_eq!(ask(true, ConfirmMode::Auto), None);
+        assert_eq!(ask(false, ConfirmMode::Never), None);
     }
 
     #[test]

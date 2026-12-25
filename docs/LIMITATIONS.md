@@ -16,10 +16,11 @@ All unit tests use a fake `rex` and fake pane output. The end-to-end tests (`scr
 - **focus with a real client.** Closing refocuses the origin pane. In the smoke session focus returned, but no client was attached.
 - **zsh and fish files, and the real ledger.** Only fixtures. One ledger line is copied from rex-ledger's docs. rex-ledger's schema is not final, and no ledger written by a running hook was read. The adapter reads `<dir>/commands/*.jsonl` with millisecond `ts`.
 - **the file watcher** that marks history stale when the ledger changes.
-- **`rex.bind` through `key`.** `rex config check` accepts it. The smoke test only used `rex do`. A key-bound function gets 5 seconds; this one needs well under 1.
+- **`rex.bind` through `key` with a physical key press.** `tests/plugin_e2e.py` checks the binding in `rex keymap` and a key-origin `client.action` call; a real key press was not tried. A key-bound function gets 5 seconds; this one needs well under 1.
 
 ## Known limits
 
+- Backspace, Delete and the arrow keys work per code point, not per grapheme: Backspace on a joined emoji or an accented letter built from a combining mark removes one part of it.
 - A mouse click after a joined emoji (such as a family emoji) puts the cursor a few characters too far left, and clicks do not work past line or column 65,535.
 - **The mouse is captured.** Terminal-native selection needs `Shift` (or `Option` on macOS terminals) held while dragging, or `mouse = false`. See [KEYS.md](KEYS.md).
 - Same session only. The sidecar talks to the server it started on. Remote servers (`-S`) and cross-session targets are not handled.

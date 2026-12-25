@@ -48,7 +48,7 @@ impl Clipboard for SystemClipboard {
         let text = text.to_owned();
         let (done, finished) = mpsc::channel();
         std::thread::spawn(move || {
-            copy_with_helper(&text);
+            copy_with_helper(WRITERS, &text);
             let _ = done.send(());
         });
         // Usually done in milliseconds. Waiting keeps a quick exit from cutting the copy short.
@@ -56,18 +56,23 @@ impl Clipboard for SystemClipboard {
     }
 
     fn read(&self) -> Option<String> {
-        READERS.iter().find_map(|argv| {
-            let mut cmd = Command::new(argv[0]);
-            cmd.args(&argv[1..]);
-            // The tool waits on whichever program owns the selection, which may be hung.
-            let out = proc::run(cmd, None, READ_LIMIT).ok().filter(|o| o.status.success())?;
-            String::from_utf8(out.stdout).ok()
-        })
+        read_with_helper(READERS, READ_LIMIT)
     }
 }
 
-fn copy_with_helper(text: &str) {
-    for argv in WRITERS {
+/// The output of the first of `readers` that runs, succeeds and prints text.
+fn read_with_helper(readers: &[&[&str]], limit: Duration) -> Option<String> {
+    readers.iter().find_map(|argv| {
+        let mut cmd = Command::new(argv[0]);
+        cmd.args(&argv[1..]);
+        // The tool waits on whichever program owns the selection, which may be hung.
+        let out = proc::run(cmd, None, limit).ok().filter(|o| o.status.success())?;
+        String::from_utf8(out.stdout).ok()
+    })
+}
+
+fn copy_with_helper(writers: &[&[&str]], text: &str) {
+    for argv in writers {
         let spawned = Command::new(argv[0])
             .args(&argv[1..])
             .stdin(Stdio::piped())
@@ -88,6 +93,64 @@ fn copy_with_helper(text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fake clipboard tools in a scratch directory, so no test touches the real
+    /// clipboard. Each takes the path of a file to copy into or print from.
+    #[cfg(unix)]
+    struct Tools(tempfile::TempDir);
+
+    #[cfg(unix)]
+    impl Tools {
+        fn new() -> Self {
+            Self(tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap())
+        }
+
+        fn path(&self, name: &str) -> String {
+            self.0.path().join(name).to_str().unwrap().to_owned()
+        }
+
+        fn tool(&self, name: &str, body: &str) -> String {
+            use std::os::unix::fs::PermissionsExt;
+            let path = self.path(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_skips_missing_and_failing_helpers_and_stops_at_the_first_that_works() {
+        let tools = Tools::new();
+        let (missing, clip, late) = (tools.path("absent"), tools.path("clip"), tools.path("late"));
+        // Fails the way wl-copy does without a compositor: after taking its input.
+        let failing = tools.tool("failing", "cat > /dev/null; exit 1");
+        let rejecting = tools.tool("rejecting", "exit 1");
+        let working = tools.tool("working", "cat > \"$1\"");
+        let text = format!("-n --help \u{e9}\n{}", "long line\n".repeat(100_000));
+        copy_with_helper(&[&[&missing], &[&failing], &[&rejecting], &[&working, &clip], &[&working, &late]], &text);
+        assert_eq!(std::fs::read_to_string(&clip).unwrap(), text, "bytes on stdin, exact, nothing in argv");
+        assert!(!std::path::Path::new(&late).exists(), "one helper is enough");
+        // No helper at all is not an error: OSC 52 is still on its way.
+        copy_with_helper(&[&[&missing], &[&rejecting]], "x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_falls_through_helpers_that_are_missing_failing_hung_or_not_text() {
+        let tools = Tools::new();
+        let missing = tools.path("absent");
+        let failing = tools.tool("failing", "echo stale; echo 'Nothing is copied' >&2; exit 1");
+        let hung = tools.tool("hung", "exec sleep 30");
+        let binary = tools.tool("binary", "printf '\\211PNG\\377'");
+        let working = tools.tool("working", "printf 'caf\\303\\251\\nline two'");
+        let limit = Duration::from_millis(300);
+        let start = std::time::Instant::now();
+        let got = read_with_helper(&[&[&missing], &[&failing], &[&hung], &[&binary], &[&working]], limit);
+        assert_eq!(got.as_deref(), Some("caf\u{e9}\nline two"));
+        assert!(start.elapsed() < Duration::from_secs(10), "a hung helper is cut off at the limit");
+        assert_eq!(read_with_helper(&[&[&missing], &[&failing], &[&binary]], limit), None);
+    }
 
     #[test]
     fn osc52_is_base64_with_st_terminator() {

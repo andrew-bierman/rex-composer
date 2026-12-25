@@ -46,7 +46,13 @@ describe("compiled dist/rex-composer-pixel binary & CLI", () => {
       {
         stdout: "pipe",
         stderr: "pipe",
-        env: { ...process.env, REX_BIN_DIR: "/nonexistent-rex-dir" },
+        // A bare PATH and HOME so no real `rex` can be found and queried.
+        env: {
+          PATH: "/usr/bin:/bin",
+          HOME: "/nonexistent-rex-home",
+          REX_BIN_DIR: "/nonexistent-rex-dir",
+          ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}),
+        },
       },
     );
 
@@ -107,6 +113,21 @@ describe("compiled dist/rex-composer-pixel binary & CLI", () => {
       enter: false,
       transparent: true,
       noHistory: true,
+    });
+  });
+
+  test("parseCliArgs takes digits only for --port and --enter-delay-ms", () => {
+    const base = ["serve", "--target", "block:1", "--session", "session:1"];
+    for (const bad of ["", " ", "0x50", "1e3", "80.0", "+80", "-1", "65536", "8o"]) {
+      expect(() => parseCliArgs([...base, "--port", bad])).toThrow(`Invalid port: ${bad}`);
+    }
+    for (const bad of ["", " ", "0x10", "1e3", "1.5", "-1"]) {
+      expect(() => parseCliArgs([...base, "--enter-delay-ms", bad])).toThrow("Invalid --enter-delay-ms");
+    }
+    expect(parseCliArgs([...base, "--port", "0"]).port).toBe(0);
+    expect(parseCliArgs([...base, "--port", "65535", "--enter-delay-ms", "0"])).toMatchObject({
+      port: 65535,
+      enterDelayMs: 0,
     });
   });
 

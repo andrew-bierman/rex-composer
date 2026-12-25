@@ -26,7 +26,7 @@
 | `transparent` | `true` | Transparent pixel window. |
 | `theme` | none | Pixel theme preset. |
 
-A wrong type or value fails `rex config check`. An unknown option name is ignored, with a warning in the Rex server log.
+A wrong type or value fails `rex config check`. An unknown option name is ignored, with a warning on the Rex server's stderr (its log) and from `rex config check`. `agents` must be a list of names that are not empty and do not start with `-`.
 
 ## How it works
 
@@ -54,7 +54,7 @@ With `confirm = "auto"` the composer asks before sending when the risk is real:
 | Other foreground program, or unknown (even one line) | Ask. It may be vim, a password prompt or a REPL. |
 | Multi-line, or text with a tab, to any target with bracketed paste off | Ask. Each newline would run as Enter, and a tab may trigger completion. |
 
-Agent detection is exact: the foreground executable name (or argv0) is an agent name, or `node`, `bun` or `deno` runs a script named for the agent or installed in an agent's npm package. A shell running a script, and lookalikes such as `claude-deploy.sh`, count as "running" and ask.
+Agent detection is exact: the foreground executable name (or argv0) is an agent name, or `node`, `bun` or `deno` runs a script named for the agent or installed in an agent's npm package. A shell running a script, and lookalikes such as `claude-deploy.sh`, count as "running" and ask. Rex 1.0.1 on Linux does not report the script for `sh x.sh` or `bash -c …`, so a foreground shell that the pane's own shell started, with bracketed paste off, also asks, even for one line. A pane whose own shell runs the `read` builtin still looks like a prompt.
 
 ## History
 

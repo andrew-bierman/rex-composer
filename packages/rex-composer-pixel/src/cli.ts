@@ -54,6 +54,11 @@ export interface ParsedArgs {
   port: number;
 }
 
+/** Digits only. `Number` also takes "", " ", "0x10" and "1e3". */
+function parseCount(raw: string): number {
+  return /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+}
+
 export function parseCliArgs(argv: string[]): ParsedArgs {
   const defaults: ParsedArgs = {
     command: "help",
@@ -108,7 +113,7 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
       parsed.confirm = val;
     } else if (arg === "--enter-delay-ms") {
       if (i + 1 >= argv.length) throw new Error("--enter-delay-ms requires a number.");
-      const val = Number(argv[++i]);
+      const val = parseCount(argv[++i]);
       if (!Number.isInteger(val) || val < 0) {
         throw new Error(`Invalid --enter-delay-ms: ${argv[i]}`);
       }
@@ -130,7 +135,7 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
       parsed.extraAgents.push(argv[++i]);
     } else if (arg === "--port") {
       if (i + 1 >= argv.length) throw new Error("--port requires a port number.");
-      const val = Number(argv[++i]);
+      const val = parseCount(argv[++i]);
       if (!Number.isInteger(val) || val < 0 || val > 65535) {
         throw new Error(`Invalid port: ${argv[i]}`);
       }

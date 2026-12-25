@@ -9,6 +9,8 @@ use serde::Deserialize;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Proc {
+    /// Only compared, never read as a number, so any JSON type is accepted.
+    pub pid: Option<serde_json::Value>,
     pub name: Option<String>,
     pub argv0: Option<String>,
     /// Set by Rex for interpreters (`node /path/to/cli.js` gives the script).
@@ -70,11 +72,17 @@ pub struct TargetInfo {
     pub name: String,
     pub cwd: Option<String>,
     pub home: Option<String>,
+    /// The foreground shell is not the pane's own shell but one that shell
+    /// started. With bracketed paste off that is usually a script waiting on
+    /// `read`, not a prompt. OBSERVED on Rex 1.0.1 (API 31), Linux: `process`
+    /// gives no `script` for `sh deploy.sh`, `bash -c ...` or a `#!/bin/sh`
+    /// file, so the foreground looks exactly like a prompt's.
+    pub subshell: bool,
 }
 
 impl TargetInfo {
     pub fn unknown() -> Self {
-        Self { kind: Kind::Unknown, name: "?".into(), cwd: None, home: None }
+        Self { kind: Kind::Unknown, name: "?".into(), cwd: None, home: None, subshell: false }
     }
 
     /// cwd with the home directory shortened to `~`.
@@ -107,12 +115,19 @@ fn stem(path: &str) -> String {
     }
 }
 
+fn is_shell(p: &Proc) -> bool {
+    p.name.as_deref().is_some_and(|name| SHELLS.contains(&stem(name.trim_start_matches('-')).as_str()))
+}
+
 /// An installed npm package directory for the agent, such as
 /// `.../node_modules/@anthropic-ai/claude-code/cli.js` or `.../gemini-cli/...`.
 fn in_agent_package(script: &str, agent: &str) -> bool {
     let parts: Vec<&str> = script.split('/').collect();
     let Some(i) = parts.iter().rposition(|p| *p == "node_modules") else { return false };
-    parts[i + 1..parts.len().saturating_sub(1)].iter().any(|dir| {
+    // Directories between `node_modules` and the file. None when the path ends
+    // at `node_modules` itself: the range would run backwards.
+    let dirs = parts.get(i + 1..parts.len() - 1).unwrap_or_default();
+    dirs.iter().any(|dir| {
         let d = dir.to_lowercase();
         d == agent || d == format!("{agent}-code") || d == format!("{agent}-cli")
     })
@@ -155,9 +170,12 @@ pub fn classify(reply: &ProcessReply, agents: &[String]) -> TargetInfo {
     let fg = reply.foreground.as_ref().or(reply.child.as_ref());
     let Some(fg) = fg else { return TargetInfo::unknown() };
     let name = fg.name.clone().unwrap_or_else(|| "?".into());
-    let shell_stem = stem(name.trim_start_matches('-'));
-    let is_shell = SHELLS.contains(&shell_stem.as_str());
-    let kind = if is_shell {
+    let shell = is_shell(fg);
+    // Under macOS `login` the pane's child is not a shell, so its login shell
+    // does not count as started by another one.
+    let subshell = shell
+        && reply.child.as_ref().is_some_and(|c| is_shell(c) && c.pid.is_some() && fg.pid.is_some() && c.pid != fg.pid);
+    let kind = if shell {
         if fg.script.is_none() { Kind::Shell } else { Kind::Other }
     } else if let Some(a) = match_agent(fg, agents) {
         Kind::Agent(a)
@@ -165,7 +183,7 @@ pub fn classify(reply: &ProcessReply, agents: &[String]) -> TargetInfo {
         Kind::Other
     };
     let cwd = fg.cwd.clone().or_else(|| reply.child.as_ref().and_then(|c| c.cwd.clone()));
-    TargetInfo { kind, name, cwd, home: reply.home.clone() }
+    TargetInfo { kind, name, cwd, home: reply.home.clone(), subshell }
 }
 
 #[cfg(test)]
@@ -249,6 +267,43 @@ mod tests {
             agent_kind(r#"{"foreground":{"name":"bun","script":"/x/claude.js"}}"#),
             Kind::Agent("claude".into())
         );
+    }
+
+    #[test]
+    fn a_script_path_that_ends_at_node_modules_is_not_an_agent() {
+        // Used to panic: the package-directory range ran backwards.
+        for script in ["node_modules", "/srv/app/node_modules", "/srv/node_modules/", "/"] {
+            let j = format!(r#"{{"foreground":{{"name":"node","script":"{script}"}}}}"#);
+            assert_eq!(agent_kind(&j), Kind::Other, "{script}");
+        }
+        assert_eq!(
+            agent_kind(r#"{"foreground":{"name":"node","script":"/srv/node_modules/claude/cli.js"}}"#),
+            Kind::Agent("claude".into())
+        );
+    }
+
+    #[test]
+    fn a_shell_started_by_the_panes_shell_is_marked() {
+        // Shapes as Rex 1.0.1 (API 31) returned them on Linux, trimmed.
+        let prompt = r#"{"child":{"pid":7,"name":"bash","argv0":"/usr/bin/bash"},"foreground":{"pid":7,"name":"bash","argv0":"/usr/bin/bash"}}"#;
+        let sh_script = r#"{"child":{"pid":7,"name":"bash","argv0":"/usr/bin/bash"},"foreground":{"pid":9,"name":"bash","invoked_path":"/usr/bin/sh","argv0":"sh"},"ancestors":[{"pid":7,"name":"bash"}]}"#;
+        let shebang = r#"{"child":{"pid":7,"name":"bash"},"foreground":{"pid":9,"name":"bash","path":"/usr/bin/bash","argv0":"/bin/sh"}}"#;
+        let under_login = r#"{"child":{"pid":7,"name":"login"},"foreground":{"pid":9,"name":"zsh","argv0":"-zsh"}}"#;
+        let no_pids = r#"{"child":{"name":"bash"},"foreground":{"name":"bash"}}"#;
+        let sleep = r#"{"child":{"pid":7,"name":"bash"},"foreground":{"pid":9,"name":"sleep"}}"#;
+        for (json, subshell) in [
+            (prompt, false),
+            (sh_script, true),
+            (shebang, true),
+            (under_login, false),
+            (no_pids, false),
+            (sleep, false),
+        ] {
+            let t = classify(&parse(json), &agents());
+            assert_eq!(t.subshell, subshell, "{json}");
+            assert_eq!(t.kind == Kind::Shell, json != sleep, "{json}");
+        }
+        assert!(!classify(&parse(r#"{"foreground":{"pid":"9","name":"bash"}}"#), &agents()).subshell);
     }
 
     #[test]
