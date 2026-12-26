@@ -258,6 +258,9 @@ for _, delay in ipairs({ -1, 1.5, "80" }) do
 end
 
 assert_throws(function() M.setup({ panel_bounds = { 0.5, 0.5, 0.8, 0.8 } }) end, "fit in the window", "panel outside window")
+-- NaN fails every comparison, so a range check written as `v < 0 or v > 1` lets it through.
+assert_throws(function() M.setup({ panel_bounds = { 0, 0, 0 / 0, 0.5 } }) end, "between 0 and 1", "NaN panel_bounds width")
+assert_throws(function() M.setup({ panel_bounds = { 0 / 0, 0, 0.5, 0.5 } }) end, "between 0 and 1", "NaN panel_bounds x")
 assert_throws(function() M.setup({ ratio = 2 }) end, "ratio must be", "setup ratio")
 assert_throws(function() M.setup({ after = "cloze" }) end, "invalid after", "setup after")
 assert_throws(function() M.setup({ ledger_dir = 5 }) end, "ledger_dir must be a string", "setup ledger_dir")
