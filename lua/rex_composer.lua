@@ -160,8 +160,9 @@ local function active_marker_dirs(history_file)
   local dirs = {}
   if type(history_file) == "string" and history_file ~= "" then
     local expanded = expand_home(history_file)
+    -- "/hist.jsonl" has the parent "" here, which is "/" to the sidecar.
     local parent = expanded:match("^(.*)/[^/]+$")
-    dirs[#dirs + 1] = (parent and parent ~= "" and parent or ".") .. "/active"
+    dirs[#dirs + 1] = (parent or ".") .. "/active"
     return dirs
   end
   local xdg = os.getenv and os.getenv("XDG_DATA_HOME")
