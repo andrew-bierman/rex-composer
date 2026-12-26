@@ -18,7 +18,8 @@ use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// In order of preference when the same command has the same time in two sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Source {
     Composer,
     Ledger,
@@ -358,12 +359,13 @@ impl History {
 }
 
 /// Order newest first and drop older duplicates. Timestamped entries sort by
-/// time; untimestamped ones (bash without HISTTIMEFORMAT) follow, latest file
-/// line first.
+/// time, and within one source the later line wins a tie: shells stamp whole
+/// seconds. Untimestamped ones (bash without HISTTIMEFORMAT) follow, latest
+/// file line first.
 fn merge(all: Vec<Entry>) -> Vec<Entry> {
     let mut indexed: Vec<(usize, Entry)> = all.into_iter().enumerate().collect();
     indexed.sort_by(|(ia, a), (ib, b)| match (a.ts, b.ts) {
-        (Some(x), Some(y)) => y.total_cmp(&x),
+        (Some(x), Some(y)) => y.total_cmp(&x).then(a.source.cmp(&b.source)).then(ib.cmp(ia)),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => ib.cmp(ia),
@@ -416,6 +418,20 @@ mod tests {
         ]);
         let t: Vec<_> = m.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(t, ["pwd", "ls", "old"]);
+    }
+
+    #[test]
+    fn commands_from_the_same_second_keep_newest_first() {
+        // Shells stamp whole seconds, so commands run together share one.
+        let dir = tmp();
+        let bash = dir.path().join(".bash_history");
+        std::fs::write(&bash, "#100\nolder\n#200\nfirst\n#200\nsecond\n#200\nthird\n").unwrap();
+        let own = dir.path().join("own.jsonl");
+        std::fs::write(&own, "{\"v\":1,\"ts\":200.0,\"text\":\"third\",\"cwd\":\"/w\"}\n").unwrap();
+        let h = History::load(&Paths { own, ledger_dir: dir.path().join("none"), shell_files: vec![bash] });
+        let t: Vec<_> = h.entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(t, ["third", "second", "first", "older"]);
+        assert_eq!(h.entries[0].cwd.as_deref(), Some("/w"), "on a tie the richer source is kept");
     }
 
     #[test]

@@ -1179,6 +1179,76 @@ def closing_the_pane_during_an_external_edit_keeps_only_saved_text(box):
                 f.unlink()
 
 
+@test
+def ctrl_c_in_an_external_editor_reaches_only_the_editor(box):
+    # Vim and vi leave ISIG on, so Ctrl+C (and Ctrl+backslash) signals the whole
+    # foreground process group, which the sidecar shares with its editor.
+    ed = box.bin / "vi-like"
+    ed.write_text(
+        "#!/bin/sh\n"
+        "trap 'echo int >> \"$FAKE_REX_DIR/signals\"' INT\n"
+        "trap 'echo quit >> \"$FAKE_REX_DIR/signals\"' QUIT\n"
+        'echo up > "$FAKE_REX_DIR/editor-up"\n'
+        'until [ -e "$FAKE_REX_DIR/finish" ]; do sleep 0.1; done\n'
+        'printf "kept typing" > "$1"\n'
+    )
+    ed.chmod(0o755)
+    signals = box.rexdir / "signals"
+    t = Term(box, box.argv(editor=str(ed)), env={"REX_BLOCK": "block:me"})
+    try:
+        t.wait("editor started", (box.rexdir / "editor-up").exists)
+        for key, name in ((CTRL_C, "int"), ("\x1c", "quit")):
+            t.send(key)
+            t.wait(f"SIG{name.upper()} at the editor", lambda: signals.exists() and name in signals.read_text())
+            t.alive()
+        box.flag("finish")
+        assert t.exit() == 0
+        assert box.writes() == ["paste:kept typing", "enter", "focus"], box.writes()
+        assert box.drafts() == []
+        assert list((box.history.parent / "active").iterdir()) == []
+    finally:
+        t.close()
+
+
+@test
+def ctrl_c_at_the_external_send_prompt_declines_and_keeps_the_draft(box):
+    box.target("process_sleep.json")
+    ed = box.bin / "quick-editor"
+    ed.write_text('#!/bin/sh\nprintf "risky" > "$1"\n')
+    ed.chmod(0o755)
+    t = Term(box, box.argv(editor=str(ed)), env={"REX_BLOCK": "block:me"})
+    try:
+        t.see("Send anyway?")
+        t.send(CTRL_C)
+        t.see("draft saved to")
+        # The pane closes with the process, so the notice stays up; Ctrl+C again skips it.
+        t.send(CTRL_C)
+        assert t.exit(timeout=4) == 128 + signal.SIGINT
+        assert box.writes() == ["focus"], box.writes()
+        assert box.drafts() == ["risky"]
+        assert list((box.history.parent / "active").iterdir()) == []
+    finally:
+        t.close()
+
+
+@test
+def keys_typed_ahead_do_not_answer_the_confirmation(box):
+    box.target("process_sleep.json")
+    t = Term(box, box.argv())
+    try:
+        t.ready()
+        t.type("rm -rf x", settle="rm -rf x")
+        t.send(ENTER + "yes")  # typed before the question was on screen
+        t.see("confirm")
+        t.alive()
+        assert box.writes() == [], f"approved by a key typed before the question: {box.writes()}"
+        t.send("y")
+        assert t.exit() == 0
+        assert box.writes() == ["paste:rm -rf x", "enter", "focus"], box.writes()
+    finally:
+        t.close()
+
+
 def main():
     sidecar = find_sidecar()
     wanted = sys.argv[1:]

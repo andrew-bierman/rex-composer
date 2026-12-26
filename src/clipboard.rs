@@ -67,7 +67,7 @@ fn read_with_helper(readers: &[&[&str]], limit: Duration) -> Option<String> {
         cmd.args(&argv[1..]);
         // The tool waits on whichever program owns the selection, which may be hung.
         let out = proc::run(cmd, None, limit).ok().filter(|o| o.status.success())?;
-        String::from_utf8(out.stdout).ok()
+        String::from_utf8(out.stdout?).ok()
     })
 }
 

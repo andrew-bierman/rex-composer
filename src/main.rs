@@ -330,11 +330,14 @@ fn stop_on_signals(stop: Arc<AtomicBool>, draft: Arc<Mutex<String>>) {
 /// With an external editor the terminal is the editor's to restore, but the
 /// default action for these signals (the pane was closed mid-edit) runs no
 /// destructors: the active marker and a never-saved draft file would stay behind.
+/// Ctrl+C and Ctrl+\ belong to the editor while it runs. They are handled, not
+/// ignored, because the editor would inherit an ignored signal.
 fn tidy_on_signals() {
-    use signal_hook::consts::{SIGHUP, SIGTERM};
-    let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP]) else { return };
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+    let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP, SIGINT, SIGQUIT]) else { return };
     std::thread::spawn(move || {
-        let Some(signal) = signals.forever().next() else { return };
+        let ends_us = |signal: &i32| !(matches!(*signal, SIGINT | SIGQUIT) && editor::take_interrupt());
+        let Some(signal) = signals.forever().find(ends_us) else { return };
         remove_active_marker();
         editor::discard_unsaved_draft();
         std::process::exit(128 + signal);

@@ -11,8 +11,8 @@ use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const AUTO_EDITORS: &[&str] = &["edit", "msedit", "micro", "fresh"];
@@ -20,6 +20,10 @@ const SYSTEM_FALLBACK_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "
 static DRAFT_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// The draft the editor has open now, for `discard_unsaved_draft`.
 static OPEN_DRAFT: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// `run_external` is at work, so Ctrl+C is not for this process (see `take_interrupt`).
+static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Ctrl+C was pressed; `prompt_confirm` takes it as a no.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 struct SearchEnv<'a> {
     path_env: Option<&'a OsStr>,
@@ -356,20 +360,50 @@ where
     }
 }
 
+/// Take a SIGINT or SIGQUIT from the terminal while an external edit is under
+/// way. Returns false when there is none, and the signal should end the process.
+///
+/// The editor shares our foreground process group. Vim, vi and any `:!command`
+/// leave Ctrl+C as a signal, so it arrives here too, and dying from it would
+/// close the pane under a running editor. git ignores both signals for the same
+/// reason.
+pub fn take_interrupt() -> bool {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+    RUNNING.load(Ordering::SeqCst)
+}
+
 fn prompt_confirm(reason: &str) -> bool {
+    INTERRUPTED.store(false, Ordering::SeqCst); // pressed in the editor, not here
     eprint!("rex-composer: {reason}. Send anyway? [y/N] ");
     let _ = io::stderr().flush();
-    let mut line = String::new();
-    if io::stdin().read_line(&mut line).is_err() {
-        return false;
-    }
+    // Read on a thread: a handled signal restarts the read, so Ctrl+C would not end it.
+    // After Ctrl+C the thread stays in the read, and the process is about to exit.
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = tx.send(io::stdin().read_line(&mut line).map(|_| line));
+    });
+    let line = loop {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            eprintln!();
+            return false;
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Ok(line)) => break line,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+        }
+    };
     matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 /// Edit and send drafts. Returns the draft's path when the user declined to send
 /// it; an error about unsent text names the path too.
 pub fn run_external(editor: &ResolvedEditor, cfg: &ExternalConfig, rex: &dyn Rex) -> Result<Option<PathBuf>> {
-    run_external_in(editor, cfg, rex, &drafts_dir(), prompt_confirm)
+    RUNNING.store(true, Ordering::SeqCst);
+    let result = run_external_in(editor, cfg, rex, &drafts_dir(), prompt_confirm);
+    RUNNING.store(false, Ordering::SeqCst);
+    result
 }
 
 /// Remove the draft the editor has open if no text was ever saved into it.

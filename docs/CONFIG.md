@@ -42,7 +42,7 @@ A send does this:
 
 If the paste fails, the draft is kept and an error shows. If the paste lands but Enter fails, the text counts as sent and the composer offers Enter only. It never pastes the same text twice.
 
-If the target changes while a confirmation is open, `y` sends nothing and keeps the draft. A draft that was not sent stays in `~/.cache/rex-composer/drafts` (plaintext, mode `0600`) when an external editor crashed or its send was refused, and when the composer pane was closed or its process ended with text in the built-in editor. Discarding with `Esc` leaves no file, and neither does an external editor that exits with an error code, such as `:cq`. A `rex` call that gets no answer in 10 seconds counts as failed; the message says it may still have taken effect.
+If the target changes while a confirmation is open, `y` sends nothing and keeps the draft. A draft that was not sent stays in `~/.cache/rex-composer/drafts` (plaintext, mode `0600`) when an external editor crashed or its send was refused, and when the composer pane was closed or its process ended with text in the built-in editor. Discarding with `Esc` leaves no file, and neither does an external editor that exits with an error code, such as `:cq`. `Ctrl+C` in an external editor goes to the editor only; at the `Send anyway?` question it means no, and the draft is kept. A `rex` call that gets no answer in 10 seconds counts as failed; the message says it may still have taken effect.
 
 With `confirm = "auto"` the composer asks before sending when the risk is real:
 
