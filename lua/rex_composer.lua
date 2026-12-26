@@ -185,7 +185,11 @@ local function is_active_composer_block(block_id, history_file)
       local raw = f:read("*a") or ""
       f:close()
       local pid = raw:match("^%s*(%d+)%s*$")
-      if pid then
+      -- 0 would signal the whole process group, and anything past pid_t is no
+      -- process; the sidecar ignores both too.
+      local n = pid and tonumber(pid)
+      if n and n >= 1 and n <= 2147483647 then
+        pid = string.format("%d", n)
         local res = rex.exec({ "/bin/kill", "-0", pid }, { timeout = 2 })
         if res and res.ok then return true end
       end

@@ -450,6 +450,26 @@ do
     "a marker in /active refuses the composer: " .. tostring(err))
 end
 
+-- A marker holding pid 0 (or one too big for a pid_t) is no process. `kill -0 0`
+-- signals the caller's whole process group and succeeds, which would refuse
+-- every composer for good; the sidecar ignores such a marker too.
+do
+  local saved_open = io.open
+  for _, bad in ipairs({ "0", "00", "99999999999" }) do
+    io.open = function(path, mode)
+      if path == "/active/block_t5" then
+        return { close = function() end, read = function() return bad end }
+      end
+      return saved_open(path, mode)
+    end
+    M.setup({ history_file = "/hist.jsonl" })
+    exec_handler = function() return { ok = true } end
+    local ok, err = pcall(registered_actions.composer_open.run, { block_id = "block:t5", session_id = "session:s5" }, {})
+    io.open = saved_open
+    assert(ok, "marker " .. bad .. " is not a live composer: " .. tostring(err))
+  end
+end
+
 -- Amber passes only the checkout; the copy it built beats an older one on PATH.
 do
   local saved_open = io.open

@@ -125,6 +125,8 @@ pub fn parse_fish(text: &str) -> Vec<Entry> {
             last.ts = (!w.is_empty() && w.bytes().all(|b| b.is_ascii_digit())).then(|| w.parse().ok()).flatten();
         }
     }
+    // After the loop, so a blank entry's `when:` line cannot land on the one before it.
+    out.retain(|e| !e.text.trim().is_empty());
     out
 }
 
@@ -413,6 +415,14 @@ mod tests {
         let e = parse_fish(text);
         let when: Vec<_> = e.iter().map(|e| e.ts).collect();
         assert_eq!(when, [None, None, None, Some(1795498110.0)]);
+    }
+
+    #[test]
+    fn fish_skips_blank_commands_like_bash_and_zsh() {
+        let text = "- cmd: a\n  when: 10\n- cmd: \n  when: 20\n- cmd:    \n  when: 30\n- cmd: b\n  when: 40\n";
+        let e = parse_fish(text);
+        let got: Vec<_> = e.iter().map(|e| (e.text.as_str(), e.ts)).collect();
+        assert_eq!(got, [("a", Some(10.0)), ("b", Some(40.0))]);
     }
 
     fn entry(text: &str, ts: Option<f64>, cwd: Option<&str>) -> Entry {
