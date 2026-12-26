@@ -157,10 +157,12 @@ fn match_agent(p: &Proc, agents: &[String]) -> Option<String> {
 /// True when the foreground (or child) process is a rex-composer itself, so a
 /// composer never types into another composer's editor.
 pub fn is_composer(reply: &ProcessReply) -> bool {
-    [reply.foreground.as_ref(), reply.child.as_ref()]
-        .into_iter()
-        .flatten()
-        .any(|p| [&p.name, &p.argv0].into_iter().flatten().any(|f| stem(f.trim_start_matches('-')) == "rex-composer"))
+    // The same names the Lua plugin refuses. Linux cuts process names to 15
+    // bytes, hence "rex-composer-pi".
+    const NAMES: [&str; 3] = ["rex-composer", "rex-composer-pixel", "rex-composer-pi"];
+    [reply.foreground.as_ref(), reply.child.as_ref()].into_iter().flatten().any(|p| {
+        [&p.name, &p.argv0].into_iter().flatten().any(|f| NAMES.contains(&stem(f.trim_start_matches('-')).as_str()))
+    })
 }
 
 /// Classify the target. A shell running a script is never a prompt and never
@@ -312,6 +314,10 @@ mod tests {
             r#"{"foreground":{"name":"rex-composer","argv0":"/home/u/.local/bin/rex-composer"}}"#
         )));
         assert!(is_composer(&parse(r#"{"foreground":{"name":"?","argv0":"rex-composer"}}"#)));
+        // The PixelGUI host, also as Linux cuts its name to 15 bytes.
+        assert!(is_composer(&parse(r#"{"foreground":{"name":"?","argv0":"/x/rex-composer-pixel"}}"#)));
+        assert!(is_composer(&parse(r#"{"foreground":{"name":"rex-composer-pi"}}"#)));
+        assert!(!is_composer(&parse(r#"{"foreground":{"name":"rex-composer-helper"}}"#)));
         assert!(!is_composer(&parse(r#"{"foreground":{"name":"bash","argv0":"-bash"}}"#)));
         assert!(!is_composer(&parse(r#"{"foreground":{"name":"vim","script":"/x/rex-composer.md"}}"#)));
         assert!(!is_composer(&parse("{}")));

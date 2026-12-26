@@ -374,6 +374,14 @@ pub fn take_interrupt() -> bool {
 
 fn prompt_confirm(reason: &str) -> bool {
     INTERRUPTED.store(false, Ordering::SeqCst); // pressed in the editor, not here
+    // The terminal is in line mode, so whatever was typed while the editor closed
+    // or the target was probed waits to be read. It is not an answer to a question
+    // that was not on screen. A stdin that is not a terminal is left alone.
+    #[cfg(unix)]
+    // SAFETY: tcflush takes no pointers, and fails with ENOTTY off a terminal.
+    unsafe {
+        libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+    }
     eprint!("rex-composer: {reason}. Send anyway? [y/N] ");
     let _ = io::stderr().flush();
     // Read on a thread: a handled signal restarts the read, so Ctrl+C would not end it.

@@ -543,6 +543,8 @@ impl App {
         if same_target && now.as_ref() == Some(&plan) {
             self.dispatch(plan, rex);
         } else {
+            // A queued Enter would send the draft to the new target.
+            self.drop_queued_input = true;
             self.status = Some("The target changed before you confirmed. Nothing sent, draft kept".into());
         }
     }
@@ -556,6 +558,7 @@ impl App {
                     return;
                 }
                 if !self.confirming.as_ref().is_some_and(|t| send::same_target(t, &self.target)) {
+                    self.drop_queued_input = true;
                     self.status = Some("The target changed, so Enter was not pressed. Esc gives up".into());
                     return;
                 }
@@ -997,6 +1000,31 @@ mod tests {
             a.on_key(key(KeyCode::Enter, NONE), &rex);
             assert!(a.drop_queued_input && rex.calls().is_empty());
         }
+    }
+
+    #[test]
+    fn a_changed_target_drops_the_keys_pressed_while_checking() {
+        // A queued Enter after `y` would send the draft to the new target, and
+        // a password meant for `sudo` is a silent one-line send to a shell.
+        let (mut a, _d) = app(After::Close);
+        let sleeping = Mock::new(SLEEP, true);
+        type_str(&mut a, &sleeping, "hunter2");
+        a.on_key(key(KeyCode::Enter, NONE), &sleeping);
+        a.drop_queued_input = false;
+        let shell = Mock::new(BASH, true);
+        a.on_key(key(KeyCode::Char('y'), NONE), &shell);
+        assert!(shell.calls().is_empty() && a.status.as_deref().unwrap().contains("target changed"));
+        assert!(a.drop_queued_input, "after a confirmation");
+
+        let (mut a, _d) = app(After::Close);
+        let rex = Mock::new(BASH, true);
+        rex.fail_enter.set(true);
+        type_str(&mut a, &rex, "ls");
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        a.drop_queued_input = false;
+        a.on_key(key(KeyCode::Enter, NONE), &sleeping);
+        assert!(a.status.as_deref().unwrap().contains("target changed"));
+        assert!(a.drop_queued_input, "during an Enter retry");
     }
 
     #[test]

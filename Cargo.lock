@@ -1396,6 +1396,7 @@ dependencies = [
  "clap",
  "crossterm",
  "directories",
+ "libc",
  "notify",
  "nucleo-matcher",
  "ratatui",

@@ -1249,6 +1249,30 @@ def keys_typed_ahead_do_not_answer_the_confirmation(box):
         t.close()
 
 
+@test
+def keys_typed_ahead_do_not_answer_the_external_send_prompt(box):
+    box.target("process_sleep.json")
+    opened, go = box.root / "editor-opened", box.root / "editor-go"
+    ed = box.bin / "slow-editor"
+    ed.write_text(
+        f'#!/bin/sh\nprintf "risky" > "$1"\n: > "{opened}"\nwhile [ ! -e "{go}" ]; do sleep 0.05; done\n'
+    )
+    ed.chmod(0o755)
+    t = Term(box, box.argv(editor=str(ed)), env={"REX_BLOCK": "block:me"})
+    try:
+        t.wait("the editor to open", opened.exists)
+        t.send("y\r")  # typed before there was a question to answer
+        go.touch()
+        t.see("Send anyway?")
+        t.alive()
+        assert box.writes() == [], f"approved by a line typed before the question: {box.writes()}"
+        t.send("y\r")
+        assert t.exit() == 0
+        assert box.writes() == ["paste:risky", "enter", "focus"], box.writes()
+    finally:
+        t.close()
+
+
 def main():
     sidecar = find_sidecar()
     wanted = sys.argv[1:]
