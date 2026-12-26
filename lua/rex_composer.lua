@@ -211,7 +211,8 @@ local function validate_panel_bounds(bounds)
   end
   for i = 1, 4 do
     local v = bounds[i]
-    if type(v) ~= "number" or v < 0 or v > 1 then
+    -- Written so that NaN, which fails every comparison, is refused too.
+    if type(v) ~= "number" or not (v >= 0 and v <= 1) then
       error("composer_open: panel_bounds[" .. i .. "] must be a number between 0 and 1, got " .. tostring(v), 0)
     end
   end

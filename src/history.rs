@@ -120,7 +120,9 @@ pub fn parse_fish(text: &str) -> Vec<Entry> {
         if let Some(c) = line.strip_prefix("- cmd: ") {
             out.push(Entry { text: unescape(c), ts: None, cwd: None, source: Source::Shell });
         } else if let (Some(w), Some(last)) = (line.strip_prefix("  when: "), out.last_mut()) {
-            last.ts = w.trim().parse().ok();
+            // Digits only, as in `parse_bash`: `f64` also reads `inf` and `NaN`.
+            let w = w.trim();
+            last.ts = (!w.is_empty() && w.bytes().all(|b| b.is_ascii_digit())).then(|| w.parse().ok()).flatten();
         }
     }
     out
@@ -402,6 +404,15 @@ mod tests {
         assert_eq!(e.len(), 3);
         assert_eq!(e[1].text, "echo a\nb");
         assert_eq!(e[1].ts, Some(1795498110.0));
+    }
+
+    #[test]
+    fn fish_only_takes_a_plain_unix_time_as_when() {
+        // `f64::parse` also reads these, and an infinite or NaN time sorts first for good.
+        let text = "- cmd: a\n  when: inf\n- cmd: b\n  when: NaN\n- cmd: c\n  when: -5\n- cmd: d\n  when: 1795498110\n";
+        let e = parse_fish(text);
+        let when: Vec<_> = e.iter().map(|e| e.ts).collect();
+        assert_eq!(when, [None, None, None, Some(1795498110.0)]);
     }
 
     fn entry(text: &str, ts: Option<f64>, cwd: Option<&str>) -> Entry {
