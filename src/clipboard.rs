@@ -71,7 +71,14 @@ fn read_with_helper(readers: &[&[&str]], limit: Duration) -> Option<String> {
     })
 }
 
+/// How long one writer helper may take before it is killed and the next is tried.
+const HELPER_LIMIT: Duration = Duration::from_secs(5);
+
 fn copy_with_helper(writers: &[&[&str]], text: &str) {
+    copy_with_helper_within(writers, text, HELPER_LIMIT);
+}
+
+fn copy_with_helper_within(writers: &[&[&str]], text: &str, limit: Duration) {
     for argv in writers {
         let spawned = Command::new(argv[0])
             .args(&argv[1..])
@@ -82,9 +89,25 @@ fn copy_with_helper(writers: &[&[&str]], text: &str) {
         // A missing helper fails to spawn; try the next one. Stop at the first that works.
         let Ok(mut child) = spawned else { continue };
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
+            // On its own thread: a helper that never reads would block the write
+            // forever. Killing it below closes the pipe and ends the thread.
+            let data = text.to_owned();
+            std::thread::spawn(move || stdin.write_all(data.as_bytes()));
         }
-        if child.wait().is_ok_and(|s| s.success()) {
+        let start = std::time::Instant::now();
+        let ok = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(3)),
+                // Hung (a selection owner stuck on a dead display) or unwaitable.
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
+        };
+        if ok {
             break;
         }
     }
@@ -133,6 +156,24 @@ mod tests {
         assert!(!std::path::Path::new(&late).exists(), "one helper is enough");
         // No helper at all is not an error: OSC 52 is still on its way.
         copy_with_helper(&[&[&missing], &[&rejecting]], "x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_copy_helper_is_killed_and_the_next_one_still_gets_the_text() {
+        let tools = Tools::new();
+        let (clip, pidfile) = (tools.path("clip"), tools.path("pid"));
+        // Never reads stdin and never exits, like a selection owner on a dead display.
+        let hung = tools.tool("hung", "echo $$ > \"$1\"; exec sleep 30");
+        let working = tools.tool("working", "cat > \"$1\"");
+        let text = "x".repeat(4 << 20); // more than a pipe holds, so the write is stuck too
+        let start = std::time::Instant::now();
+        copy_with_helper_within(&[&[&hung, &pidfile], &[&working, &clip]], &text, Duration::from_millis(300));
+        assert!(start.elapsed() < Duration::from_secs(10), "bounded by the limit, not by the helper");
+        assert_eq!(std::fs::read_to_string(&clip).unwrap(), text);
+        let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_string();
+        let alive = std::process::Command::new("/bin/kill").args(["-0", &pid]).stderr(Stdio::null()).status();
+        assert!(alive.is_ok_and(|s| !s.success()), "the hung helper was killed and reaped");
     }
 
     #[cfg(unix)]
