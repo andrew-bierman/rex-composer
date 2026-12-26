@@ -405,17 +405,17 @@ fn sanitize_block_id(block_id: &str) -> String {
 }
 
 fn pid_alive(pid: u32) -> bool {
-    if pid == 0 {
+    // 0 and anything that does not fit a pid_t are no process; as a signed value
+    // they would address a process group instead.
+    if pid == 0 || pid > i32::MAX as u32 {
         return false;
     }
     #[cfg(unix)]
     {
-        std::process::Command::new("/bin/kill")
-            .args(["-0", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        // SAFETY: signal 0 only checks that the process exists.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        // EPERM: it exists but belongs to someone else, which is still alive.
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
     #[cfg(not(unix))]
     {
@@ -510,6 +510,24 @@ mod tests {
         let path = rescue.save(dir.path()).unwrap();
         assert_eq!(std::fs::read_to_string(path).unwrap(), "keep me");
         assert_eq!(rescue.save(dir.path()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn liveness_check_counts_other_users_processes_and_rejects_bad_pids() {
+        assert!(pid_alive(std::process::id()));
+        assert!(pid_alive(1), "init exists even when it is not ours (EPERM)");
+        assert!(!pid_alive(0));
+        // Cast to a signed pid these would signal a process group, not probe one.
+        assert!(!pid_alive(u32::MAX));
+        assert!(!pid_alive(i32::MAX as u32 + 1));
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let active_dir = dir.path().join("active");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        let marker = active_dir.join(sanitize_block_id("block:init"));
+        std::fs::write(&marker, "1").unwrap();
+        assert!(is_active_composer(&active_dir, "block:init"));
+        assert!(marker.exists(), "a live marker is not deleted");
     }
 
     #[test]
