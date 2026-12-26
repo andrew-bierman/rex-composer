@@ -433,6 +433,23 @@ do
   process_reply = { foreground = { name = "zsh", argv0 = "zsh" } }
 end
 
+-- A history file directly under / keeps its active markers in /active, where the
+-- sidecar writes them; the parent of "/hist.jsonl" is "", not ".".
+do
+  local saved_open = io.open
+  io.open = function(path, mode)
+    if path == "/active/block_t5" then
+      return { close = function() end, read = function() return "4242" end }
+    end
+    return saved_open(path, mode)
+  end
+  M.setup({ history_file = "/hist.jsonl" })
+  local ok, err = pcall(registered_actions.composer_open.run, { block_id = "block:t5", session_id = "session:s5" }, {})
+  io.open = saved_open
+  assert(not ok and tostring(err):find("already a composer", 1, true),
+    "a marker in /active refuses the composer: " .. tostring(err))
+end
+
 -- Amber passes only the checkout; the copy it built beats an older one on PATH.
 do
   local saved_open = io.open
