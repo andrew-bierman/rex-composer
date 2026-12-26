@@ -1,0 +1,9 @@
+{
+  "kind": "package",
+  "start": "0.4.8",
+  "files": [
+    { "file": "Cargo.toml", "match": "^version = \"([^\"]+)\"$" },
+    { "file": "Cargo.lock", "match": "^name = \"rex-composer\"\nversion = \"([^\"]+)\"$" }
+  ],
+  "dispatch": [{ "workflow": "release.yml" }, { "workflow": "pixel-ui.yml" }]
+}
