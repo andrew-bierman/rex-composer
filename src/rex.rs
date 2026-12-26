@@ -114,8 +114,10 @@ pub struct RexCli {
 }
 
 impl RexCli {
-    /// Run `rex`, with `input` on its stdin so that it never shows in argv.
-    fn run(&self, args: &[&str], input: Option<&str>) -> Result<String> {
+    /// Run `rex`, with `input` on its stdin so that it never shows in argv. An
+    /// error means `rex` failed; its output is `None` when it could not be read
+    /// to the end, which only matters to a caller that needs the reply.
+    fn run(&self, args: &[&str], input: Option<&str>) -> Result<Option<String>> {
         let mut cmd = Command::new(resolve_rex_bin("rex"));
         cmd.args(args);
         let what = || format!("rex {}", args.first().unwrap_or(&""));
@@ -129,12 +131,12 @@ impl RexCli {
                 said => bail!("{}: {said}", what()),
             }
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(out.stdout.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
     }
 
     /// The JSON body goes on stdin (`-`), not argv: argv is world-readable via
     /// `ps` and /proc, and a single argument is capped at 128 KiB.
-    fn call(&self, method: &str, mut args: Value) -> Result<String> {
+    fn call(&self, method: &str, mut args: Value) -> Result<Option<String>> {
         args["session_id"] = json!(self.session);
         let body = args.to_string();
         self.run(&["api", "call", "--session", &self.session, method, "-"], Some(&body))
@@ -142,7 +144,7 @@ impl RexCli {
 
     /// `call`, for a method whose reply is read.
     fn api(&self, method: &str, args: Value) -> Result<Value> {
-        let text = self.call(method, args)?;
+        let text = self.call(method, args)?.with_context(|| format!("{method}: rex left its output open"))?;
         if text.trim().is_empty() {
             return Ok(Value::Null);
         }
@@ -173,8 +175,8 @@ impl Rex for RexCli {
     fn paste(&self, text: &str) -> Result<()> {
         // Docs: `block.event`, "Send an input event, such as a key press or a paste".
         // The exit status is the answer. The reply is not read: output we cannot
-        // parse must not turn a paste Rex accepted into a "failed" one, which
-        // the user would send again.
+        // parse, or that never ends, must not turn a paste Rex accepted into a
+        // "failed" one, which the user would send again.
         self.call(
             "block.event",
             json!({ "block_id": self.target, "event": { "type": "paste", "payload": { "text": text } } }),

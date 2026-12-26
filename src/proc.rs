@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 pub struct Output {
     pub status: ExitStatus,
-    pub stdout: Vec<u8>,
+    /// `None` when another process still held the pipe after the child exited, so
+    /// the output may be incomplete. The status stands either way.
+    pub stdout: Option<Vec<u8>>,
     pub stderr: Vec<u8>,
 }
 
@@ -74,7 +76,7 @@ pub fn run(mut cmd: Command, input: Option<&[u8]>, limit: Duration) -> Result<Ou
     };
     // A background grandchild can hold a pipe open after the child is gone, so
     // this wait is bounded too.
-    let stdout = stdout.recv_timeout(DRAIN).context("child left its output open")?;
+    let stdout = stdout.recv_timeout(DRAIN).ok();
     let stderr = stderr.recv_timeout(DRAIN).unwrap_or_default();
     Ok(Output { status, stdout, stderr })
 }
@@ -102,7 +104,7 @@ mod tests {
         let data = vec![b'x'; 1 << 20];
         let out = run(sh("cat"), Some(&data), Duration::from_secs(20)).unwrap();
         assert!(out.status.success());
-        assert_eq!(out.stdout, data);
+        assert_eq!(out.stdout.unwrap(), data);
     }
 
     fn tmp() -> tempfile::TempDir {
@@ -131,7 +133,7 @@ mod tests {
         for i in 0..5 {
             let out = run(sh("cat; exit 3"), Some(format!("call {i}").as_bytes()), Duration::from_secs(20)).unwrap();
             assert_eq!(out.status.code(), Some(3), "the real exit status, not a lost one");
-            assert_eq!(out.stdout, format!("call {i}").as_bytes());
+            assert_eq!(out.stdout.unwrap(), format!("call {i}").as_bytes());
         }
     }
 
@@ -176,7 +178,7 @@ mod tests {
         let out = run(sh("echo partial; kill -9 $$"), None, Duration::from_secs(20)).unwrap();
         assert!(!out.status.success());
         assert_eq!(out.status.code(), None, "killed by a signal");
-        assert_eq!(out.stdout, b"partial\n");
+        assert_eq!(out.stdout.unwrap(), b"partial\n");
     }
 
     #[test]
@@ -185,16 +187,16 @@ mod tests {
         let data = vec![b'x'; 8 << 20];
         let out = run(sh("exec 0<&-; sleep 0.2; echo fine"), Some(&data), Duration::from_secs(20)).unwrap();
         assert!(out.status.success());
-        assert_eq!(out.stdout, b"fine\n");
+        assert_eq!(out.stdout.unwrap(), b"fine\n");
     }
 
     #[test]
     fn background_grandchild_holding_the_pipe_cannot_stall_the_caller() {
         let start = Instant::now();
-        let res = run(sh("sleep 5 >&1 & echo started"), None, Duration::from_secs(20));
+        let out = run(sh("sleep 5 >&1 & echo started; exit 3"), None, Duration::from_secs(20)).unwrap();
         assert!(start.elapsed() < Duration::from_secs(8), "bounded by DRAIN, not by the grandchild");
-        let err = res.err().expect("the output never ended");
-        assert!(format!("{err:#}").contains("left its output open"), "{err:#}");
+        assert_eq!(out.stdout, None, "the output never ended");
+        assert_eq!(out.status.code(), Some(3), "but how the child ended is known");
     }
 
     #[cfg(target_os = "linux")]
@@ -220,7 +222,7 @@ mod tests {
         for i in 0..60 {
             let out =
                 run(sh("cat; echo err >&2"), Some(format!("call {i}").as_bytes()), Duration::from_secs(20)).unwrap();
-            assert_eq!(out.stdout, format!("call {i}").as_bytes());
+            assert_eq!(out.stdout.unwrap(), format!("call {i}").as_bytes());
             assert_eq!(out.stderr, b"err\n");
         }
         std::thread::sleep(Duration::from_millis(100));

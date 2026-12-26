@@ -81,8 +81,9 @@ pub struct App {
     confirming: Option<TargetInfo>,
     /// Whether the target had bracketed paste on when last probed.
     bracketed: bool,
-    /// A send failed, perhaps after a long wait. Keys pressed during the wait
-    /// were not an answer to the message, so the event loop drops them.
+    /// A send failed or needs a confirmation, perhaps after a long wait. Keys
+    /// pressed during the wait were not an answer to the message, so the event
+    /// loop drops them: a `y` typed too early must not approve a risky send.
     pub drop_queued_input: bool,
     discard_armed: bool,
     /// Where copy, cut and paste go. `main` installs the system clipboard.
@@ -486,6 +487,7 @@ impl App {
                 Some(modes)
             }
             Err(e) => {
+                self.drop_queued_input = true;
                 self.status = Some(format!("Target unreachable, draft kept: {e:#}"));
                 None
             }
@@ -507,6 +509,7 @@ impl App {
             return;
         };
         if plan.confirm.is_some() {
+            self.drop_queued_input = true;
             self.confirming = Some(self.target.clone());
             self.mode = Mode::Confirm(plan);
         } else {
@@ -550,7 +553,6 @@ impl App {
                 // The prompt may have been open for a while, and a failed Enter may
                 // have landed after all: never press it into something else.
                 if self.probe(rex).is_none() {
-                    self.drop_queued_input = true;
                     return;
                 }
                 if !self.confirming.as_ref().is_some_and(|t| send::same_target(t, &self.target)) {
@@ -985,6 +987,15 @@ mod tests {
             type_str(&mut a, &rex, "ls");
             a.on_key(key(KeyCode::Enter, NONE), &rex);
             assert_eq!(a.drop_queued_input, dropped, "paste fails: {paste}, enter fails: {enter}");
+        }
+        // So does a target that cannot be probed, and a question the user has not seen yet.
+        let unreachable = Mock::new(BASH, true);
+        unreachable.fail_process.set(true);
+        for rex in [unreachable, Mock::new(SLEEP, true)] {
+            let (mut a, _d) = app(After::Close);
+            type_str(&mut a, &rex, "ls");
+            a.on_key(key(KeyCode::Enter, NONE), &rex);
+            assert!(a.drop_queued_input && rex.calls().is_empty());
         }
     }
 

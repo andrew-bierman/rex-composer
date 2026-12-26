@@ -485,3 +485,26 @@ fn the_composers_own_pane_is_never_a_target() {
     assert!(out.stderr.contains("own pane"), "{}", out.stderr);
     assert!(fx.calls().is_empty(), "refused before any rex call");
 }
+
+#[test]
+fn a_paste_rex_accepted_counts_as_sent_when_something_holds_its_output_open() {
+    // Regression: a process that `rex` left behind with its stdout made a paste
+    // that landed read as failed, and the kept draft invited a second one.
+    let fx = Fixture::new();
+    fx.hook("paste", "sleep 5 &");
+    fx.hook("send-key", "sleep 5 &");
+    let out = fx.run(b"echo once\n", &[]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(fx.pasted(), ["echo once"]);
+    assert!(fx.kinds().contains(&"send-key".to_owned()), "Enter still follows the paste");
+    assert!(fx.drafts().is_empty(), "the text is in the target");
+
+    // A reply that is needed and never ends is still an error, before anything is written.
+    let fx = Fixture::new();
+    fx.hook("modes", "sleep 5 &");
+    let out = fx.run(b"echo once\n", &[]);
+    assert_eq!(out.code, Some(1), "{}", out.stderr);
+    assert!(out.stderr.contains("left its output open"), "{}", out.stderr);
+    assert!(fx.pasted().is_empty());
+    assert_eq!(fx.drafts(), [b"echo once\n".to_vec()]);
+}
