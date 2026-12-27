@@ -99,11 +99,16 @@ function M.resolve_binary(bin, env)
   return expanded
 end
 
+-- tostring writes 1e14 and up as "1e+14", which the sidecar's integer flag refuses.
+local function delay_arg(ms)
+  return string.format("%d", ms)
+end
+
 -- Command line for the sidecar. Pure, so it can be checked without a server.
 function M.command(o, ctx)
   local cmd = { o.bin, "--target", ctx.block_id, "--session", ctx.session_id,
     "--after", o.after, "--confirm", o.confirm,
-    "--enter-delay-ms", tostring(o.enter_delay_ms) }
+    "--enter-delay-ms", delay_arg(o.enter_delay_ms) }
   if not o.enter then cmd[#cmd + 1] = "--no-enter" end
   for _, a in ipairs(o.agents) do cmd[#cmd + 1] = "--agent"; cmd[#cmd + 1] = a end
   if o.ledger_dir and o.ledger_dir ~= "" then cmd[#cmd + 1] = "--ledger-dir"; cmd[#cmd + 1] = expand_home(o.ledger_dir) end
@@ -135,7 +140,7 @@ function M.pixel_command(o, ctx, pixel_bin)
     "--confirm",
     o.confirm,
     "--enter-delay-ms",
-    tostring(o.enter_delay_ms),
+    delay_arg(o.enter_delay_ms),
   }
   if not o.enter then cmd[#cmd + 1] = "--no-enter" end
   for _, a in ipairs(o.agents) do cmd[#cmd + 1] = "--agent"; cmd[#cmd + 1] = a end
@@ -313,7 +318,8 @@ local function validate_send_options(o)
     error("composer_open: invalid confirm=" .. tostring(o.confirm) .. " (expected 'auto', 'always', or 'never')", 0)
   end
   local delay = o.enter_delay_ms
-  if type(delay) ~= "number" or delay < 0 or delay % 1 ~= 0 then
+  -- 2^53 is the last point where a double is still exact, and `%d` formats it.
+  if type(delay) ~= "number" or delay < 0 or delay > 2 ^ 53 or delay % 1 ~= 0 then
     error("composer_open: enter_delay_ms must be a whole number of milliseconds, got " .. tostring(delay), 0)
   end
   if type(o.agents) ~= "table" then
