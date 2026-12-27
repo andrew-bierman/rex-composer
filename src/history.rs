@@ -37,19 +37,34 @@ pub struct Entry {
 
 // ---- shell history file formats -------------------------------------------
 
+fn unix_time_trimmed(s: &str) -> Option<f64> {
+    unix_time(s.trim())
+}
+
+/// A Unix time written as plain digits. `f64` reads a run of 310 or more digits
+/// as infinity, and an infinite time would sort first for good.
+fn unix_time(digits: &str) -> Option<f64> {
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| digits.parse::<f64>().ok())
+        .flatten()
+        .filter(|t| t.is_finite())
+}
+
 /// bash: one command per line; with HISTTIMEFORMAT, a `#<unix ts>` line
 /// precedes each command. Multi-line commands are stored split by bash.
 pub fn parse_bash(text: &str) -> Vec<Entry> {
     // Digits only, as bash writes it. `#inf`, `#nan` or `#-5` typed as a comment
     // would parse as a number too, and an infinite time sorts first for good.
+    // A stamp too long for a float is still a stamp line, just without a time.
     let stamp = |line: &str| {
-        line.strip_prefix('#').filter(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))?.parse::<f64>().ok()
+        let digits = line.strip_prefix('#').filter(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))?;
+        Some(unix_time(digits))
     };
     let mut ts = None;
     let mut out = Vec::new();
     for line in text.lines() {
         if let Some(n) = stamp(line) {
-            ts = Some(n);
+            ts = n;
         } else if !line.trim().is_empty() {
             out.push(Entry { text: line.to_string(), ts: ts.take(), cwd: None, source: Source::Shell });
         }
@@ -79,7 +94,7 @@ pub fn parse_zsh(text: &str) -> Vec<Entry> {
             meta.split_once(':').is_some_and(|(start, elapsed)| digits(start.trim()) && digits(elapsed))
         });
         let (ts, cmd) = match extended {
-            Some((meta, cmd)) => (meta.split(':').next().and_then(|t| t.trim().parse().ok()), cmd),
+            Some((meta, cmd)) => (meta.split(':').next().and_then(unix_time_trimmed), cmd),
             None => (None, line),
         };
         if cmd.trim().is_empty() {
@@ -121,8 +136,7 @@ pub fn parse_fish(text: &str) -> Vec<Entry> {
             out.push(Entry { text: unescape(c), ts: None, cwd: None, source: Source::Shell });
         } else if let (Some(w), Some(last)) = (line.strip_prefix("  when: "), out.last_mut()) {
             // Digits only, as in `parse_bash`: `f64` also reads `inf` and `NaN`.
-            let w = w.trim();
-            last.ts = (!w.is_empty() && w.bytes().all(|b| b.is_ascii_digit())).then(|| w.parse().ok()).flatten();
+            last.ts = unix_time(w.trim());
         }
     }
     // After the loop, so a blank entry's `when:` line cannot land on the one before it.
@@ -406,6 +420,20 @@ mod tests {
         assert_eq!(e.len(), 3);
         assert_eq!(e[1].text, "echo a\nb");
         assert_eq!(e[1].ts, Some(1795498110.0));
+    }
+
+    #[test]
+    fn a_run_of_digits_too_long_for_a_float_is_not_a_time() {
+        // `f64::parse` reads 310 digits as infinity, which sorts before everything for good.
+        let huge = "9".repeat(400);
+        let bash = parse_bash(&format!("#{huge}\nls\n#100\npwd\n"));
+        assert_eq!(bash.iter().map(|e| e.ts).collect::<Vec<_>>(), [None, Some(100.0)]);
+        let zsh = parse_zsh(&format!(": {huge}:0;ls\n: 100:0;pwd\n"));
+        assert_eq!(zsh.iter().map(|e| e.ts).collect::<Vec<_>>(), [None, Some(100.0)]);
+        let fish = parse_fish(&format!("- cmd: ls\n  when: {huge}\n- cmd: pwd\n  when: 100\n"));
+        assert_eq!(fish.iter().map(|e| e.ts).collect::<Vec<_>>(), [None, Some(100.0)]);
+        let all = [bash, zsh, fish].concat();
+        assert!(merge(all).iter().all(|e| e.ts.is_none_or(f64::is_finite)));
     }
 
     #[test]

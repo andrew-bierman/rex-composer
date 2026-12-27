@@ -121,6 +121,16 @@ do
     "M.command"
   )
 
+  -- tostring(1e14) is "1e+14", which the sidecar's integer flag cannot read.
+  local slow = {}
+  for k, v in pairs(opts) do slow[k] = v end
+  slow.enter_delay_ms = 1e14
+  local function flag_value(cmd)
+    for i, a in ipairs(cmd) do if a == "--enter-delay-ms" then return cmd[i + 1] end end
+  end
+  assert_eq(flag_value(M.command(slow, ctx)), "100000000000000", "large delay in command")
+  assert_eq(flag_value(M.pixel_command(slow, ctx, "px")), "100000000000000", "large delay in pixel_command")
+
   assert_list_eq(
     M.pixel_command(opts, ctx, "/home/u/.bun/bin/rex-composer-pixel"),
     {
@@ -253,7 +263,7 @@ assert_throws(function() M.setup({ panel_bounds = { -0.1, 0.2, 0.5, 0.3 } }) end
 assert_throws(function() M.setup({ confirm = "alway" }) end, "invalid confirm", "invalid confirm")
 assert_throws(function() M.setup({ agents = "aider" }) end, "agents must be a list", "agents as a string")
 assert_throws(function() M.setup({ agents = { 1 } }) end, "agents must be a list", "agents with a number")
-for _, delay in ipairs({ -1, 1.5, "80" }) do
+for _, delay in ipairs({ -1, 1.5, "80", 2 ^ 53 + 2, 1e30, 1 / 0 }) do
   assert_throws(function() M.setup({ enter_delay_ms = delay }) end, "enter_delay_ms", "invalid enter_delay_ms")
 end
 
