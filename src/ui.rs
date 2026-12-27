@@ -36,6 +36,20 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
 }
 
+/// `s` on one line. A cell never holds a control character, so a newline or tab
+/// would otherwise vanish and glue the words around it together.
+fn one_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if !c.is_control() {
+            out.push(c);
+        } else if !out.ends_with(' ') {
+            out.push(' ');
+        }
+    }
+    out
+}
+
 fn truncate_right(s: &str, max_width: usize) -> String {
     if s.width() <= max_width {
         return s.to_string();
@@ -121,11 +135,11 @@ fn header_line(app: &App, width: u16) -> Line<'static> {
 fn footer_line(app: &App, width: u16) -> Line<'static> {
     let w = width as usize;
     if let Some(s) = &app.status {
-        return Line::styled(truncate_right(&format!(" {s}"), w), Style::new().fg(Color::Yellow));
+        return Line::styled(truncate_right(&one_line(&format!(" {s}")), w), Style::new().fg(Color::Yellow));
     }
     // The confirm and retry footers name the only keys that work, so they stay.
     if let (Some(e), Mode::Compose | Mode::Search(_)) = (&app.target_error, &app.mode) {
-        return Line::styled(truncate_right(&format!(" {e}"), w), Style::new().fg(Color::Yellow));
+        return Line::styled(truncate_right(&one_line(&format!(" {e}")), w), Style::new().fg(Color::Yellow));
     }
     let hints = match (&app.mode, w) {
         (Mode::Compose, 88..) => {
@@ -197,7 +211,7 @@ fn draw_search(f: &mut Frame, area: Rect, s: &Search, app: &App) {
             };
             ListItem::new(Line::from(vec![
                 Span::styled(format!("{tag} "), DIM),
-                Span::raw(truncate_right(&first_line(e), avail)),
+                Span::raw(truncate_right(&one_line(&first_line(e)), avail)),
             ]))
         })
         .collect();
@@ -375,6 +389,28 @@ mod tests {
         });
         let out = render(&app, 34, 6);
         assert!(out.contains("…"), "{out}");
+    }
+
+    #[test]
+    fn a_multi_line_error_in_the_footer_keeps_its_words_apart() {
+        // `rex` often fails with a message of several lines.
+        let mut app = test_app("/home/u/x");
+        app.status = Some("Target unreachable: rex api call: no session\nCaused by:\n\tsocket closed".into());
+        let out = render(&app, 90, 8);
+        let footer = out.lines().last().unwrap();
+        assert!(footer.contains("no session Caused by: socket closed"), "{footer}");
+    }
+
+    #[test]
+    fn a_tab_in_a_history_entry_does_not_glue_its_words_together() {
+        let mut app = test_app("/home/u/x");
+        app.mode = Mode::Search(Search {
+            query: String::new(),
+            selected: 0,
+            results: vec![Entry { ts: None, source: Source::Shell, cwd: None, text: "git\tcommit\t-m x".into() }],
+        });
+        let out = render(&app, 40, 8);
+        assert!(out.contains("git commit -m x"), "{out}");
     }
 
     #[test]

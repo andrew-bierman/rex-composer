@@ -258,6 +258,9 @@ for _, delay in ipairs({ -1, 1.5, "80" }) do
 end
 
 assert_throws(function() M.setup({ panel_bounds = { 0.5, 0.5, 0.8, 0.8 } }) end, "fit in the window", "panel outside window")
+-- NaN fails every comparison, so a range check written as `v < 0 or v > 1` lets it through.
+assert_throws(function() M.setup({ panel_bounds = { 0, 0, 0 / 0, 0.5 } }) end, "between 0 and 1", "NaN panel_bounds width")
+assert_throws(function() M.setup({ panel_bounds = { 0 / 0, 0, 0.5, 0.5 } }) end, "between 0 and 1", "NaN panel_bounds x")
 assert_throws(function() M.setup({ ratio = 2 }) end, "ratio must be", "setup ratio")
 assert_throws(function() M.setup({ after = "cloze" }) end, "invalid after", "setup after")
 assert_throws(function() M.setup({ ledger_dir = 5 }) end, "ledger_dir must be a string", "setup ledger_dir")
@@ -428,6 +431,43 @@ do
   M.setup({ renderer = "tui" })
   registered_actions.composer_open.run({ block_id = "block:t5", session_id = "session:s5" }, {})
   process_reply = { foreground = { name = "zsh", argv0 = "zsh" } }
+end
+
+-- A history file directly under / keeps its active markers in /active, where the
+-- sidecar writes them; the parent of "/hist.jsonl" is "", not ".".
+do
+  local saved_open = io.open
+  io.open = function(path, mode)
+    if path == "/active/block_t5" then
+      return { close = function() end, read = function() return "4242" end }
+    end
+    return saved_open(path, mode)
+  end
+  M.setup({ history_file = "/hist.jsonl" })
+  local ok, err = pcall(registered_actions.composer_open.run, { block_id = "block:t5", session_id = "session:s5" }, {})
+  io.open = saved_open
+  assert(not ok and tostring(err):find("already a composer", 1, true),
+    "a marker in /active refuses the composer: " .. tostring(err))
+end
+
+-- A marker holding pid 0 (or one too big for a pid_t) is no process. `kill -0 0`
+-- signals the caller's whole process group and succeeds, which would refuse
+-- every composer for good; the sidecar ignores such a marker too.
+do
+  local saved_open = io.open
+  for _, bad in ipairs({ "0", "00", "99999999999" }) do
+    io.open = function(path, mode)
+      if path == "/active/block_t5" then
+        return { close = function() end, read = function() return bad end }
+      end
+      return saved_open(path, mode)
+    end
+    M.setup({ history_file = "/hist.jsonl" })
+    exec_handler = function() return { ok = true } end
+    local ok, err = pcall(registered_actions.composer_open.run, { block_id = "block:t5", session_id = "session:s5" }, {})
+    io.open = saved_open
+    assert(ok, "marker " .. bad .. " is not a live composer: " .. tostring(err))
+  end
 end
 
 -- Amber passes only the checkout; the copy it built beats an older one on PATH.

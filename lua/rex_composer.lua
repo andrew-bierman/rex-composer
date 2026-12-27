@@ -160,8 +160,9 @@ local function active_marker_dirs(history_file)
   local dirs = {}
   if type(history_file) == "string" and history_file ~= "" then
     local expanded = expand_home(history_file)
+    -- "/hist.jsonl" has the parent "" here, which is "/" to the sidecar.
     local parent = expanded:match("^(.*)/[^/]+$")
-    dirs[#dirs + 1] = (parent and parent ~= "" and parent or ".") .. "/active"
+    dirs[#dirs + 1] = (parent or ".") .. "/active"
     return dirs
   end
   local xdg = os.getenv and os.getenv("XDG_DATA_HOME")
@@ -184,7 +185,11 @@ local function is_active_composer_block(block_id, history_file)
       local raw = f:read("*a") or ""
       f:close()
       local pid = raw:match("^%s*(%d+)%s*$")
-      if pid then
+      -- 0 would signal the whole process group, and anything past pid_t is no
+      -- process; the sidecar ignores both too.
+      local n = pid and tonumber(pid)
+      if n and n >= 1 and n <= 2147483647 then
+        pid = string.format("%d", n)
         local res = rex.exec({ "/bin/kill", "-0", pid }, { timeout = 2 })
         if res and res.ok then return true end
       end
@@ -211,7 +216,8 @@ local function validate_panel_bounds(bounds)
   end
   for i = 1, 4 do
     local v = bounds[i]
-    if type(v) ~= "number" or v < 0 or v > 1 then
+    -- Written so that NaN, which fails every comparison, is refused too.
+    if type(v) ~= "number" or not (v >= 0 and v <= 1) then
       error("composer_open: panel_bounds[" .. i .. "] must be a number between 0 and 1, got " .. tostring(v), 0)
     end
   end
