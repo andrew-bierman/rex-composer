@@ -1273,6 +1273,55 @@ def keys_typed_ahead_do_not_answer_the_external_send_prompt(box):
         t.close()
 
 
+@test
+def pty_hangup_during_probe_and_event_loop_exits_promptly_without_spinning(box):
+    # Closing the PTY master without SIGHUP (start_new_session=True) used to leave
+    # rex-composer spinning at ~100% CPU inside crossterm's poll loop (#57).
+    for delay in (0.08, 0.5):
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(
+            [*box.argv(editor="builtin"), "--after", "stay"],
+            stdin=slave, stdout=slave, stderr=slave, env=box.env,
+            start_new_session=True, cwd=box.root,
+        )
+        os.close(slave)
+        try:
+            time.sleep(delay)
+            assert proc.poll() is None, f"exited before master close (delay={delay})"
+            os.close(master)
+            master = None
+            rc = proc.wait(timeout=2.0)
+            assert rc == 0, f"expected clean exit on PTY hangup (delay={delay}), got {rc}"
+        finally:
+            if master is not None:
+                os.close(master)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+@test
+def sigterm_exits_promptly_with_143(box):
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(
+        [*box.argv(editor="builtin"), "--after", "stay"],
+        stdin=slave, stdout=slave, stderr=slave, env=box.env,
+        start_new_session=True, cwd=box.root,
+    )
+    os.close(slave)
+    try:
+        time.sleep(0.5)
+        assert proc.poll() is None, "should still be running before SIGTERM"
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=2.0)
+        assert rc == 143, f"expected 143 (128+SIGTERM), got {rc}"
+    finally:
+        os.close(master)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
 def main():
     sidecar = find_sidecar()
     wanted = sys.argv[1:]
