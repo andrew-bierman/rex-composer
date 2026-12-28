@@ -81,8 +81,24 @@ struct Args {
     editor: String,
 }
 
+fn validate_rex_id(raw: &str, prefix: &str, flag: &str) -> Result<(), String> {
+    let Some(rest) = raw.strip_prefix(prefix) else {
+        return Err(format!("{flag} must start with {prefix:?} (got {raw:?})"));
+    };
+    if rest.is_empty() || rest.chars().any(|c| c.is_whitespace() || c.is_ascii_control()) {
+        return Err(format!("{flag} has an invalid identifier (got {raw:?})"));
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
+    if let Err(msg) = validate_rex_id(&args.target, "block:", "--target") {
+        refuse(&msg);
+    }
+    if let Err(msg) = validate_rex_id(&args.session, "session:", "--session") {
+        refuse(&msg);
+    }
     if std::env::var("REX_BLOCK").is_ok_and(|b| b == args.target) {
         refuse(&format!("target {} is this composer's own pane", args.target));
     }
@@ -161,9 +177,11 @@ fn main() -> Result<()> {
     let poller = RexCli { session: args.session, target: args.target };
     let poll_agents = app.agents().to_vec();
     let poller_handle = std::thread::spawn(move || {
+        let mut delay = Duration::from_secs(2);
         loop {
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(delay);
             let info = poller.process().map(|p| target::classify(&p, &poll_agents)).map_err(|e| format!("{e:#}"));
+            delay = if info.is_ok() { Duration::from_secs(2) } else { (delay * 2).min(Duration::from_secs(30)) };
             if tx.send(info).is_err() {
                 break;
             }
@@ -344,6 +362,60 @@ fn tidy_on_signals() {
     });
 }
 
+#[cfg(unix)]
+fn stdin_hung_up() -> bool {
+    if !std::io::stdin().is_terminal() {
+        return false;
+    }
+    let mut pfd = libc::pollfd { fd: libc::STDIN_FILENO, events: 0, revents: 0 };
+    // SAFETY: pfd is a valid stack-allocated pollfd for stdin.
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+}
+
+#[cfg(not(unix))]
+fn stdin_hung_up() -> bool {
+    false
+}
+
+/// Watches stdin for terminal hangup (`POLLHUP`/`POLLERR`/`POLLNVAL`) with
+/// `events = 0`, so the kernel never wakes this thread for normal input and it
+/// never steals bytes from crossterm. If the PTY master closes without sending
+/// SIGHUP (e.g. under a detached session) — even while the main thread is
+/// blocked inside `crossterm::terminal::supports_keyboard_enhancement()` — this
+/// sets `stop` and, if the main thread is still stuck after a brief grace
+/// period, rescues the draft, cleans up the active marker, and exits cleanly.
+#[cfg(unix)]
+fn watch_terminal_hangup(stop: Arc<AtomicBool>, draft: Arc<Mutex<String>>) {
+    if !std::io::stdin().is_terminal() {
+        return;
+    }
+    std::thread::spawn(move || {
+        loop {
+            let mut pfd = libc::pollfd { fd: libc::STDIN_FILENO, events: 0, revents: 0 };
+            // SAFETY: pfd is a valid stack-allocated pollfd for stdin.
+            let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return;
+            }
+            if rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                stop.store(true, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(250));
+                drop(Rescue(draft));
+                remove_active_marker();
+                let signal = STOP_SIGNAL.load(Ordering::SeqCst);
+                std::process::exit(if signal != 0 { 128 + signal } else { 0 });
+            }
+        }
+    });
+}
+
+#[cfg(not(unix))]
+fn watch_terminal_hangup(_stop: Arc<AtomicBool>, _draft: Arc<Mutex<String>>) {}
+
 fn run(
     app: &mut App,
     rex: &dyn Rex,
@@ -354,6 +426,7 @@ fn run(
     let stop = Arc::new(AtomicBool::new(false));
     let rescue = Rescue(Arc::default());
     stop_on_signals(stop.clone(), rescue.0.clone());
+    watch_terminal_hangup(stop.clone(), rescue.0.clone());
     let (_guard, mut terminal) = TerminalGuard::enter()?;
     execute!(std::io::stdout(), EnableBracketedPaste)?;
     if mouse {
@@ -367,8 +440,13 @@ fn run(
         ENHANCED.store(true, Ordering::SeqCst);
     }
     let mut poller_reported = false;
+    let mut hung_up = false;
     while !app.quit && !stop.load(Ordering::Relaxed) {
         rescue.set(app.unsent_text());
+        if stdin_hung_up() {
+            hung_up = true;
+            break;
+        }
         terminal.draw(|f| ui::draw(f, app))?;
         if event::poll(Duration::from_millis(150))? {
             match event::read()? {
@@ -393,6 +471,12 @@ fn run(
         }
     }
     rescue.set(app.unsent_text());
+    if hung_up {
+        // Save before leaving: the PTY is gone, so dropping `terminal` would
+        // try to write show_cursor and eprintln to a dead stderr.
+        rescue.save(&editor::drafts_dir());
+        std::mem::forget(terminal);
+    }
     Ok(())
 }
 
@@ -539,5 +623,17 @@ mod tests {
         std::fs::write(&marker, "999999999").unwrap();
         assert!(!is_active_composer(&active_dir, "block:stale"));
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn validate_rex_id_accepts_prefixed_ids_and_rejects_malformed() {
+        assert!(validate_rex_id("block:00000000-0000-7000-8000-00000000000b", "block:", "--target").is_ok());
+        assert!(validate_rex_id("block:target", "block:", "--target").is_ok());
+        assert!(validate_rex_id("session:s", "session:", "--session").is_ok());
+        assert!(validate_rex_id("block:", "block:", "--target").is_err());
+        assert!(validate_rex_id("session:s", "block:", "--target").is_err());
+        assert!(validate_rex_id("block:a b", "block:", "--target").is_err());
+        assert!(validate_rex_id("block:a\nb", "block:", "--target").is_err());
+        assert!(validate_rex_id("", "session:", "--session").is_err());
     }
 }
