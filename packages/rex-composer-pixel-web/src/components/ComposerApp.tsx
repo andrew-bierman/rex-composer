@@ -26,10 +26,12 @@ import {
   countTextMetrics,
   defaultLangForTarget,
   enterAction,
+  escapeAction,
   filterHistory,
   formatRelativeTime,
   isOnFirstLine,
   isOnLastLine,
+  moveSelection,
   type HighlightLang,
 } from "../lib/composer-utils";
 import { highlightCode, previewHtml } from "../lib/highlight";
@@ -58,6 +60,9 @@ const INITIAL_STATE: ComposerState = {
   status: "ready",
   lastError: null,
 };
+
+/** How long the first Esc on an unsent draft stays armed. */
+const DISCARD_ARMED_MS = 4000;
 
 async function copyTextToClipboard(value: string): Promise<boolean> {
   if (!value) return false;
@@ -117,6 +122,7 @@ export function ComposerApp() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyQuery, setHistoryQuery] = useState("");
   const [historyIndex, setHistoryIndex] = useState<number>(-1);
+  const [historyActive, setHistoryActive] = useState(0);
   const draftBeforeHistoryRef = useRef("");
 
   // Confirmation & status
@@ -124,12 +130,19 @@ export function ComposerApp() {
     reason: string;
     strippedCount: number;
     sanitizedText: string;
+    /** Set when the send that asked was a one-off, such as Ctrl+O. */
+    enterOverride?: boolean;
   } | null>(null);
+  const [discardArmed, setDiscardArmed] = useState(false);
+  const [connectionLost, setConnectionLost] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [sentFlash, setSentFlash] = useState(false);
   const [copiedFlash, setCopiedFlash] = useState(false);
 
+  const rootRef = useRef<HTMLDivElement>(null);
+  const historyInputRef = useRef<HTMLInputElement>(null);
+  const activeRowRef = useRef<HTMLButtonElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
 
@@ -177,7 +190,11 @@ export function ComposerApp() {
       onState: (next) => {
         if (!active) return;
         setState(next);
+        setConnectionLost(false);
         if (next.lastError) setErrorMsg(next.lastError);
+      },
+      onError: () => {
+        if (active) setConnectionLost(true);
       },
       onClose: () => {
         window.close();
@@ -190,10 +207,26 @@ export function ComposerApp() {
     };
   }, []);
 
-  // Focus textarea on mount
-  useEffect(() => {
-    textareaRef.current?.focus();
+  // The shortcuts live on the root, so focus must stay inside it when the
+  // focused control goes away. Preview has no textarea.
+  const focusEditor = useCallback(() => {
+    (textareaRef.current ?? rootRef.current)?.focus();
   }, []);
+
+  // Focus textarea on mount and when leaving Preview
+  useEffect(() => {
+    if (!previewMode) focusEditor();
+  }, [previewMode, focusEditor]);
+
+  // Any edit, or a few seconds, makes the next Esc ask again
+  useEffect(() => {
+    setDiscardArmed(false);
+  }, [text]);
+  useEffect(() => {
+    if (!discardArmed) return;
+    const timer = setTimeout(() => setDiscardArmed(false), DISCARD_ARMED_MS);
+    return () => clearTimeout(timer);
+  }, [discardArmed]);
 
   // Shiki async highlight (keeps typing lag-free)
   useEffect(() => {
@@ -225,6 +258,16 @@ export function ComposerApp() {
     () => filterHistory(state.history, historyQuery),
     [state.history, historyQuery],
   );
+  const activeRow = moveSelection(historyActive, 0, filteredHistory.length);
+  // An edited entry is a draft of its own: Up and Down must not replace it.
+  const browseIndex = state.history[historyIndex]?.text === text ? historyIndex : -1;
+
+  useEffect(() => {
+    if (historyOpen) historyInputRef.current?.focus();
+  }, [historyOpen]);
+  useEffect(() => {
+    if (historyOpen) activeRowRef.current?.scrollIntoView({ block: "nearest" });
+  }, [historyOpen, activeRow, filteredHistory]);
 
   const handleCancel = useCallback(async () => {
     try {
@@ -239,13 +282,14 @@ export function ComposerApp() {
   latestTextRef.current = text;
 
   const handleSubmit = useCallback(
-    async (force = false) => {
+    async (force = false, enterOverride = confirmPrompt?.enterOverride) => {
       if (submitting) return;
       if (!text.trim()) return;
       setSubmitting(true);
+      setDiscardArmed(false);
       setErrorMsg(null);
       try {
-        const res = await submitText({ text, enter, force });
+        const res = await submitText({ text, enter: enterOverride ?? enter, force });
         if (res.needsConfirm) {
           // Edited meanwhile: the question is about text that is gone.
           if (latestTextRef.current !== text) return;
@@ -253,6 +297,7 @@ export function ComposerApp() {
             reason: res.confirmReason ?? "Confirm send to target pane",
             strippedCount: res.strippedCount ?? 0,
             sanitizedText: res.sanitizedText ?? text,
+            enterOverride,
           });
           return;
         }
@@ -263,29 +308,61 @@ export function ComposerApp() {
           setText((current) => (current === text ? "" : current));
           setSentFlash(true);
           setTimeout(() => setSentFlash(false), 1400);
-          textareaRef.current?.focus();
         }
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : String(err));
       } finally {
         setSubmitting(false);
+        focusEditor();
       }
     },
-    [enter, state.after, submitting, text],
+    [confirmPrompt, enter, focusEditor, state.after, submitting, text],
   );
 
-  const applyHistoryText = useCallback((entryText: string) => {
-    setText(entryText);
-    setConfirmPrompt(null);
-    setHistoryOpen(false);
-    requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(entryText.length, entryText.length);
-      }
+  const applyHistoryText = useCallback(
+    (entryText: string) => {
+      // Down from the loaded entry leads back to the draft it replaced.
+      if (browseIndex === -1) draftBeforeHistoryRef.current = text;
+      setHistoryIndex(state.history.findIndex((entry) => entry.text === entryText));
+      setText(entryText);
+      setConfirmPrompt(null);
+      setHistoryOpen(false);
+      requestAnimationFrame(() => {
+        focusEditor();
+        textareaRef.current?.setSelectionRange(entryText.length, entryText.length);
+      });
+    },
+    [browseIndex, focusEditor, state.history, text],
+  );
+
+  const toggleHistory = useCallback(() => {
+    if (historyOpen) {
+      setHistoryOpen(false);
+      focusEditor();
+      return;
+    }
+    setHistoryQuery("");
+    setHistoryActive(0);
+    setHistoryOpen(true);
+  }, [focusEditor, historyOpen]);
+
+  /** Esc and the Cancel button. */
+  const handleEscape = useCallback(() => {
+    const action = escapeAction({
+      confirmOpen: Boolean(confirmPrompt),
+      historyOpen,
+      hasDraft: text.trim().length > 0,
+      discardArmed,
     });
-  }, []);
+    setDiscardArmed(action === "arm-discard");
+    if (action === "cancel") {
+      void handleCancel();
+      return;
+    }
+    if (action === "dismiss-confirm") setConfirmPrompt(null);
+    if (action === "close-history") setHistoryOpen(false);
+    focusEditor();
+  }, [confirmPrompt, discardArmed, focusEditor, handleCancel, historyOpen, text]);
 
   const handleCopyAll = useCallback(async () => {
     if (!text) return;
@@ -294,15 +371,15 @@ export function ComposerApp() {
       setCopiedFlash(true);
       setTimeout(() => setCopiedFlash(false), 1200);
     }
-    textareaRef.current?.focus();
-  }, [text]);
+    focusEditor();
+  }, [focusEditor, text]);
 
   const handleClear = useCallback(() => {
     setText("");
     setConfirmPrompt(null);
     setHistoryIndex(-1);
-    textareaRef.current?.focus();
-  }, []);
+    focusEditor();
+  }, [focusEditor]);
 
   const insertNewlineAtCursor = (el: HTMLTextAreaElement) => {
     const start = el.selectionStart ?? text.length;
@@ -313,6 +390,65 @@ export function ComposerApp() {
     requestAnimationFrame(() => {
       textareaRef.current?.setSelectionRange(start + 1, start + 1);
     });
+  };
+
+  /** Keys that work wherever the focus is: editor, Preview or history filter. */
+  const handleRootKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    // Handled by the focused control, or meant for the input method
+    if (e.defaultPrevented || e.nativeEvent.isComposing) return;
+
+    if (e.key === "Escape") {
+      e.preventDefault();
+      // A held key is one press: it must not arm the discard and confirm it.
+      if (!e.repeat) handleEscape();
+      return;
+    }
+
+    if (!e.metaKey && !e.ctrlKey) return;
+
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const action = enterAction({
+        confirmOpen: Boolean(confirmPrompt),
+        modifier: true,
+        repeat: e.repeat,
+      });
+      if (action !== "ignore") void handleSubmit(action === "confirm");
+      return;
+    }
+
+    const lowerKey = e.key.toLowerCase();
+    // Ctrl+R would reload the page and drop the draft.
+    if (lowerKey === "h" || lowerKey === "r") {
+      e.preventDefault();
+      if (!e.repeat) toggleHistory();
+      return;
+    }
+
+    if (lowerKey === "o" && e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      const action = enterAction({
+        confirmOpen: Boolean(confirmPrompt),
+        modifier: false,
+        repeat: e.repeat,
+      });
+      if (action === "send") void handleSubmit(false, false);
+    }
+  };
+
+  const handleHistoryKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+      e.preventDefault();
+      setHistoryActive(
+        moveSelection(activeRow, e.key === "ArrowUp" ? -1 : 1, filteredHistory.length),
+      );
+      return;
+    }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (!e.repeat && activeRow >= 0) applyHistoryText(filteredHistory[activeRow].text);
+    }
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -362,36 +498,17 @@ export function ComposerApp() {
         insertNewlineAtCursor(el);
         return;
       }
-      if (e.metaKey || e.ctrlKey || (!e.shiftKey && !e.altKey)) {
+      // Cmd/Ctrl+Enter is handled on the root.
+      if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         const action = enterAction({
           confirmOpen: Boolean(confirmPrompt),
-          modifier: e.metaKey || e.ctrlKey,
+          modifier: false,
           repeat: e.repeat,
         });
         if (action !== "ignore") void handleSubmit(action === "confirm");
         return;
       }
-    }
-
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "h") {
-      e.preventDefault();
-      setHistoryOpen((prev) => !prev);
-      return;
-    }
-
-    if (e.key === "Escape") {
-      e.preventDefault();
-      if (confirmPrompt) {
-        setConfirmPrompt(null);
-        return;
-      }
-      if (historyOpen) {
-        setHistoryOpen(false);
-        return;
-      }
-      void handleCancel();
-      return;
     }
 
     // History cycling with Up/Down on first/last line
@@ -403,10 +520,10 @@ export function ComposerApp() {
       (e.metaKey || e.ctrlKey || isOnFirstLine(text, el.selectionStart))
     ) {
       e.preventDefault();
-      if (historyIndex === -1) {
+      if (browseIndex === -1) {
         draftBeforeHistoryRef.current = text;
       }
-      const nextIdx = Math.min(historyIndex + 1, state.history.length - 1);
+      const nextIdx = Math.min(browseIndex + 1, state.history.length - 1);
       setHistoryIndex(nextIdx);
       setText(state.history[nextIdx].text);
       return;
@@ -416,11 +533,11 @@ export function ComposerApp() {
       e.key === "ArrowDown" &&
       !e.shiftKey &&
       !e.altKey &&
-      historyIndex >= 0 &&
+      browseIndex >= 0 &&
       (e.metaKey || e.ctrlKey || isOnLastLine(text, el.selectionEnd))
     ) {
       e.preventDefault();
-      const nextIdx = historyIndex - 1;
+      const nextIdx = browseIndex - 1;
       setHistoryIndex(nextIdx);
       if (nextIdx === -1) {
         setText(draftBeforeHistoryRef.current);
@@ -431,7 +548,12 @@ export function ComposerApp() {
   };
 
   return (
-    <div className="composer-root composer-root-pad flex h-full w-full flex-col select-none">
+    <div
+      ref={rootRef}
+      tabIndex={-1}
+      onKeyDown={handleRootKeyDown}
+      className="composer-root composer-root-pad flex h-full w-full flex-col outline-none select-none"
+    >
       <div className="flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-[6px] border border-border bg-bg text-text">
         {/* Minimal 1-row Top Bar */}
         <header className="composer-bar composer-hide-short flex shrink-0 items-center justify-between gap-1.5 border-b border-border bg-surface px-2.5">
@@ -507,8 +629,8 @@ export function ComposerApp() {
             {/* History Toggle */}
             <button
               type="button"
-              onClick={() => setHistoryOpen((o) => !o)}
-              title={`Composer history (⌘H) · ${state.history.length}`}
+              onClick={toggleHistory}
+              title={`Composer history (Ctrl+R or ⌘H) · ${state.history.length}`}
               className={cn(
                 "flex h-6 items-center gap-1 rounded-[6px] border border-border px-2 text-[11px] font-medium transition-colors",
                 historyOpen
@@ -536,7 +658,11 @@ export function ComposerApp() {
             <div className="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => setConfirmPrompt(null)}
+                onClick={() => {
+                  setConfirmPrompt(null);
+                  focusEditor();
+                }}
+                title="Dismiss (Esc)"
                 className="rounded-[6px] border border-border bg-surface px-2 py-0.5 text-[11px] font-medium text-text hover:bg-surface-hover"
               >
                 Dismiss
@@ -547,9 +673,29 @@ export function ComposerApp() {
                 title="Confirm and send (⌘↵ or Ctrl+↵)"
                 className="rounded-[6px] bg-amber-500 px-2.5 py-0.5 text-[11px] font-semibold text-black hover:bg-amber-400"
               >
-                Confirm & Send
+                {confirmPrompt.enterOverride ?? enter ? "Confirm & Send" : "Confirm & Paste"}
               </button>
             </div>
+          </div>
+        )}
+
+        {/* First Esc on an unsent draft */}
+        {discardArmed && (
+          <div
+            role="status"
+            className="border-b border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-700 dark:text-amber-300"
+          >
+            Esc again to discard draft
+          </div>
+        )}
+
+        {/* Bridge gone: EventSource keeps retrying, and a state event clears this */}
+        {connectionLost && (
+          <div
+            role="alert"
+            className="border-b border-red-500/30 bg-red-500/10 px-2.5 py-1 text-xs text-red-600 dark:text-red-300"
+          >
+            Connection lost, your draft is still here
           </div>
         )}
 
@@ -559,7 +705,10 @@ export function ComposerApp() {
             <span className="truncate">{errorMsg}</span>
             <button
               type="button"
-              onClick={() => setErrorMsg(null)}
+              onClick={() => {
+                setErrorMsg(null);
+                focusEditor();
+              }}
               className="shrink-0 text-red-500 hover:text-red-700 dark:hover:text-red-100"
             >
               <X className="size-3.5" />
@@ -597,7 +746,7 @@ export function ComposerApp() {
                   spellCheck={false}
                   autoCapitalize="off"
                   autoCorrect="off"
-                  placeholder="Compose prompt or command… (↵ send, Shift+↵ newline, ↑/↓ history)"
+                  placeholder="Compose prompt or command… (↵ send, Ctrl+O paste only, Shift+↵ newline, Ctrl+R history, Esc cancel)"
                   className="composer-editor-layer composer-editor-pad relative z-10 min-h-0 w-full flex-1 resize-none bg-transparent text-transparent caret-text outline-none placeholder:text-text-subtle selection:bg-sky-500/25"
                 />
               </>
@@ -609,22 +758,39 @@ export function ComposerApp() {
             <aside className="absolute inset-y-0 right-0 z-20 flex w-full flex-col border-l border-border bg-surface sm:static sm:w-64 sm:shrink-0">
               <div className="flex items-center gap-1.5 border-b border-border p-1.5">
                 <input
+                  ref={historyInputRef}
                   type="text"
+                  role="combobox"
+                  aria-label="Filter history"
+                  aria-expanded="true"
+                  aria-controls="composer-history-list"
+                  aria-activedescendant={
+                    activeRow >= 0 ? `composer-history-${activeRow}` : undefined
+                  }
                   value={historyQuery}
-                  onChange={(e) => setHistoryQuery(e.target.value)}
-                  placeholder="Filter history…"
+                  onChange={(e) => {
+                    setHistoryQuery(e.target.value);
+                    setHistoryActive(0);
+                  }}
+                  onKeyDown={handleHistoryKeyDown}
+                  placeholder="Filter history… (↑/↓, ↵ load)"
                   className="w-full rounded-[6px] border border-border bg-bg px-2 py-1 text-xs text-text outline-none placeholder:text-text-subtle focus:border-accent"
                 />
                 <button
                   type="button"
-                  onClick={() => setHistoryOpen(false)}
-                  title="Close history"
+                  onClick={toggleHistory}
+                  title="Close history (Esc)"
                   className="flex size-6 shrink-0 items-center justify-center rounded-[6px] border border-border bg-bg text-text-muted hover:text-text sm:hidden"
                 >
                   <X className="size-3.5" />
                 </button>
               </div>
-              <div className="flex-1 space-y-1 overflow-y-auto p-1.5">
+              <div
+                id="composer-history-list"
+                role="listbox"
+                aria-label="Composer history"
+                className="flex-1 space-y-1 overflow-y-auto p-1.5"
+              >
                 {filteredHistory.length === 0 ? (
                   <p className="px-2 py-4 text-center text-xs text-text-muted">
                     {state.historyEnabled ? "No matching history entries" : "History disabled"}
@@ -633,9 +799,19 @@ export function ComposerApp() {
                   filteredHistory.map((entry, idx) => (
                     <button
                       key={`${entry.ts ?? idx}-${idx}`}
+                      ref={idx === activeRow ? activeRowRef : undefined}
+                      id={`composer-history-${idx}`}
                       type="button"
+                      role="option"
+                      aria-selected={idx === activeRow}
+                      tabIndex={-1}
                       onClick={() => applyHistoryText(entry.text)}
-                      className="w-full rounded-[6px] border border-transparent p-2 text-left transition-colors hover:border-border hover:bg-surface-hover"
+                      className={cn(
+                        "w-full rounded-[6px] border p-2 text-left transition-colors hover:border-border hover:bg-surface-hover",
+                        idx === activeRow
+                          ? "border-border bg-surface-active"
+                          : "border-transparent",
+                      )}
                     >
                       <div className="line-clamp-2 font-mono text-[11px] text-text">
                         {entry.text}
@@ -658,8 +834,16 @@ export function ComposerApp() {
             {/* Paste-only Toggle */}
             <button
               type="button"
-              onClick={() => setEnter((e) => !e)}
-              title={enter ? "Sending with Enter (click for Paste only)" : "Paste only (click for Send + Enter)"}
+              onClick={() => {
+                setEnter((e) => !e);
+                // An open confirmation follows the toggle, not the Ctrl+O before it.
+                setConfirmPrompt((prev) => prev && { ...prev, enterOverride: undefined });
+              }}
+              title={
+                enter
+                  ? "Sending with Enter (click for Paste only, or Ctrl+O once)"
+                  : "Paste only (click for Send + Enter)"
+              }
               className={cn(
                 "flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-border px-2 font-medium transition-colors",
                 !enter
@@ -701,12 +885,12 @@ export function ComposerApp() {
           <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
-              onClick={() => void handleCancel()}
-              title="Cancel (Esc)"
+              onClick={handleEscape}
+              title={discardArmed ? "Discard the unsent draft (Esc)" : "Cancel (Esc)"}
               className="composer-hide-tiny flex h-6 items-center gap-1 rounded-[6px] border border-border bg-bg px-2 font-medium text-text-muted transition-colors hover:bg-surface-hover hover:text-text"
             >
               <span className="composer-hide-narrow">Esc</span>
-              <span>Cancel</span>
+              <span>{discardArmed ? "Discard" : "Cancel"}</span>
             </button>
 
             <button
@@ -715,7 +899,7 @@ export function ComposerApp() {
               onClick={() => void handleSubmit(Boolean(confirmPrompt))}
               title={
                 enter
-                  ? "Send (↵ or ⌘↵ · Shift+↵ newline)"
+                  ? "Send (↵ or ⌘↵ · Ctrl+O paste only · Shift+↵ newline)"
                   : "Paste (↵ or ⌘↵ · Shift+↵ newline)"
               }
               className="flex h-6 items-center gap-1 rounded-[6px] bg-accent px-2.5 font-semibold text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-40"
