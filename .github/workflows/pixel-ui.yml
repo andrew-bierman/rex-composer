@@ -1,7 +1,8 @@
 # Linux checks the packages on every trigger. macOS builds and tests them on pull
-# requests and on the tag, but not on a push to main: a merge is tagged only after
-# this workflow passes on that commit, and a hosted macOS runner can take longer to
-# start than everything else takes to run. A skipped job does not fail the run.
+# requests, on the tag and when started by hand, but not on a push to main: a merge
+# is tagged only after this workflow passes on that commit, and a hosted macOS runner
+# can take longer to start than everything else takes to run. A skipped job does not
+# fail the run.
 name: Pixel UI (Bun + PixelGUI)
 
 on:
@@ -21,8 +22,10 @@ on:
 permissions:
   contents: read
 
+# The event is part of the group: a run started by hand on main waits for macOS,
+# and the run for a push must not wait behind it.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
