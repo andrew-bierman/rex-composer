@@ -3,9 +3,11 @@ import {
   countTextMetrics,
   defaultLangForTarget,
   enterAction,
+  escapeAction,
   filterHistory,
   isOnFirstLine,
   isOnLastLine,
+  moveSelection,
 } from "./lib/composer-utils";
 
 describe("composer-utils", () => {
@@ -30,6 +32,53 @@ describe("composer-utils", () => {
     ];
     expect(filterHistory(entries, "").length).toBe(3);
     expect(filterHistory(entries, "CARGO").map((e) => e.text)).toEqual(["cargo test --locked"]);
+  });
+
+  test("filterHistory requires every term, in any order", () => {
+    const entries = [
+      { text: "git commit --amend", source: "composer" as const },
+      { text: "git status", source: "composer" as const },
+      { text: "Explain this\ncommit in Git terms", source: "composer" as const },
+    ];
+    expect(filterHistory(entries, "commit git").map((e) => e.text)).toEqual([
+      "git commit --amend",
+      "Explain this\ncommit in Git terms",
+    ]);
+    expect(filterHistory(entries, "  GIT \t stat ").map((e) => e.text)).toEqual(["git status"]);
+    expect(filterHistory(entries, "git cargo")).toEqual([]);
+    expect(filterHistory(entries, "   ")).toEqual(entries);
+  });
+
+  test("moveSelection stays inside the list", () => {
+    expect(moveSelection(0, 1, 3)).toBe(1);
+    expect(moveSelection(2, 1, 3)).toBe(2);
+    expect(moveSelection(0, -1, 3)).toBe(0);
+    // The list shrank under the selection
+    expect(moveSelection(9, 0, 3)).toBe(2);
+    expect(moveSelection(-1, 0, 3)).toBe(0);
+  });
+
+  test("moveSelection has nothing to select in an empty list", () => {
+    expect(moveSelection(0, 0, 0)).toBe(-1);
+    expect(moveSelection(0, 1, 0)).toBe(-1);
+    expect(moveSelection(-1, -1, 0)).toBe(-1);
+  });
+
+  test("escapeAction needs a second press to drop an unsent draft", () => {
+    const idle = { confirmOpen: false, historyOpen: false, hasDraft: false, discardArmed: false };
+    expect(escapeAction(idle)).toBe("cancel");
+    expect(escapeAction({ ...idle, hasDraft: true })).toBe("arm-discard");
+    expect(escapeAction({ ...idle, hasDraft: true, discardArmed: true })).toBe("cancel");
+  });
+
+  test("escapeAction closes the confirmation, then history, before the draft", () => {
+    const all = { confirmOpen: true, historyOpen: true, hasDraft: true, discardArmed: true };
+    expect(escapeAction(all)).toBe("dismiss-confirm");
+    expect(escapeAction({ ...all, confirmOpen: false })).toBe("close-history");
+    expect(escapeAction({ ...all, confirmOpen: false, historyOpen: false })).toBe("cancel");
+    // An empty draft does not skip the open layers
+    expect(escapeAction({ ...all, hasDraft: false })).toBe("dismiss-confirm");
+    expect(escapeAction({ ...all, confirmOpen: false, hasDraft: false })).toBe("close-history");
   });
 
   test("plain or repeated Enter never approves an open confirmation", () => {
