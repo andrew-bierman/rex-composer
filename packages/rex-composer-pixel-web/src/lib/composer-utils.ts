@@ -26,10 +26,20 @@ export function defaultLangForTarget(kind: TargetKind): HighlightLang {
   return "text";
 }
 
+/** Entries that contain every whitespace-separated term, in any order. */
 export function filterHistory(entries: HistoryEntry[], query: string): HistoryEntry[] {
-  const needle = query.trim().toLowerCase();
-  if (!needle) return entries;
-  return entries.filter((entry) => entry.text.toLowerCase().includes(needle));
+  const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (terms.length === 0) return entries;
+  return entries.filter((entry) => {
+    const text = entry.text.toLowerCase();
+    return terms.every((term) => text.includes(term));
+  });
+}
+
+/** Move a list selection, clamped to the list. -1 when the list is empty. */
+export function moveSelection(index: number, delta: number, length: number): number {
+  if (length <= 0) return -1;
+  return Math.max(0, Math.min(index + delta, length - 1));
 }
 
 /**
@@ -45,6 +55,22 @@ export function enterAction(key: {
   if (key.repeat) return "ignore";
   if (!key.confirmOpen) return "send";
   return key.modifier ? "confirm" : "ignore";
+}
+
+/**
+ * What Esc (or the Cancel button) does. It closes the topmost thing first, and
+ * an unsent draft takes a second press.
+ */
+export function escapeAction(ui: {
+  confirmOpen: boolean;
+  historyOpen: boolean;
+  hasDraft: boolean;
+  discardArmed: boolean;
+}): "dismiss-confirm" | "close-history" | "arm-discard" | "cancel" {
+  if (ui.confirmOpen) return "dismiss-confirm";
+  if (ui.historyOpen) return "close-history";
+  if (ui.hasDraft && !ui.discardArmed) return "arm-discard";
+  return "cancel";
 }
 
 export function isOnFirstLine(text: string, selectionStart: number): boolean {
