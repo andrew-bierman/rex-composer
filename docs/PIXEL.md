@@ -112,6 +112,6 @@ The variables must be set where the Rex server starts `rex-composer-pixel`. When
 
 - **Everything on this page in a real PixelGUI window.** The automated tests run the compiled program against a fake PixelGUI host and a fake `rex`. The key logic (what `Esc` and `Enter` do, selection, filtering) has unit tests; the page itself has none.
 - **Which keys reach the page.** The Rex client, the terminal or PixelGUI may keep `Ctrl+R`, `Ctrl+O`, `Ctrl+H` or the `Cmd` keys for themselves, and may not mark a held key as a repeat. If not, holding `Esc` can count as two presses.
-- **`rex-composer-pixel setup`** and the runtime it downloads, `PIXEL_ELECTRON_APP`, and running the program from a directory other than its build directory.
+- **`rex-composer-pixel setup`** and the runtime it downloads, `PIXEL_ELECTRON_APP`, and running the program from a directory other than its build directory. `pixel-app.js` is built without `react` and `@zenbu-labs/pixel` inside it and loads them when it starts. Whether it finds them from `~/.local/bin` is not known.
 - **Transparency, panel focus and the theme colors** taken from a live terminal.
 - **The connection-lost message** with a bridge that really died.
