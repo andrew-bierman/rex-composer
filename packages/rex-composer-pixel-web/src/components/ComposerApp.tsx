@@ -673,7 +673,7 @@ export function ComposerApp() {
                 title="Confirm and send (⌘↵ or Ctrl+↵)"
                 className="rounded-[6px] bg-amber-500 px-2.5 py-0.5 text-[11px] font-semibold text-black hover:bg-amber-400"
               >
-                {confirmPrompt.enterOverride ?? enter ? "Confirm & Send" : "Confirm & Paste"}
+                {(confirmPrompt.enterOverride ?? enter) ? "Confirm & Send" : "Confirm & Paste"}
               </button>
             </div>
           </div>
