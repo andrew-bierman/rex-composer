@@ -83,6 +83,7 @@ Focus a pane and press `Ctrl+Alt+E` (or run `rex do composer_open`). Type, press
 
 - Keys, mouse, clipboard, and `composer_open` arguments: [docs/KEYS.md](docs/KEYS.md)
 - Configuration, history, and send behavior: [docs/CONFIG.md](docs/CONFIG.md)
+- Pixel renderer (optional): build, themes, and keys: [docs/PIXEL.md](docs/PIXEL.md)
 - Known limits and untested areas: [docs/LIMITATIONS.md](docs/LIMITATIONS.md)
 - Design notes: [docs/DESIGN.md](docs/DESIGN.md)
 - Tests and development: [CONTRIBUTING.md](CONTRIBUTING.md)
