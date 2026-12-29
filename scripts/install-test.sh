@@ -214,10 +214,10 @@ fi
 chmod 755 "$WORK/p-ro"
 
 # Replacing a sidecar that is running works (no "Text file busy") and the new one is in place.
-# A copied `sleep` stands in for the sidecar: unlike a copied python3, whose
-# prefix is derived from the executable's path, sleep runs from any location.
-mkdir -p "$WORK/p-running/bin"; cp "$(command -v sleep)" "$WORK/p-running/bin/rex-composer"
-"$WORK/p-running/bin/rex-composer" 60 & RUNNING_PID=$!
+# A copied python3 needs PYTHONHOME pinned: a relocatable python3 (mise) derives
+# its prefix from the executable's path, so the copy would fall back to /install.
+mkdir -p "$WORK/p-running/bin"; cp "$(command -v python3)" "$WORK/p-running/bin/rex-composer"
+PYTHONHOME="$(python3 -c 'import sys; print(sys.base_prefix)')" "$WORK/p-running/bin/rex-composer" -c 'import time; time.sleep(60)' & RUNNING_PID=$!
 sleep 0.2
 RUN_OUT=$(CARGO_LOG="$WORK/cargo-running.log" PATH="$CARGO_OK_PATH" REPO_URL="$SRC" REX_COMPOSER_DIR="$WORK/home/plug-running" PREFIX="$WORK/p-running" NO_BUILD='' run2 2>&1) || fail "install over a running sidecar failed: $RUN_OUT"
 kill -0 "$RUNNING_PID" 2>/dev/null || fail "running-sidecar fixture exited early"
