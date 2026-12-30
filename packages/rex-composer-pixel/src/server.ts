@@ -18,6 +18,7 @@ import {
   sameTarget,
   type ConfirmMode,
   type Modes,
+  type ProcessReply,
   type RexTransport,
   type SendPlan,
   type TargetInfo,
@@ -61,6 +62,8 @@ export interface BridgeServerOptions {
   token?: string;
   webDistDir?: string;
   keepaliveMs?: number;
+  initialProcessReply?: ProcessReply;
+  initialModes?: Modes;
   onRequestClose?: () => void;
 }
 
@@ -132,10 +135,17 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
   let modes: Modes = { bracketedPaste: false };
 
   try {
-    const [procReply, modesReply] = await Promise.all([
-      options.transport.process().catch(() => ({})),
-      options.transport.modes().catch(() => ({ bracketedPaste: false })),
-    ]);
+    const [procReply, modesReply] =
+      options.initialProcessReply !== undefined && options.initialModes !== undefined
+        ? [options.initialProcessReply, options.initialModes]
+        : await Promise.all([
+            options.initialProcessReply !== undefined
+              ? Promise.resolve(options.initialProcessReply)
+              : options.transport.process().catch(() => ({})),
+            options.initialModes !== undefined
+              ? Promise.resolve(options.initialModes)
+              : options.transport.modes().catch(() => ({ bracketedPaste: false })),
+          ]);
     targetInfo = classifyTarget(procReply, options.extraAgents ?? []);
     modes = modesReply;
   } catch {
