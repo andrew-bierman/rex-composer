@@ -8,10 +8,11 @@
 //!
 //! Fuzzy matching uses `nucleo-matcher` (the matcher behind helix's pickers).
 
+use crate::app::MAX_RESULTS;
 use crate::ledger;
 use crate::target::Kind;
 use directories::{BaseDirs, ProjectDirs};
-use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::pattern::{Atom, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -480,7 +481,34 @@ pub struct History {
     /// Newest first, deduplicated by text.
     pub entries: Vec<Entry>,
     pub ledger_skipped: usize,
+    /// The queries that led to the last one, each narrowing the one before.
+    typed: RefCell<Vec<Step>>,
 }
+
+/// A query and what it matched. The next character typed searches only these
+/// entries, and Backspace finds the previous answer still here.
+#[derive(Debug)]
+struct Step {
+    query: String,
+    /// How many entries there were to search.
+    searched: usize,
+    /// The query's words.
+    atoms: Vec<Atom>,
+    hits: Vec<Hit>,
+}
+
+/// A matching entry. Its score is the sum over the words of the query, so typing
+/// the last word leaves the score of the ones before it alone.
+#[derive(Debug, Clone, Copy)]
+struct Hit {
+    /// Position in `History::entries`.
+    entry: usize,
+    before: u32,
+    last: u32,
+}
+
+/// Bounds the memory held for one long query.
+const MAX_STEPS: usize = 32;
 
 impl History {
     pub fn load(paths: &Paths) -> Self {
@@ -497,13 +525,14 @@ impl History {
         for p in &paths.shell_files {
             all.extend(cache.read_cached(p, racy_window, |b| parse_shell_bytes(p, b)));
         }
-        Self { entries: merge(all), ledger_skipped: led.skipped }
+        Self { entries: merge(all), ledger_skipped: led.skipped, ..Self::default() }
     }
 
-    /// Rank entries for `query`. Empty query keeps recency order. Entries from
-    /// the target's cwd get a bonus (rank-only, never hides anything).
+    /// The best `MAX_RESULTS` entries for `query`. An empty query returns them all,
+    /// in recency order. Entries from the target's cwd rank higher.
     pub fn search(&self, query: &str, cwd: Option<&str>) -> Vec<&Entry> {
         if query.trim().is_empty() {
+            self.typed.borrow_mut().clear();
             let Some(cwd) = cwd else {
                 return self.entries.iter().collect();
             };
@@ -519,30 +548,93 @@ impl History {
             same.extend(other);
             return same;
         }
-        let pat = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
-        let mut scored: Vec<(u32, usize, &Entry)> = SEARCH_SCRATCH.with(|cell| {
+        let mut typed = self.typed.borrow_mut();
+        // `entries` is public: positions in a list of another length mean nothing.
+        if typed.last().is_some_and(|s| s.searched != self.entries.len()) {
+            typed.clear();
+        }
+        while typed.last().is_some_and(|s| s.query != query && !narrows(&s.query, query)) {
+            typed.pop();
+        }
+        if typed.last().is_none_or(|s| s.query != query) {
+            let step = self.step(query, typed.last());
+            if typed.len() == MAX_STEPS {
+                typed.remove(0);
+            }
+            typed.push(step);
+        }
+        let hits = typed.last().map_or(&[][..], |s| &s.hits);
+        let mut ranked: Vec<(u32, usize)> = hits
+            .iter()
+            .map(|h| {
+                let bonus = if cwd.is_some() && self.entries[h.entry].cwd.as_deref() == cwd { CWD_BONUS } else { 0 };
+                ((h.before + h.last).saturating_add(bonus), h.entry)
+            })
+            .collect();
+        let best_first = |a: &(u32, usize), b: &(u32, usize)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
+        // Only what is shown needs sorting, not every match.
+        if ranked.len() > MAX_RESULTS {
+            ranked.select_nth_unstable_by(MAX_RESULTS, best_first);
+            ranked.truncate(MAX_RESULTS);
+        }
+        ranked.sort_unstable_by(best_first);
+        ranked.into_iter().map(|(_, i)| &self.entries[i]).collect()
+    }
+
+    /// Score every entry that matches `query`. After `earlier`, a query this one
+    /// narrows, look only at its hits and score only the words that changed.
+    fn step(&self, query: &str, earlier: Option<&Step>) -> Step {
+        let atoms = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart).atoms;
+        let (last, before) = atoms.split_last().map_or((None, &[][..]), |(last, before)| (Some(last), before));
+        let hits = SEARCH_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             let SearchScratch { matcher, buf } = &mut *scratch;
-            let results = self
-                .entries
-                .iter()
-                .enumerate()
-                .filter_map(|(i, e)| {
-                    buf.clear();
-                    let score = pat.score(Utf32Str::new(&e.text, buf), matcher)?;
-                    let bonus = if cwd.is_some() && e.cwd.as_deref() == cwd { CWD_BONUS } else { 0 };
-                    Some((score.saturating_add(bonus), i, e))
-                })
-                .collect();
+            let mut total = |entry: usize, atoms: &[Atom]| {
+                if atoms.is_empty() {
+                    return Some(0);
+                }
+                let text = Utf32Str::new(&self.entries[entry].text, buf);
+                atoms.iter().try_fold(0, |sum, atom| Some(sum + u32::from(atom.score(text, matcher)?)))
+            };
+            let last = last.map_or(&[][..], std::slice::from_ref);
+            let hits = match earlier {
+                // Only a space was added.
+                Some(e) if e.atoms == atoms => e.hits.clone(),
+                Some(e) => {
+                    let new_word = e.atoms == before;
+                    let same_word = e.atoms.split_last().is_some_and(|(_, words)| words == before);
+                    let rescore = |h: &Hit| {
+                        let before = match () {
+                            _ if new_word => h.before + h.last,
+                            _ if same_word => h.before,
+                            _ => total(h.entry, before)?,
+                        };
+                        Some(Hit { entry: h.entry, before, last: total(h.entry, last)? })
+                    };
+                    e.hits.iter().filter_map(rescore).collect()
+                }
+                None => (0..self.entries.len())
+                    .filter_map(|entry| Some(Hit { entry, before: total(entry, before)?, last: total(entry, last)? }))
+                    .collect(),
+            };
             if buf.capacity() > MAX_SCRATCH_CHARS {
                 buf.clear();
                 buf.shrink_to(MAX_SCRATCH_CHARS);
             }
-            results
+            hits
         });
-        scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        scored.into_iter().map(|(_, _, e)| e).collect()
+        Step { query: query.to_string(), searched: self.entries.len(), atoms, hits }
     }
+}
+
+/// Whether everything `longer` matches is also matched by `shorter`, so a search
+/// for `longer` can skip the entries `shorter` ruled out. True for text typed onto
+/// the end of a plain query. Not with fzf syntax: `!ab` matches more than `!a`,
+/// and `ab$` does not lead to `ab$c`. Beyond ASCII, one more character can change
+/// the one before it, so those queries search everything.
+fn narrows(shorter: &str, longer: &str) -> bool {
+    longer.starts_with(shorter)
+        && longer.bytes().all(|b| b.is_ascii() && !matches!(b, b'!' | b'^' | b'\'' | b'$' | b'\\'))
 }
 
 struct EntryMeta {
@@ -686,6 +778,7 @@ mod tests {
                 entry("echo hi", Some(1.0), None),
             ],
             ledger_skipped: 0,
+            ..History::default()
         };
         let r = h.search("git", None);
         assert_eq!(r.len(), 1);
@@ -698,6 +791,7 @@ mod tests {
         let h = History {
             entries: vec![entry("a", Some(3.0), Some("/x")), entry("b", Some(2.0), Some("/y"))],
             ledger_skipped: 0,
+            ..History::default()
         };
         assert_eq!(h.search("", Some("/y"))[0].text, "b");
     }
@@ -912,6 +1006,7 @@ mod tests {
                 entry("multi\nline\n\u{1f389} \u{e0}\u{301}", Some(1.0), None),
             ],
             ledger_skipped: 0,
+            ..History::default()
         };
         for q in [
             "!",
@@ -1141,6 +1236,7 @@ mod tests {
                 entry("d", Some(1.0), Some("/here")),
             ],
             ledger_skipped: 0,
+            ..History::default()
         };
         let got: Vec<_> = h.search("   ", Some("/here")).into_iter().map(|e| e.text.as_str()).collect();
         assert_eq!(got, ["b", "d", "a", "c"]);
@@ -1155,5 +1251,128 @@ mod tests {
         let out = unmetafy_owned(plain);
         assert_eq!(out.as_ptr(), ptr, "plain bytes reuse the existing allocation");
         assert_eq!(unmetafy_owned(b"a\xc3\x83\x80b".to_vec()), "a\u{e0}b".as_bytes());
+    }
+
+    /// What `search` must return, worked out from scratch: score every entry,
+    /// sort them all, keep the best.
+    fn ranked_from_scratch(h: &History, query: &str, cwd: Option<&str>) -> Vec<String> {
+        let pat = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let mut all: Vec<_> = h
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let score = pat.score(Utf32Str::new(&e.text, &mut Vec::new()), &mut matcher)?;
+                Some((score + if cwd.is_some() && e.cwd.as_deref() == cwd { CWD_BONUS } else { 0 }, &e.text))
+            })
+            .collect();
+        all.sort_by_key(|(score, _)| std::cmp::Reverse(*score)); // stable: recency breaks ties
+        all.into_iter().take(MAX_RESULTS).map(|(_, text)| text.clone()).collect()
+    }
+
+    fn mixed_history(n: usize) -> History {
+        let texts = [
+            "git commit -m",
+            "Git Commit",
+            "cargo test",
+            "écrire à",
+            "echo $HOME!",
+            "it's a^b\\c",
+            "日本 git",
+            "e\u{301}t",
+        ];
+        let entries = (0..n)
+            .map(|i| entry(&format!("{} {}", texts[i % texts.len()], i * 31 % 97), None, [None, Some("/w")][i / 3 % 2]))
+            .collect();
+        History { entries, ..History::default() }
+    }
+
+    #[test]
+    fn typing_and_deleting_give_the_same_results_as_a_fresh_search() {
+        let h = mixed_history(2_000);
+        // Every way a query can stop narrowing the one before: fzf syntax, escapes,
+        // capitals (smart case), accents, spaces, and text beyond ASCII.
+        let queries = [
+            "git com 1",
+            "gIt",
+            "GIT",
+            "!git",
+            "git !com",
+            "^git 4",
+            "'git",
+            "1$",
+            "1$2",
+            "a\\ b",
+            "it's",
+            "e\u{301}t",
+            "écr",
+            "ec a",
+            "日本 g",
+            "  git",
+            "git  4",
+            "zzz",
+            "$HOME!",
+        ];
+        for cwd in [None, Some("/w")] {
+            for query in queries {
+                let ends: Vec<_> = query.char_indices().map(|(i, c)| i + c.len_utf8()).collect();
+                for &end in ends.iter().chain(ends.iter().rev()) {
+                    let typed = &query[..end];
+                    if typed.trim().is_empty() {
+                        continue;
+                    }
+                    let got: Vec<_> = h.search(typed, cwd).into_iter().map(|e| e.text.clone()).collect();
+                    assert_eq!(got, ranked_from_scratch(&h, typed, cwd), "{typed:?} in {cwd:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pasting_and_deleting_words_give_the_same_results_as_a_fresh_search() {
+        let h = mixed_history(2_000);
+        for query in [
+            "g",
+            "git co 1",
+            "git ",
+            "git",
+            "git co",
+            "git com 1 2",
+            "gi",
+            "git com 1 2",
+            "car",
+            "cargo t 4 ",
+            "Git C",
+            "git c",
+        ] {
+            let got: Vec<_> = h.search(query, Some("/w")).into_iter().map(|e| e.text.clone()).collect();
+            assert_eq!(got, ranked_from_scratch(&h, query, Some("/w")), "{query:?}");
+        }
+    }
+
+    #[test]
+    fn a_plain_query_narrows_and_fzf_syntax_does_not() {
+        assert!(narrows("gi", "git"));
+        assert!(narrows("git", "git c"));
+        for (shorter, longer) in
+            [("gi", "g"), ("gi", "got"), ("!a", "!ab"), ("a", "a$"), ("a$", "a$b"), ("a\\", "a\\ "), ("e", "e\u{301}")]
+        {
+            assert!(!narrows(shorter, longer), "{shorter:?} -> {longer:?}");
+        }
+    }
+
+    #[test]
+    fn remembered_queries_are_bounded_and_dropped_when_the_entries_change() {
+        let mut h = mixed_history(100);
+        let long = "g".repeat(MAX_STEPS * 2);
+        for end in 1..=long.len() {
+            h.search(&long[..end], None);
+        }
+        assert_eq!(h.typed.borrow().len(), MAX_STEPS);
+        assert!(!h.search("git", None).is_empty());
+        h.entries.truncate(1);
+        assert_eq!(h.search("git", None).len(), 1);
+        h.search("", None);
+        assert!(h.typed.borrow().is_empty());
     }
 }
