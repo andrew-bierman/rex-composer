@@ -19,7 +19,9 @@ permissions:
 
 jobs:
   pixel-ui:
-    runs-on: macos-15
+    # Same-repository runs use the Mac mini; fork pull requests stay on GitHub's Macs.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macmini"]') || 'macos-15' }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
