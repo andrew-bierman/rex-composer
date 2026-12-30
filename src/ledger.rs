@@ -72,7 +72,7 @@ pub fn parse_line(line: &[u8]) -> Parsed {
     match r.cmd.filter(|c| !c.trim().is_empty()) {
         Some(text) => Parsed::Entry(Entry {
             text: text.into_owned(),
-            ts: r.ts.map(normalize_ts),
+            ts: r.ts.filter(|t| t.is_finite()).map(normalize_ts),
             cwd: r.cwd.map(Cow::into_owned),
             source: Source::Ledger,
         }),
