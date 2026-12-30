@@ -547,3 +547,123 @@ fn a_paste_rex_accepted_counts_as_sent_when_something_holds_its_output_open() {
     assert!(fx.pasted().is_empty());
     assert_eq!(fx.drafts(), [b"echo once\n".to_vec()]);
 }
+
+// ---- --stdin ---------------------------------------------------------------
+
+impl Fixture {
+    /// `rex-composer --stdin` with `input` piped in. No editor is configured.
+    fn pipe(&self, input: &[u8], args: &[&str]) -> Outcome {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rex-composer"));
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", self.path("home"))
+            .env("REX_BIN_DIR", self.path("bin"))
+            .env("FAKE_REX_DIR", self.path("rex"))
+            .args(["--stdin", "--target", TARGET, "--session", SESSION, "--enter-delay-ms", "0"])
+            .arg("--history-file")
+            .arg(self.path("home/history.jsonl"))
+            .args(args);
+        fs::write(self.path("input"), input).unwrap();
+        let start = Instant::now();
+        let out = cmd.stdin(fs::File::open(self.path("input")).unwrap()).output().unwrap();
+        Outcome {
+            code: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            elapsed: start.elapsed(),
+        }
+    }
+
+    fn history(&self) -> String {
+        fs::read_to_string(self.path("home/history.jsonl")).unwrap_or_default()
+    }
+}
+
+#[test]
+fn piped_text_is_sent_as_one_paste_without_moving_the_focus() {
+    let fx = Fixture::new();
+    let out = fx.pipe(b"fix this:\r\n\tfn main() {}\n\n", &[]);
+    assert_eq!((out.code, out.stderr.as_str()), (Some(0), ""));
+    assert_eq!(fx.kinds(), ["process", "modes", "paste", "send-key"]);
+    assert_eq!(fx.pasted(), ["fix this:\n\tfn main() {}"]);
+    assert!(fx.history().contains("fix this:"));
+
+    let fx = Fixture::new();
+    assert_eq!(fx.pipe(b"ls\n", &["--no-enter", "--no-history"]).code, Some(0));
+    assert_eq!(fx.kinds(), ["process", "modes", "paste"]);
+    assert_eq!(fx.history(), "");
+}
+
+#[test]
+fn a_piped_send_that_needs_a_confirmation_is_refused_at_once() {
+    let vim = r#"{"foreground":{"name":"vim","argv0":"vim"}}"#;
+    for (process, modes, input, reason) in [
+        (vim, BRACKETED_ON, &b"dd\n"[..], "`vim` is not a shell"),
+        (BASH_PROMPT, BRACKETED_OFF, b"one\ntwo\n", "every newline will run as Enter"),
+        (BASH_PROMPT, BRACKETED_ON, b"ls\x1b[201~\n", "control character"),
+    ] {
+        let fx = Fixture::new();
+        fx.reply("process", process);
+        fx.reply("modes", modes);
+        let out = fx.pipe(input, &[]);
+        assert_eq!(out.code, Some(3), "{}", out.stderr);
+        assert!(out.stderr.contains(reason), "{}", out.stderr);
+        assert_eq!(fx.kinds(), ["process", "modes"], "nothing sent");
+        assert!(out.elapsed < Duration::from_secs(5), "a script does not wait for a closing notice");
+        assert_eq!(fx.pipe(input, &["--confirm", "never"]).code, Some(0));
+        assert_eq!(fx.pasted().len(), 1);
+    }
+}
+
+#[test]
+fn piped_input_that_cannot_be_sent_never_reaches_rex() {
+    for (input, reason) in [(&b""[..], "stdin is empty"), (b" \n\n", "stdin is empty"), (b"a\xff\xfe", "not UTF-8")] {
+        let fx = Fixture::new();
+        let out = fx.pipe(input, &[]);
+        assert_eq!(out.code, Some(1));
+        assert!(out.stderr.contains(reason), "{}", out.stderr);
+        assert!(fx.kinds().is_empty());
+    }
+}
+
+#[test]
+fn piped_failures_say_whether_the_text_landed() {
+    let failing = "echo 'Error: block not found' >&2; exit 3";
+    for (call, code, pasted) in [("process", 1, false), ("modes", 1, false), ("paste", 1, true), ("send-key", 4, true)]
+    {
+        let fx = Fixture::new();
+        fx.hook(call, failing);
+        let out = fx.pipe(b"echo hi\n", &[]);
+        assert_eq!(out.code, Some(code), "{call}: {}", out.stderr);
+        assert!(out.stderr.contains("block not found"), "{call}: {}", out.stderr);
+        assert_eq!(!fx.pasted().is_empty(), pasted, "{call}: the paste was attempted");
+        // Only text that landed is history.
+        assert_eq!(fx.history().contains("echo hi"), code == 4, "{call}");
+    }
+}
+
+#[test]
+fn piped_text_never_goes_into_another_composer() {
+    let fx = Fixture::new();
+    fx.reply("process", r#"{"foreground":{"name":"rex-composer","argv0":"rex-composer"}}"#);
+    let out = fx.pipe(b"hi\n", &["--confirm", "never"]);
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("another rex-composer"), "{}", out.stderr);
+
+    // Under macOS `login` the process name is hidden; the composer's marker is not.
+    let fx = Fixture::new();
+    fs::create_dir_all(fx.path("home/active")).unwrap();
+    let marker = fx.path("home/active").join(TARGET.replace(':', "_"));
+    fs::write(&marker, std::process::id().to_string()).unwrap();
+    assert_eq!(fx.pipe(b"hi\n", &[]).code, Some(1));
+    assert!(fx.pasted().is_empty());
+    assert!(marker.exists(), "the open composer keeps its marker");
+}
+
+#[test]
+fn stdin_mode_rejects_editor_options() {
+    let fx = Fixture::new();
+    for flag in [&["--after", "stay"][..], &["--editor", "builtin"], &["--no-mouse"]] {
+        assert_eq!(fx.pipe(b"ls\n", flag).code, Some(2), "{flag:?}");
+    }
+    assert!(fx.kinds().is_empty());
+}

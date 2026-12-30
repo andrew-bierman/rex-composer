@@ -80,6 +80,8 @@ Focus a pane and press `Ctrl+Alt+E` (or run `rex do composer_open`). Type, press
 | `Alt+A`, `Ctrl+Shift+A` | Select all. |
 | `Esc` | Cancel (press twice when a draft is unsent). |
 
+Scripts can send too, with the same safeguards: `git diff | rex-composer --stdin --session session:<uuid> --target block:<uuid>`. See [Sending from a script](docs/CONFIG.md#sending-from-a-script).
+
 ## Docs
 
 - Keys, mouse, clipboard, and `composer_open` arguments: [docs/KEYS.md](docs/KEYS.md)

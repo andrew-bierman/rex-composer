@@ -59,6 +59,26 @@ With `confirm = "auto"` the composer asks before sending when the risk is real:
 
 Agent detection is exact: the foreground executable name (or argv0) is an agent name, or `node`, `bun` or `deno` runs a script named for the agent or installed in an agent's npm package. A shell running a script, and lookalikes such as `claude-deploy.sh`, count as "running" and ask. Rex 1.0.1 on Linux does not report the script for `sh x.sh` or `bash -c …`, so a foreground shell that the pane's own shell started, with bracketed paste off, also asks, even for one line. A pane whose own shell runs the `read` builtin still looks like a prompt.
 
+## Sending from a script
+
+`--stdin` sends the text on stdin once, without an editor, and exits. It does not move the focus.
+
+```sh
+git diff | rex-composer --stdin --session session:<uuid> --target block:<uuid>
+```
+
+The text goes through the same steps as a send from the editor, so a multi-line prompt arrives as one paste and is recorded under the same history rules. `--no-enter`, `--enter-delay-ms`, `--agent`, `--history-file` and `--no-history` work as usual. Nobody is there to answer a question, so a send that would ask is refused; `--confirm never` sends it anyway. Input must be UTF-8, up to 8 MiB.
+
+| Exit status | Meaning |
+| --- | --- |
+| 0 | Sent. |
+| 1 | Not sent: nothing to send, bad input, the target is unreachable or is a composer, or the paste failed. |
+| 2 | Bad command line. |
+| 3 | Not sent: it needs a confirmation. The reason is on stderr. |
+| 4 | Pasted, but Enter failed. Sending again would paste the text twice. |
+
+A call to `rex` that gets no answer within 10 seconds counts as failed, though it may still have taken effect.
+
 ## History
 
 `Ctrl+R` searches newest first, with the target's cwd ranked higher. Sources: the composer's own history (`c`), [rex-ledger](https://github.com/andrew-bierman/rex-ledger) command records (`l`, schema in [LEDGER-SCHEMA.md](LEDGER-SCHEMA.md)), and bash, zsh (extended format) and fish history files (`s`). Duplicates are dropped.
