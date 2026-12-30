@@ -4,6 +4,7 @@
 mod app;
 mod clipboard;
 mod editor;
+mod grapheme;
 mod history;
 mod ledger;
 mod proc;
