@@ -14,16 +14,23 @@ export function getComposerHighlighter(): Promise<HighlighterCore> {
       themes: [githubDark, githubLight],
       langs: [bash, markdown],
       engine: createJavaScriptRegexEngine(),
+    }).catch((err) => {
+      // Allow a subsequent highlight call to retry after a transient failure.
+      highlighterPromise = null;
+      throw err;
     });
   }
   return highlighterPromise;
 }
 
+const HTML_ESCAPE_TEST_RE = /[&<>]/;
+const HTML_ESCAPE_RE = /[&<>]/g;
+
 export function escapeHtml(raw: string): string {
-  return raw
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
+  if (!HTML_ESCAPE_TEST_RE.test(raw)) return raw;
+  return raw.replace(HTML_ESCAPE_RE, (ch) =>
+    ch === "&" ? "&amp;" : ch === "<" ? "&lt;" : "&gt;",
+  );
 }
 
 /**
@@ -134,6 +141,10 @@ export function createHighlightScheduler(
   };
 }
 
+const MAX_HIGHLIGHT_CACHE_ENTRIES = 32;
+const MAX_HIGHLIGHT_CACHE_CHARS = 16_384;
+const highlightCache = new Map<string, string>();
+
 export async function highlightCode(
   code: string,
   lang: HighlightLang,
@@ -143,9 +154,28 @@ export async function highlightCode(
   if (lang === "text" || normalized.length === 0) {
     return `<pre class="shiki"><code>${escapeHtml(normalized)}</code></pre>`;
   }
+  const cacheable = normalized.length <= MAX_HIGHLIGHT_CACHE_CHARS;
+  const cacheKey = cacheable ? `${isDark ? "d" : "l"}:${lang}:${normalized}` : "";
+  if (cacheable) {
+    const cached = highlightCache.get(cacheKey);
+    if (cached !== undefined) {
+      // Refresh LRU order
+      highlightCache.delete(cacheKey);
+      highlightCache.set(cacheKey, cached);
+      return cached;
+    }
+  }
   const highlighter = await getComposerHighlighter();
-  return highlighter.codeToHtml(normalized, {
+  const html = highlighter.codeToHtml(normalized, {
     lang,
     theme: isDark ? "github-dark" : "github-light",
   });
+  if (cacheable) {
+    if (highlightCache.size >= MAX_HIGHLIGHT_CACHE_ENTRIES) {
+      const oldest = highlightCache.keys().next().value;
+      if (oldest !== undefined) highlightCache.delete(oldest);
+    }
+    highlightCache.set(cacheKey, html);
+  }
+  return html;
 }
