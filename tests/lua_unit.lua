@@ -629,4 +629,33 @@ do
   assert_eq(loaded_path, "/custom/rex-composer/lua/rex_composer.lua", "REX_COMPOSER_DIR wins over ./lua/rex_composer.lua")
 end
 
+-- M.resolve_binary deduplicates repeated PATH/fallback dirs and M.setup skips eager probing.
+do
+  local seen_counts = {}
+  local resolved = M.resolve_binary("rex-composer", {
+    path = "/usr/local/bin:/usr/local/bin/:/home/u/.local/bin",
+    home = "/home/u",
+    xdg_data_home = "/home/u/.local/share",
+    amber_prefix = "/home/u/.local/share/rex/plugins/.amber",
+    exists = function(p)
+      seen_counts[p] = (seen_counts[p] or 0) + 1
+      return false
+    end,
+  })
+  assert_eq(resolved, "rex-composer", "unresolved bare binary returns itself")
+  for path, count in pairs(seen_counts) do
+    assert_eq(count, 1, "duplicate probe for " .. path)
+  end
+
+  local saved_open = io.open
+  local setup_opens = 0
+  io.open = function(path, mode)
+    setup_opens = setup_opens + 1
+    return saved_open(path, mode)
+  end
+  M.setup({})
+  io.open = saved_open
+  assert_eq(setup_opens, 0, "M.setup should not probe the filesystem eagerly before the action runs")
+end
+
 print("All lua_unit.lua tests passed!")
