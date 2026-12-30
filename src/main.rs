@@ -6,6 +6,7 @@ mod clipboard;
 mod editor;
 mod history;
 mod ledger;
+mod pipe;
 mod proc;
 mod rex;
 mod send;
@@ -79,6 +80,11 @@ struct Args {
     /// Editor mode: "auto", "builtin", "edit", "msedit", "micro", "fresh", or a custom command.
     #[arg(long, default_value = "auto")]
     editor: String,
+    /// Send the text on stdin once, without an editor, and exit. A send that
+    /// would need a confirmation is refused. Exit status: 0 sent, 1 not sent,
+    /// 3 not sent because it needs a confirmation, 4 pasted but Enter failed.
+    #[arg(long, conflicts_with_all = ["after", "editor", "no_mouse"])]
+    stdin: bool,
 }
 
 fn validate_rex_id(raw: &str, prefix: &str, flag: &str) -> Result<(), String> {
@@ -93,6 +99,7 @@ fn validate_rex_id(raw: &str, prefix: &str, flag: &str) -> Result<(), String> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    SCRIPTED.store(args.stdin, Ordering::Relaxed);
     if let Err(msg) = validate_rex_id(&args.target, "block:", "--target") {
         refuse(&msg);
     }
@@ -119,6 +126,25 @@ fn main() -> Result<()> {
 
     let active_dir = active_dir_for(&paths.own);
     let rex = RexCli::new(args.session.clone(), args.target.clone());
+    if args.stdin {
+        if std::io::stdin().is_terminal() {
+            refuse("--stdin reads the text from a pipe or a file, and stdin is a terminal");
+        }
+        let cfg = pipe::Config {
+            confirm: args.confirm,
+            enter: !args.no_enter,
+            enter_delay: Duration::from_millis(args.enter_delay_ms),
+            agents,
+            own_history: paths.own,
+            record_history: !args.no_history,
+        };
+        let sent = pipe::run(std::io::stdin().lock(), &cfg, &rex, || is_active_composer(&active_dir, &args.target));
+        if let Err(failure) = sent {
+            eprintln!("rex-composer: {}", failure.message());
+            std::process::exit(failure.exit_code());
+        }
+        return Ok(());
+    }
     let probe = rex.process();
     // The hotkey pressed inside a composer targets that composer's block, which
     // is not this sidecar's own block, so the guard above cannot see it. On
@@ -206,12 +232,17 @@ fn main() -> Result<()> {
 /// The split closes as soon as we exit, so a last message stays up this long.
 const NOTICE: Duration = Duration::from_secs(6);
 
+/// Set with `--stdin`: no split closes on the message, and a script is waiting.
+static SCRIPTED: AtomicBool = AtomicBool::new(false);
+
 /// Print why we cannot go on, and exit.
 fn refuse(msg: &str) -> ! {
     // `exit` runs no destructors, so the marker would stay behind.
     remove_active_marker();
     eprintln!("rex-composer: {msg}");
-    std::thread::sleep(NOTICE);
+    if !SCRIPTED.load(Ordering::Relaxed) {
+        std::thread::sleep(NOTICE);
+    }
     std::process::exit(1);
 }
 
