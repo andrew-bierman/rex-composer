@@ -37,6 +37,102 @@ export function previewHtml(highlightedHtml: string, text: string): string {
   );
 }
 
+/**
+ * A draft up to this size is coloured without a delay: it costs less than a
+ * frame, so the colours may follow the typing.
+ */
+export const HIGHLIGHT_INSTANT_BYTES = 4096;
+
+/**
+ * How long the typing has to pause before a big draft is coloured. The colour
+ * is a decoration; the draft the user is writing is not.
+ */
+export const HIGHLIGHT_DELAY_MS = 150;
+
+/** How long to wait before colouring this draft. */
+export function highlightDelayMs(text: string): number {
+  return text.length <= HIGHLIGHT_INSTANT_BYTES ? 0 : HIGHLIGHT_DELAY_MS;
+}
+
+/** A highlight and the draft it was made from. */
+export interface HighlightState {
+  text: string;
+  html: string;
+}
+
+/**
+ * The colours for `text`, or nothing when they were made from another draft.
+ * The draft on screen is then shown as it was typed, rather than under the
+ * colours of text that is no longer there.
+ */
+export function highlightFor(state: HighlightState, text: string): string {
+  return state.text === text ? state.html : "";
+}
+
+/** What the scheduler is asked to colour. */
+export interface HighlightRequest {
+  text: string;
+  lang: HighlightLang;
+  isDark: boolean;
+}
+
+export interface HighlightScheduler {
+  /** Ask for a draft to be coloured. The newest request wins. */
+  request(next: HighlightRequest): void;
+  /** Stop pending work. */
+  dispose(): void;
+}
+
+/**
+ * Colours the newest draft, and only that one.
+ *
+ * A burst of typing is one job: the requests before the pause are dropped, so
+ * a long draft is coloured once instead of once per keystroke. A result for a
+ * draft that is no longer on screen is dropped too, and never shown.
+ */
+export function createHighlightScheduler(
+  run: (request: HighlightRequest) => Promise<string>,
+  onResult: (text: string, html: string) => void,
+): HighlightScheduler {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let pending: (HighlightRequest & { generation: number }) | null = null;
+  let generation = 0;
+  let disposed = false;
+
+  const fire = () => {
+    timer = null;
+    const request = pending;
+    pending = null;
+    if (disposed || !request) return;
+    run(request)
+      .then((html) => {
+        // A newer draft was asked for while this one was being coloured: these
+        // colours belong to text that is no longer on screen.
+        if (disposed || request.generation !== generation) return;
+        onResult(request.text, html);
+      })
+      .catch(() => {
+        // A failed highlight leaves the draft as it was typed.
+      });
+  };
+
+  return {
+    request(next) {
+      if (disposed) return;
+      generation += 1;
+      pending = { ...next, generation };
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(fire, highlightDelayMs(next.text));
+    },
+    dispose() {
+      disposed = true;
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      pending = null;
+    },
+  };
+}
+
 export async function highlightCode(
   code: string,
   lang: HighlightLang,
