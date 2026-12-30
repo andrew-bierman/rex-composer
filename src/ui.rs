@@ -142,12 +142,18 @@ fn footer_line(app: &App, width: u16) -> Line<'static> {
         return Line::styled(truncate_right(&one_line(&format!(" {e}")), w), Style::new().fg(Color::Yellow));
     }
     let hints = match (&app.mode, w) {
-        (Mode::Compose, 88..) => {
+        // With --no-enter, Enter and Ctrl+O trade places.
+        (Mode::Compose, 96..) if !app.enter_sends() => {
+            " Enter paste  S-Enter/A-Enter/C-j newline  C-o send + Enter  C-r history  C-z undo  Esc cancel"
+        }
+        (Mode::Compose, 52..=95) if !app.enter_sends() => " Enter paste  C-o send  C-j nl  C-r hist  Esc cancel",
+        (Mode::Compose, _) if !app.enter_sends() => " Enter paste  C-o send  Esc quit",
+        (Mode::Compose, 96..) => {
             " Enter send  S-Enter/A-Enter/C-j newline  C-o send w/o Enter  C-r history  C-z undo  Esc cancel"
         }
-        (Mode::Compose, 52..=87) => " Enter send  C-j nl  C-r hist  C-z undo  Esc cancel",
+        (Mode::Compose, 52..=95) => " Enter send  C-j nl  C-r hist  C-z undo  Esc cancel",
         (Mode::Compose, _) => " Enter send  C-r hist  Esc quit",
-        (Mode::Search(_), 88..) => " type to filter  Up/Down select  Enter load into editor  Esc back",
+        (Mode::Search(_), 88..) => " type to filter  Up/Down/PgUp/PgDn select  Enter or double-click load  Esc back",
         (Mode::Search(_), 52..=87) => " filter  Up/Dn move  Enter load  Esc back",
         (Mode::Search(_), _) => " Up/Dn  Enter load  Esc back",
         (Mode::Confirm(_), 52..) => " y send  n cancel",
@@ -179,6 +185,27 @@ fn first_line(e: &Entry) -> String {
     }
 }
 
+/// Rows of `list` given to the preview, border included. None unless an entry
+/// has more to show than its row, and the list keeps at least half. It depends
+/// on all results, not the selected one: the list must not change size, and so
+/// move under the pointer, as the selection moves.
+fn preview_height(list: Rect, results: &[Entry]) -> u16 {
+    let more = |e: &Entry| e.text.trim_end().contains('\n') || e.text.width() + 2 > usize::from(list.width);
+    if list.height >= 6 && results.iter().any(more) { list.height / 2 } else { 0 }
+}
+
+fn draw_preview(f: &mut Frame, area: Rect, e: &Entry) {
+    let title = match e.text.lines().count() {
+        1 => " preview ".to_string(),
+        n => format!(" preview: {n} lines "),
+    };
+    let block = Block::default().borders(Borders::TOP).border_style(DIM).title(title);
+    let inner = block.inner(area);
+    // Each line takes a row or more, so later ones could not show anyway.
+    let lines: Vec<Line> = e.text.lines().take(usize::from(inner.height)).map(|l| Line::from(one_line(l))).collect();
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), area);
+}
+
 fn draw_search(f: &mut Frame, area: Rect, s: &Search, app: &App) {
     let skipped = match app.ledger_skipped() {
         0 => String::new(),
@@ -192,6 +219,9 @@ fn draw_search(f: &mut Frame, area: Rect, s: &Search, app: &App) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
+    // Until a list is drawn below, there is nothing to click.
+    let offset = app.results_view.get().1;
+    app.results_view.set((Rect::default(), offset));
     let query_line = Line::from(vec![Span::styled("> ", DIM), Span::raw(s.query.clone())]);
     if inner.height == 1 {
         f.render_widget(Paragraph::new(query_line), inner);
@@ -199,6 +229,11 @@ fn draw_search(f: &mut Frame, area: Rect, s: &Search, app: &App) {
     }
     let [q, list] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
     f.render_widget(Paragraph::new(query_line), q);
+    let [list, preview] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(preview_height(list, &s.results))]).areas(list);
+    if let Some(e) = s.results.get(s.selected).filter(|_| preview.height > 0) {
+        draw_preview(f, preview, e);
+    }
     let avail = inner.width.saturating_sub(2) as usize;
     let items: Vec<ListItem> = s
         .results
@@ -215,12 +250,15 @@ fn draw_search(f: &mut Frame, area: Rect, s: &Search, app: &App) {
             ]))
         })
         .collect();
-    let mut state = ListState::default().with_selected((!items.is_empty()).then_some(s.selected));
+    let mut state = ListState::default()
+        .with_offset(app.results_view.get().1)
+        .with_selected((!items.is_empty()).then_some(s.selected));
     f.render_stateful_widget(
         List::new(items).highlight_style(Style::new().add_modifier(Modifier::REVERSED)),
         list,
         &mut state,
     );
+    app.results_view.set((list, state.offset()));
 }
 
 fn draw_confirm(f: &mut Frame, area: Rect, lines: usize, reason: &str, enter: bool) {
@@ -389,6 +427,98 @@ mod tests {
         });
         let out = render(&app, 34, 6);
         assert!(out.contains("…"), "{out}");
+    }
+
+    fn searching(texts: &[&str], selected: usize) -> App {
+        let mut app = test_app("/home/u/x");
+        let results = texts
+            .iter()
+            .map(|t| Entry { ts: None, source: Source::Composer, cwd: None, text: t.to_string() })
+            .collect();
+        app.mode = Mode::Search(Search { query: String::new(), selected, results });
+        app
+    }
+
+    #[test]
+    fn no_enter_changes_what_the_hints_say() {
+        let mut app = test_app("/home/u/x");
+        let sends = render(&app, 100, 8);
+        assert!(sends.contains("Enter sends, Shift+Enter"), "{sends}");
+        assert!(sends.contains("Enter send ") && sends.contains("C-o send w/o Enter"), "{sends}");
+
+        for w in [96, 95, 88, 52, 34] {
+            let out = render(&app, w, 8);
+            let footer = out.lines().last().unwrap();
+            assert!(footer.contains("Esc") && !footer.contains('…'), "{w}: {footer}");
+        }
+
+        let own = "/nonexistent/h.jsonl".into();
+        let cfg = Config {
+            after: After::Close,
+            confirm: ConfirmMode::Auto,
+            enter: false,
+            enter_delay: Duration::ZERO,
+            agents: vec![],
+            paths: Paths { own, ledger_dir: "/nonexistent".into(), shell_files: vec![] },
+            record_history: true,
+        };
+        app = App::new(cfg, TargetInfo::unknown());
+        let pastes = render(&app, 100, 8);
+        assert!(pastes.contains("Enter pastes, Shift+Enter"), "{pastes}");
+        for w in [100, 96, 95, 88, 87, 52, 40, 34] {
+            let out = render(&app, w, 8);
+            let footer = out.lines().last().unwrap();
+            assert!(footer.contains("Enter paste ") && footer.contains("C-o send"), "{w}: {footer}");
+            assert!(footer.contains("Esc") && !footer.contains('…'), "{w}: {footer}");
+        }
+    }
+
+    #[test]
+    fn a_multi_line_entry_is_previewed_when_there_is_room() {
+        let texts = ["Refactor the parser\n\tso errors carry spans\nand keep the API", "ls"];
+        let app = searching(&texts, 0);
+        let out = render(&app, 60, 16);
+        assert!(out.contains("(+2 lines)"), "{out}");
+        assert!(out.contains("preview: 3 lines"), "{out}");
+        assert!(out.contains(" so errors carry spans") && out.contains("and keep the API"), "{out}");
+        let (list, _) = app.results_view.get();
+
+        for w in [88, 87, 52, 40] {
+            let out = render(&app, w, 16);
+            let footer = out.lines().last().unwrap();
+            assert!(footer.contains("Esc back") && !footer.contains('…'), "{w}: {footer}");
+        }
+
+        // The list stays put when the selection moves to a one-line entry.
+        let app = searching(&texts, 1);
+        render(&app, 60, 16);
+        assert_eq!(app.results_view.get().0, list);
+
+        // No room, or nothing more to show
+        assert!(!render(&searching(&texts, 0), 60, 9).contains("preview"));
+        assert!(!render(&searching(&["ls", "pwd"], 0), 60, 16).contains("preview"));
+        // One line that does not fit its row wraps in the preview.
+        let long = format!("echo {} the-end", "word ".repeat(12));
+        let out = render(&searching(&[&long], 0), 40, 16);
+        assert!(out.contains(" preview ") && out.contains("the-end"), "{out}");
+    }
+
+    #[test]
+    fn the_list_scrolls_only_when_the_selection_leaves_it() {
+        let texts: Vec<String> = (0..20).map(|i| format!("cmd {i}")).collect();
+        let mut app = searching(&texts.iter().map(String::as_str).collect::<Vec<_>>(), 10);
+        // Header, border and query line above; border and footer below.
+        render(&app, 60, 10);
+        assert_eq!(app.results_view.get(), (Rect::new(1, 3, 58, 5), 6));
+        // Clicking the top row keeps it there, so a double click hits it twice.
+        if let Mode::Search(s) = &mut app.mode {
+            s.selected = 6;
+        }
+        render(&app, 60, 10);
+        assert_eq!(app.results_view.get().1, 6);
+        // Too small for a list: nothing to click
+        render(&app, 60, 3);
+        assert_eq!(app.results_view.get().0, Rect::default());
     }
 
     #[test]
