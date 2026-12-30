@@ -27,9 +27,9 @@ describe("rex sanitization, normalization, and confirmation policy", () => {
   });
 
   test("planSend enforces confirmation policy", () => {
-    const shell = { kind: "shell" as const, name: "zsh", cwd: "/tmp", home: "/home/u" };
-    const agent = { kind: "agent" as const, agentName: "claude", name: "claude", cwd: null, home: null };
-    const other = { kind: "other" as const, name: "vim", cwd: null, home: null };
+    const shell = { kind: "shell" as const, name: "zsh", cwd: "/tmp", home: "/home/u", subshell: false };
+    const agent = { kind: "agent" as const, agentName: "claude", name: "claude", cwd: null, home: null, subshell: false };
+    const other = { kind: "other" as const, name: "vim", cwd: null, home: null, subshell: false };
 
     // Single-line to shell/agent is silent in auto
     expect(planSend("ls -la", shell, { bracketedPaste: false }, "auto", true)?.confirm).toBeNull();
@@ -84,6 +84,67 @@ describe("rex sanitization, normalization, and confirmation policy", () => {
       classifyTarget({ foreground: { name: "bash", argv0: "claude", script: "/x/claude" } }).kind,
     ).toBe("other");
     expect(classifyTarget({ child: { name: "bash", cwd: "/a" }, foreground: { name: "bash" } }).cwd).toBe("/a");
+  });
+
+  // The cases of src/target.rs and src/send.rs: both renderers must ask alike.
+  test("a shell started by the pane's shell is marked and asks when bracketed paste is off", () => {
+    const cases: Array<[Parameters<typeof classifyTarget>[0], boolean]> = [
+      [{ child: { pid: 7, name: "bash" }, foreground: { pid: 7, name: "bash" } }, false],
+      [{ child: { pid: 7, name: "bash" }, foreground: { pid: 9, name: "bash", argv0: "sh" } }, true],
+      [{ child: { pid: 7, name: "login" }, foreground: { pid: 9, name: "zsh", argv0: "-zsh" } }, false],
+      [{ child: { name: "bash" }, foreground: { name: "bash" } }, false],
+      [{ foreground: { pid: "9", name: "bash" } }, false],
+    ];
+    for (const [reply, subshell] of cases) {
+      expect(classifyTarget(reply)).toMatchObject({ kind: "shell", subshell });
+    }
+    expect(classifyTarget({ child: { pid: 7, name: "bash" }, foreground: { pid: 9, name: "sleep" } })).toMatchObject({
+      kind: "other",
+      subshell: false,
+    });
+
+    const script = classifyTarget(cases[1][0]);
+    const ask = (bracketedPaste: boolean, mode: "auto" | "never") =>
+      planSend("y", script, { bracketedPaste }, mode, true)?.confirm;
+    expect(ask(false, "auto")).toContain("a script may be waiting");
+    expect(ask(true, "auto")).toBeNull();
+    expect(ask(false, "never")).toBeNull();
+  });
+
+  test("a tab is only safe inside a bracketed paste", () => {
+    const shell = classifyTarget({ foreground: { name: "zsh" } });
+    expect(planSend("echo on\tly", shell, { bracketedPaste: false }, "auto", true)?.confirm).toContain("tab");
+    expect(planSend("echo on\tly", shell, { bracketedPaste: true }, "auto", true)?.confirm).toBeNull();
+  });
+
+  test("normalize keeps an escaped trailing space", () => {
+    expect(normalize("ls dir\\ ")).toBe("ls dir\\ ");
+    expect(normalize("ls dir\\  \n")).toBe("ls dir\\ ");
+    expect(normalize("ls dir\\\\ ")).toBe("ls dir\\\\");
+    expect(normalize("ls dir\\\n")).toBe("ls dir\\");
+  });
+
+  test("a composer whose name Linux cut to 15 bytes is still a composer", () => {
+    expect(isComposerProcess({ foreground: { name: "rex-composer-pi" } })).toBe(true);
+    expect(isComposerProcess({ foreground: { name: "rex-composer-helper" } })).toBe(false);
+  });
+
+  test("resolveRexBin skips a file that cannot be executed", () => {
+    const base = path.join(os.homedir(), ".cache", "rex-pixel", "tmp");
+    fs.mkdirSync(base, { recursive: true });
+    const dir = fs.mkdtempSync(path.join(base, "rex-xok-"));
+    try {
+      const [first, second] = ["a", "b"].map((d) => path.join(dir, d));
+      fs.mkdirSync(first);
+      fs.mkdirSync(second);
+      fs.writeFileSync(path.join(first, "rex"), "", { mode: 0o644 });
+      fs.writeFileSync(path.join(second, "rex"), "#!/bin/sh\n", { mode: 0o755 });
+      expect(resolveRexBin("rex", { rexBinDir: first, pathEnv: `${first}:${second}`, home: dir })).toBe(
+        path.join(second, "rex"),
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("a rex that exits without reading stdin rejects instead of crashing", async () => {

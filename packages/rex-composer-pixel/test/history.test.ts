@@ -47,8 +47,8 @@ describe("composer history", () => {
       expect(JSON.parse(lines[2])).toMatchObject({ v: 1, text: "newer", cwd: "/w" });
       expect(JSON.parse(lines[3])).toMatchObject({ text: "newest", cwd: null });
       expect(lines[4]).toBe("");
-      expect(readHistory(file).map((e) => e.text).slice(0, 2)).toEqual(["newest", "newer"]);
-      expect(readHistory(file).map((e) => e.text)).toContain("older");
+      // The torn record is skipped, not offered as something the user sent
+      expect(readHistory(file).map((e) => e.text)).toEqual(["newest", "newer", "older"]);
       // A file from before is tightened
       expect(fs.statSync(file).mode & 0o777).toBe(0o600);
     } finally {
@@ -81,6 +81,50 @@ describe("composer history", () => {
       const limited = readHistory(file);
       expect(limited.length).toBe(200);
       expect(limited[0].text).toBe("cmd 449");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("readHistory skips newer schema versions, blank text, and lines that are not records", () => {
+    const base = path.join(os.homedir(), ".cache", "rex-pixel", "tmp");
+    fs.mkdirSync(base, { recursive: true });
+    const dir = fs.mkdtempSync(path.join(base, "hist-schema-"));
+    try {
+      const file = path.join(dir, "history.jsonl");
+      fs.writeFileSync(
+        file,
+        [
+          '{"v":1,"ts":1,"text":"kept"}',
+          '{"v":2,"ts":2,"text":"from the future"}',
+          '{"v":1,"ts":3,"text":"  \\n"}',
+          '{"v":1,"ts":1e999,"text":"no usable time"}',
+          "null",
+          "5",
+          "t\":\"half a record\"}",
+          "\0\0\0",
+        ].join("\n"),
+      );
+      expect(readHistory(file)).toEqual([
+        { text: "no usable time", ts: undefined, cwd: null, source: "composer" },
+        { text: "kept", ts: 1, cwd: null, source: "composer" },
+      ]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a history path that is a FIFO neither blocks nor has its mode changed", () => {
+    const base = path.join(os.homedir(), ".cache", "rex-pixel", "tmp");
+    fs.mkdirSync(base, { recursive: true });
+    const dir = fs.mkdtempSync(path.join(base, "hist-fifo-"));
+    try {
+      const fifo = path.join(dir, "pipe");
+      expect(Bun.spawnSync(["mkfifo", "-m", "644", fifo]).exitCode).toBe(0);
+      expect(readHistory(fifo)).toEqual([]);
+      // Opened for reading and writing, so this does not wait for a reader.
+      appendHistory(fifo, "x", null);
+      expect(fs.statSync(fifo).mode & 0o777).toBe(0o644);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

@@ -13,9 +13,12 @@ import {
   EnterError,
   executeSend,
   planSend,
+  samePlan,
+  sameTarget,
   type ConfirmMode,
   type Modes,
   type RexTransport,
+  type SendPlan,
   type TargetInfo,
 } from "./rex";
 
@@ -125,7 +128,7 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
   const historyFile = options.historyFile ?? defaultHistoryFile();
   const keepaliveMs = options.keepaliveMs ?? 15_000;
 
-  let targetInfo: TargetInfo = { kind: "unknown", name: "?", cwd: null, home: null };
+  let targetInfo: TargetInfo = { kind: "unknown", name: "?", cwd: null, home: null, subshell: false };
   let modes: Modes = { bracketedPaste: false };
 
   try {
@@ -144,8 +147,10 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
   let lastError: string | null = null;
   let sending = false;
   // Text that reached the target without its Enter. Sending it again presses
-  // Enter only.
-  let awaitingEnter: string | null = null;
+  // Enter only, and only into the target that got the text.
+  let awaitingEnter: { text: string; target: TargetInfo } | null = null;
+  // The last question put to the user. `force` answers this one and no other.
+  let asked: { plan: SendPlan; target: TargetInfo } | null = null;
   // Set once the window was told to close. Nothing may reach the target after
   // a cancel, or after a send that closes the composer.
   let closing = false;
@@ -303,6 +308,9 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
         if (body.enter !== undefined && typeof body.enter !== "boolean") {
           return jsonResponse(400, { ok: false, error: "enter must be a boolean" });
         }
+        if (body.force !== undefined && typeof body.force !== "boolean") {
+          return jsonResponse(400, { ok: false, error: "force must be a boolean" });
+        }
         if (closing) {
           return jsonResponse(409, { ok: false, error: "Composer is closing" });
         }
@@ -329,11 +337,44 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
           return jsonResponse(400, { ok: false, error: "Text is empty" });
         }
 
-        if (plan.confirm && !force) {
+        // The failed Enter may have landed after all, or the program that got
+        // the text may be gone: never press it into something else.
+        if (
+          !sending &&
+          plan.enter &&
+          awaitingEnter?.text === plan.text &&
+          !sameTarget(awaitingEnter.target, targetInfo)
+        ) {
+          const before = awaitingEnter.target.name;
+          awaitingEnter = null;
+          asked = null;
+          return jsonResponse(409, {
+            ok: false,
+            error:
+              `The target changed from \`${before}\` to \`${targetInfo.name}\` after the paste, so Enter was not pressed. ` +
+              "Sending again pastes the text into the new target",
+          });
+        }
+
+        // An answer covers the target and the risk the question named. If
+        // either changed while it was open, ask again and name the change.
+        const movedFrom =
+          force && confirmMode !== "never" && asked && !sameTarget(asked.target, targetInfo)
+            ? asked.target.name
+            : null;
+        const answered = force && asked !== null && movedFrom === null && samePlan(asked.plan, plan);
+        if (movedFrom !== null || (plan.confirm && !answered)) {
+          asked = { plan, target: targetInfo };
+          const reasons = [
+            movedFrom !== null
+              ? `the target changed from \`${movedFrom}\` to \`${targetInfo.name}\` before you confirmed`
+              : null,
+            plan.confirm,
+          ];
           return jsonResponse(200, {
             ok: false,
             needsConfirm: true,
-            confirmReason: plan.confirm,
+            confirmReason: reasons.filter(Boolean).join("; "),
             strippedCount: plan.stripped,
             sanitizedText: plan.text,
           });
@@ -369,7 +410,7 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
 
         try {
           await options.transport.focusOrigin().catch(() => {});
-          if (plan.enter && awaitingEnter === plan.text) {
+          if (plan.enter && awaitingEnter?.text === plan.text) {
             await options.transport.pressEnter().catch((err: unknown) => {
               throw new EnterError(err instanceof Error ? err.message : String(err));
             });
@@ -379,7 +420,7 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
               await executeSend(options.transport, plan, enterDelayMs);
             } catch (err) {
               if (err instanceof EnterError) {
-                awaitingEnter = plan.text;
+                awaitingEnter = { text: plan.text, target: sentTo };
                 record();
               }
               throw err;
@@ -387,6 +428,7 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
             record();
           }
           awaitingEnter = null;
+          asked = null;
           status = after === "close" ? "submitted" : "ready";
           broadcast("state", getSnapshot());
 

@@ -131,6 +131,17 @@ describe("compiled dist/rex-composer-pixel binary & CLI", () => {
     });
   });
 
+  test("parseCliArgs refuses IDs that are not Rex IDs, as the TUI does", () => {
+    const parse = (target: string, session: string) => () =>
+      parseCliArgs(["open", "--target", target, "--session", session]);
+    expect(parse("session:s", "session:s")).toThrow('--target must start with "block:"');
+    expect(parse("block:t", "block:t")).toThrow('--session must start with "session:"');
+    for (const bad of ["block:", "block:a b", "block:a\nb", "block:a\u007f"]) {
+      expect(parse(bad, "session:s")).toThrow("--target has an invalid identifier");
+    }
+    expect(parse("block:0c3-x_1", "session:s")).not.toThrow();
+  });
+
   test("findPixelPackageDir respects PIXEL_PACKAGE_DIR and prefers <xdg>/rex-pixel", () => {
     const prevPkgDir = process.env.PIXEL_PACKAGE_DIR;
     const prevXdg = process.env.XDG_DATA_HOME;

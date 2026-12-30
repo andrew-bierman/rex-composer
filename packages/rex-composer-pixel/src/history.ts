@@ -40,9 +40,11 @@ export function defaultHistoryFile(
 }
 
 export function readHistory(filePath: string, limit = 200): HistoryEntry[] {
-  if (!filePath || !fs.existsSync(filePath)) return [];
+  if (!filePath) return [];
   let raw: string;
   try {
+    // Reading a FIFO waits for a writer that may never come.
+    if (!fs.statSync(filePath).isFile()) return [];
     raw = fs.readFileSync(filePath, "utf8");
   } catch {
     return [];
@@ -52,23 +54,23 @@ export function readHistory(filePath: string, limit = 200): HistoryEntry[] {
   for (const line of raw.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    if (trimmed.startsWith("{")) {
-      try {
-        const rec = JSON.parse(trimmed) as SavedHistoryRecord;
-        if (typeof rec.text === "string" && rec.text.length > 0) {
-          parsed.push({
-            text: rec.text,
-            ts: typeof rec.ts === "number" ? rec.ts : undefined,
-            cwd: typeof rec.cwd === "string" ? rec.cwd : null,
-            source: "composer",
-          });
-        }
-        continue;
-      } catch {
-        // Fall through to plain-line fallback
-      }
+    let rec: SavedHistoryRecord | null;
+    try {
+      rec = JSON.parse(trimmed) as SavedHistoryRecord | null;
+    } catch {
+      // A torn record is not something the user sent.
+      continue;
     }
-    parsed.push({ text: trimmed, source: "composer" });
+    if (rec === null || typeof rec !== "object") continue;
+    // Written by a newer version, whose fields may mean something else
+    if (typeof rec.v === "number" && rec.v > 1) continue;
+    if (typeof rec.text !== "string" || rec.text.trim() === "") continue;
+    parsed.push({
+      text: rec.text,
+      ts: Number.isFinite(rec.ts) ? rec.ts : undefined,
+      cwd: typeof rec.cwd === "string" ? rec.cwd : null,
+      source: "composer",
+    });
   }
 
   // Newest first, deduplicated by text
@@ -130,10 +132,13 @@ export function appendHistory(
   // Read access shows whether the last line was torn.
   const fd = fs.openSync(filePath, "a+", 0o600);
   try {
+    // A history file pointed at /dev/null must not change the mode of the
+    // device, and only a regular file has a last line to look at.
+    const regular = fs.fstatSync(fd).isFile();
     // After a torn last line, start on a fresh line, or both records would be
     // unreadable. One write, so composers sending at once do not interleave.
-    fs.writeSync(fd, `${endsMidLine(fd) ? "\n" : ""}${rec}\n`, undefined, "utf8");
-    if (process.platform !== "win32") {
+    fs.writeSync(fd, `${regular && endsMidLine(fd) ? "\n" : ""}${rec}\n`, undefined, "utf8");
+    if (regular && process.platform !== "win32") {
       try {
         fs.fchmodSync(fd, 0o600);
       } catch {
