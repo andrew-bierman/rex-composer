@@ -1,6 +1,8 @@
 //! Composer state and key handling. No terminal I/O here: everything goes
 //! through the `Rex` trait so the behaviour is unit-testable.
 
+mod grapheme;
+
 use crate::clipboard::{Clipboard, NullClipboard};
 use crate::history::{self, Entry, History, Paths};
 use crate::rex::Rex;
@@ -15,6 +17,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthChar;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum After {
@@ -116,6 +119,11 @@ pub fn new_editor(enter: bool) -> TextArea<'static> {
         "Type a command or prompt. Enter {does}, Shift+Enter adds a line, Ctrl+R searches history."
     ));
     ed
+}
+
+/// Whether the library's cursor jump, which takes a `u16`, reaches this line or column.
+fn jumpable(n: usize) -> bool {
+    n <= usize::from(u16::MAX)
 }
 
 /// The letter of a plain `Ctrl+letter`, whatever its case: with Caps Lock on, a
@@ -293,12 +301,93 @@ impl App {
             // The editor library moves by word on Ctrl+arrow only.
             KeyCode::Left | KeyCode::Right if alt && !ctrl => {
                 let m = (key.modifiers - KeyModifiers::ALT) | KeyModifiers::CONTROL;
-                self.editor.input(KeyEvent::new(key.code, m));
+                self.edit_key(KeyEvent::new(key.code, m));
+            }
+            _ => self.edit_key(key),
+        }
+    }
+
+    // ---- whole characters --------------------------------------------------
+
+    /// A key for the editor library, which steps and deletes by code point. Do
+    /// that by whole character instead, so a joined emoji or a combining accent
+    /// is never split.
+    fn edit_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let (row, col) = self.cursor();
+        let line = &self.editor.lines()[row];
+        let end = line.chars().count();
+        let back = (jumpable(row) && col > 0).then(|| grapheme::floor(line, col - 1));
+        let forward = (jumpable(row) && col < end).then(|| grapheme::ceil(line, col + 1));
+        match (key.code, ctrl, alt) {
+            (KeyCode::Left, false, false) | (KeyCode::Char('b'), true, false) if back.is_some_and(jumpable) => {
+                self.step_to(row, back.unwrap_or(col), shift);
+            }
+            (KeyCode::Right, false, false) | (KeyCode::Char('f'), true, false) if forward.is_some_and(jumpable) => {
+                self.step_to(row, forward.unwrap_or(col), shift);
+            }
+            (KeyCode::Backspace, false, false) | (KeyCode::Char('h'), true, false) if back.is_some_and(jumpable) => {
+                self.delete_to(row, back.unwrap_or(col));
+            }
+            (KeyCode::Delete, false, false) | (KeyCode::Char('d'), true, false) if forward.is_some_and(jumpable) => {
+                self.delete_to(row, forward.unwrap_or(col));
             }
             _ => {
-                self.editor.input(key);
+                if !self.editor.input(key) {
+                    self.snap_cursor((row, col));
+                }
             }
         }
+    }
+
+    fn cursor(&self) -> (usize, usize) {
+        let c = self.editor.cursor();
+        (c.0, c.1)
+    }
+
+    fn step_to(&mut self, row: usize, col: usize, extend: bool) {
+        if !extend {
+            self.editor.cancel_selection();
+        } else if !self.editor.is_selecting() {
+            self.editor.start_selection();
+        }
+        self.jump((row as u16, col as u16));
+    }
+
+    /// Delete the selection, or the text between the cursor and `col`, as one undo step.
+    fn delete_to(&mut self, row: usize, col: usize) {
+        if !self.has_selection() {
+            self.editor.start_selection();
+            self.jump((row as u16, col as u16));
+        }
+        self.editor.delete_char();
+    }
+
+    /// After a move from `from` (up, down, by word, by page): if the cursor landed
+    /// inside a character, put it at the edge the move was heading for.
+    fn snap_cursor(&mut self, from: (usize, usize)) {
+        let (row, col) = self.cursor();
+        if (row, col) == from {
+            return;
+        }
+        let line = &self.editor.lines()[row];
+        // Coming from another line, the library stops before the accent of a last
+        // letter, though that is drawn as the position after the letter.
+        let after = grapheme::ceil(line, col);
+        let drawn_after = || line.chars().skip(col).take(after - col).all(|c| c.width().unwrap_or(0) == 0);
+        let forward = if row == from.0 { col > from.1 } else { drawn_after() };
+        let edge = if forward { after } else { grapheme::floor(line, col) };
+        if edge != col && jumpable(edge) && jumpable(row) {
+            self.jump((row as u16, edge as u16));
+        }
+    }
+
+    fn wheel(&mut self, rows: i16) {
+        let from = self.cursor();
+        self.editor.scroll((rows, 0));
+        self.snap_cursor(from);
     }
 
     // ---- selection and clipboard ------------------------------------------
@@ -365,8 +454,17 @@ impl App {
         let x = col.clamp(a.x, a.right().saturating_sub(1).max(a.x));
         let y = row.clamp(a.y, a.bottom().saturating_sub(1).max(a.y));
         let (top, left) = self.editor.scroll_offset();
-        let d = self.editor.screen_to_data(usize::from(y - a.y + top), usize::from(x - a.x + left));
-        (d.0 as u16, d.1 as u16)
+        // Long lines scroll sideways and never wrap, so a screen row is a line.
+        let lines = self.editor.lines();
+        let row = (usize::from(y - a.y) + usize::from(top)).min(lines.len() - 1);
+        let cursor = self.cursor();
+        let col = grapheme::col_at_cell(
+            &lines[row],
+            usize::from(x - a.x) + usize::from(left),
+            (cursor.0 == row).then_some(cursor.1),
+            self.editor.tab_length().into(),
+        );
+        (row as u16, col as u16)
     }
 
     fn jump(&mut self, (row, col): (u16, u16)) {
@@ -423,8 +521,8 @@ impl App {
                 let pos = self.data_at(m.column, m.row);
                 let run = self.click_run(m);
                 self.dragging = false;
-                let line: Vec<char> = self.editor.lines()[usize::from(pos.0)].chars().collect();
-                let len = line.len() as u16;
+                let line = &self.editor.lines()[usize::from(pos.0)];
+                let len = line.chars().count() as u16;
                 match run {
                     1 if m.modifiers.contains(KeyModifiers::SHIFT) => {
                         if !self.editor.is_selecting() {
@@ -440,11 +538,16 @@ impl App {
                         self.dragging = true;
                     }
                     2 if len > 0 => {
-                        let i = usize::from(pos.1).min(line.len() - 1);
-                        let class = |c: char| (c.is_alphanumeric() || c == '_', c.is_whitespace());
-                        let k = class(line[i]);
-                        let start = line[..i].iter().rposition(|&c| class(c) != k).map_or(0, |p| p + 1);
-                        let end = line[i..].iter().position(|&c| class(c) != k).map_or(line.len(), |p| i + p);
+                        // A character counts as what it starts with, so an accent stays in its word.
+                        let class = |g: &str| {
+                            let c = g.chars().next().unwrap_or(' ');
+                            (c.is_alphanumeric() || c == '_', c.is_whitespace())
+                        };
+                        let chars: Vec<_> = grapheme::clusters(line).map(|(s, e, g)| (s, e, class(g))).collect();
+                        let hit = chars.iter().position(|&(_, e, _)| usize::from(pos.1) < e).unwrap_or(chars.len() - 1);
+                        let same = |c: &&(usize, usize, (bool, bool))| c.2 == chars[hit].2;
+                        let start = chars[..=hit].iter().rev().take_while(same).last().map_or(0, |c| c.0);
+                        let end = chars[hit..].iter().take_while(same).last().map_or(0, |c| c.1);
                         self.select_span(pos.0, start as u16, end as u16);
                     }
                     2 => {}
@@ -461,8 +564,8 @@ impl App {
                     self.editor.cancel_selection();
                 }
             }
-            MouseEventKind::ScrollUp if inside => self.editor.scroll((-WHEEL_ROWS, 0)),
-            MouseEventKind::ScrollDown if inside => self.editor.scroll((WHEEL_ROWS, 0)),
+            MouseEventKind::ScrollUp if inside => self.wheel(-WHEEL_ROWS),
+            MouseEventKind::ScrollDown if inside => self.wheel(WHEEL_ROWS),
             _ => {}
         }
     }
@@ -1934,6 +2037,150 @@ mod tests {
         assert!(!a.editor.is_selecting(), "a plain click leaves no selection");
         click(&mut a, at(1, 3));
         assert_eq!(a.editor.cursor(), (1, 3));
+    }
+
+    const FAMILY: &str = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+    /// a, e + combining acute, family, flag, skin tone, b
+    fn joined() -> String {
+        format!("ae\u{301}{FAMILY}🇫🇷👍🏽b")
+    }
+
+    #[test]
+    fn arrows_step_over_whole_characters() {
+        let (mut a, _d) = app(After::Stay);
+        let rex = Mock::new(BASH, true);
+        a.on_paste(&joined());
+        let edges = [0, 1, 3, 10, 12, 14, 15];
+        for &col in edges.iter().rev().skip(1) {
+            a.on_key(key(KeyCode::Left, NONE), &rex);
+            assert_eq!(a.editor.cursor(), (0, col));
+        }
+        for &col in &edges[1..] {
+            a.on_key(key(KeyCode::Right, NONE), &rex);
+            assert_eq!(a.editor.cursor(), (0, col));
+        }
+        a.on_key(key(KeyCode::Home, NONE), &rex);
+        for _ in 0..3 {
+            a.on_key(key(KeyCode::Right, KeyModifiers::SHIFT), &rex);
+        }
+        assert_eq!(selected(&mut a), format!("ae\u{301}{FAMILY}"));
+        a.on_key(key(KeyCode::Left, KeyModifiers::SHIFT), &rex);
+        assert_eq!(selected(&mut a), "ae\u{301}");
+    }
+
+    #[test]
+    fn right_leaves_a_line_that_ends_in_an_accent() {
+        let (mut a, _d) = app(After::Stay);
+        let rex = Mock::new(BASH, true);
+        a.on_paste("e\u{301}\nx");
+        a.on_key(key(KeyCode::Up, NONE), &rex);
+        a.on_key(key(KeyCode::Home, NONE), &rex);
+        a.on_key(key(KeyCode::Right, NONE), &rex);
+        assert_eq!(a.editor.cursor(), (0, 2));
+        a.on_key(key(KeyCode::Right, NONE), &rex);
+        assert_eq!(a.editor.cursor(), (1, 0));
+        a.on_key(key(KeyCode::Left, NONE), &rex);
+        assert_eq!(a.editor.cursor(), (0, 2));
+        a.on_key(key(KeyCode::Down, NONE), &rex);
+        assert_eq!(a.editor.cursor(), (1, 1));
+        a.on_key(key(KeyCode::Up, NONE), &rex);
+        assert_eq!(a.editor.cursor(), (0, 2));
+    }
+
+    #[test]
+    fn backspace_and_delete_remove_whole_characters_in_one_undo_step() {
+        let (mut a, _d) = app(After::Stay);
+        let rex = Mock::new(BASH, true);
+        a.on_paste(&joined());
+        for left in [format!("ae\u{301}{FAMILY}🇫🇷👍🏽"), format!("ae\u{301}{FAMILY}🇫🇷"), format!("ae\u{301}{FAMILY}")]
+        {
+            a.on_key(key(KeyCode::Backspace, NONE), &rex);
+            assert_eq!(a.text(), left);
+        }
+        a.on_key(key(KeyCode::Char('h'), KeyModifiers::CONTROL), &rex);
+        assert_eq!(a.text(), "ae\u{301}");
+        a.on_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL), &rex);
+        assert_eq!(a.text(), format!("ae\u{301}{FAMILY}"));
+        a.on_key(key(KeyCode::Home, NONE), &rex);
+        for left in [format!("e\u{301}{FAMILY}"), FAMILY.to_string(), String::new()] {
+            a.on_key(key(KeyCode::Delete, NONE), &rex);
+            assert_eq!(a.text(), left);
+        }
+        assert_eq!(a.editor.yank_text(), "", "a deleted character is not a copy");
+    }
+
+    #[test]
+    fn delete_and_backspace_still_join_lines_and_remove_a_selection() {
+        let (mut a, _d) = app(After::Stay);
+        let rex = Mock::new(BASH, true);
+        a.on_paste("ab\ncd");
+        a.on_key(key(KeyCode::Home, NONE), &rex);
+        a.on_key(key(KeyCode::Backspace, NONE), &rex);
+        assert_eq!((a.text().as_str(), a.cursor()), ("abcd", (0, 2)));
+        a.on_key(key(KeyCode::Right, KeyModifiers::SHIFT), &rex);
+        a.on_key(key(KeyCode::Backspace, NONE), &rex);
+        assert_eq!((a.text().as_str(), a.cursor()), ("abd", (0, 2)));
+    }
+
+    #[test]
+    fn up_and_word_moves_never_stop_inside_a_character() {
+        let (mut a, _d) = app(After::Stay);
+        let rex = Mock::new(BASH, true);
+        a.on_paste(&format!("{FAMILY}\nabc\ncafe\u{301}s x"));
+        a.on_key(key(KeyCode::Up, NONE), &rex);
+        a.on_key(key(KeyCode::Up, NONE), &rex);
+        assert_eq!(a.editor.cursor(), (0, 0), "column 3 is inside the family");
+        for _ in 0..8 {
+            a.on_key(key(KeyCode::Right, KeyModifiers::CONTROL), &rex);
+            let (row, col) = a.cursor();
+            assert_eq!(grapheme::floor(&a.editor.lines()[row], col), col);
+        }
+    }
+
+    /// Clicks every cell of a line as drawn and compares with the character
+    /// ratatui put in that cell.
+    #[test]
+    fn a_click_lands_on_the_character_drawn_under_it() {
+        let (mut a, _w, _d) = mouse_app(None);
+        a.set_text(&format!("x\ty{FAMILY}日e\u{301}z🇫🇷!\nsecond"));
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 12)).unwrap();
+        t.draw(|f| crate::ui::draw(f, &a)).unwrap();
+        let area = a.editor_area.get();
+        for want in ["x", "y", FAMILY, "日", "e\u{301}", "z", "🇫🇷", "!"] {
+            // Off the line, so it is drawn unbroken.
+            a.editor.move_cursor(CursorMove::Jump(1, 0));
+            t.draw(|f| crate::ui::draw(f, &a)).unwrap();
+            let buf = t.backend().buffer();
+            let x = (area.x..area.right()).find(|&x| buf[(x, area.y)].symbol() == want);
+            let x = x.unwrap_or_else(|| panic!("{want:?} is not on screen"));
+            click(&mut a, (x, area.y));
+            let (row, col) = a.cursor();
+            let hit = grapheme::clusters(&a.editor.lines()[row]).find(|c| c.0 == col).map(|c| c.2.to_string());
+            assert_eq!(hit.as_deref(), Some(want));
+        }
+    }
+
+    #[test]
+    fn a_click_is_right_while_the_cursor_sits_on_a_joined_emoji() {
+        let (mut a, _w, _d) = mouse_app(None);
+        a.set_text(&format!("{FAMILY}z!"));
+        a.editor.move_cursor(CursorMove::Head);
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 12)).unwrap();
+        t.draw(|f| crate::ui::draw(f, &a)).unwrap();
+        let area = a.editor_area.get();
+        let x = (area.x..area.right()).find(|&x| t.backend().buffer()[(x, area.y)].symbol() == "z").unwrap();
+        click(&mut a, (x, area.y));
+        assert_eq!(a.editor.cursor(), (0, 7));
+    }
+
+    #[test]
+    fn double_click_keeps_an_accent_in_its_word() {
+        let (mut a, _w, _d) = mouse_app(None);
+        a.set_text("un cafe\u{301}s noir");
+        for _ in 0..2 {
+            click(&mut a, at(0, 4));
+        }
+        assert_eq!(selected(&mut a), "cafe\u{301}s");
     }
 
     #[test]

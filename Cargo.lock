@@ -1406,6 +1406,7 @@ dependencies = [
  "shlex",
  "signal-hook",
  "tempfile",
+ "unicode-segmentation",
  "unicode-width",
 ]
 
