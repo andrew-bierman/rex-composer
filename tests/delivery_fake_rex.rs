@@ -21,9 +21,9 @@ const TARGET: &str = "block:00000000-0000-7000-8000-00000000000b";
 /// (`<kind>.sh`, sourced, so it can print and `exit`), then gives the default reply.
 const FAKE_REX: &str = r#"#!/bin/sh
 dir=$FAKE_REX_DIR
-n=$(cat "$dir/count" 2>/dev/null || echo 0)
-n=$((n + 1))
-echo "$n" > "$dir/count"
+# Calls can overlap. `mkdir` fails when the number is taken, so each gets its own.
+n=1
+while ! mkdir "$dir/taken-$n" 2>/dev/null; do n=$((n + 1)); done
 call=$dir/call-$n
 for a in "$@"; do printf '%s\n' "$a"; done > "$call.argv"
 kind=$1
@@ -136,10 +136,11 @@ impl Fixture {
         }
     }
 
+    /// Every call in order. `process` and `modes` overlap before a send and may
+    /// arrive either way round, so each such pair is listed with `process` first.
     fn calls(&self) -> Vec<Call> {
-        let count: usize =
-            fs::read_to_string(self.path("rex/count")).map(|c| c.trim().parse().unwrap()).unwrap_or_default();
-        (1..=count)
+        let mut calls: Vec<Call> = (1..)
+            .take_while(|n| self.path(&format!("rex/taken-{n}")).exists())
             .map(|n| {
                 let read = |ext: &str| fs::read(self.path(&format!("rex/call-{n}.{ext}"))).unwrap_or_default();
                 Call {
@@ -148,7 +149,21 @@ impl Fixture {
                     stdin: read("stdin"),
                 }
             })
-            .collect()
+            .collect();
+        // From the end: the start-up probe is a lone `process` before the pairs.
+        let mut end = calls.len();
+        while end >= 2 {
+            match (calls[end - 2].kind.as_str(), calls[end - 1].kind.as_str()) {
+                ("modes", "process") => calls.swap(end - 2, end - 1),
+                ("process", "modes") => {}
+                _ => {
+                    end -= 1;
+                    continue;
+                }
+            }
+            end -= 2;
+        }
+        calls
     }
 
     fn kinds(&self) -> Vec<String> {
@@ -399,6 +414,30 @@ fn a_script_path_ending_in_node_modules_does_not_crash_the_probe() {
     assert!(!out.stderr.contains("panicked"), "{}", out.stderr);
     assert_eq!(out.code, Some(0), "{}", out.stderr);
     assert_eq!(fx.pasted(), ["1 + 1"]);
+}
+
+#[test]
+fn the_probes_before_a_send_overlap_and_the_writes_do_not() {
+    let fx = Fixture::new();
+    // Each probe waits until the other has started. In sequence the first one
+    // would give up and fail, and nothing would be sent. The lone start-up
+    // `process` leaves a file behind and is let through.
+    let meet = |me: &str, other: &str| {
+        format!(
+            "touch \"$dir/{me}.here\"; i=0; \
+             while [ ! -e \"$dir/{other}.here\" ]; do i=$((i + 1)); [ $i -gt 80 ] && exit 9; sleep 0.1; done"
+        )
+    };
+    let process = meet("process", "modes");
+    fx.hook("process", &format!("if [ -e \"$dir/started\" ]; then {process}; else touch \"$dir/started\"; fi"));
+    fx.hook("modes", &meet("modes", "process"));
+    // Each write fails if another one is still running.
+    for kind in ["paste", "send-key", "focus"] {
+        fx.hook(kind, "mkdir \"$dir/writing\" || exit 9; sleep 0.1; rmdir \"$dir/writing\"");
+    }
+    let out = fx.run(b"echo hi\n", &[]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(fx.kinds(), ["process", "process", "modes", "paste", "send-key", "focus"]);
 }
 
 #[test]

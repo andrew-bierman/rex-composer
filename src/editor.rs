@@ -343,8 +343,7 @@ where
     if send::normalize(raw).is_none() {
         return Ok(ExternalOutcome::Empty);
     }
-    let reply = rex.process().context("probing target process")?;
-    let modes = rex.modes().context("probing target terminal modes")?;
+    let (reply, modes) = rex.probe().context("probing the target")?;
     let target_info = target::classify(&reply, &cfg.agents);
     let Some(plan) = send::plan(raw, &target_info, &modes, cfg.confirm, cfg.enter) else {
         return Ok(ExternalOutcome::Empty);
@@ -354,8 +353,7 @@ where
             return Ok(ExternalOutcome::Cancelled);
         }
         // The answer only covers the target and risk it named.
-        let reply = rex.process().context("probing target process")?;
-        let modes = rex.modes().context("probing target terminal modes")?;
+        let (reply, modes) = rex.probe().context("probing the target")?;
         let now = target::classify(&reply, &cfg.agents);
         let same_plan = send::plan(raw, &now, &modes, cfg.confirm, cfg.enter).as_ref() == Some(&plan);
         anyhow::ensure!(send::same_target(&target_info, &now) && same_plan, "the target changed before you confirmed");

@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, bail};
 use std::io::{Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 pub struct Output {
@@ -21,6 +21,8 @@ pub struct Output {
 /// idle wakeups while waiting on slower or hung helpers.
 const INITIAL_TICK: Duration = Duration::from_micros(500);
 const MAX_TICK: Duration = Duration::from_millis(12);
+/// First interval once the child has closed its output: it is about to exit.
+const EXIT_TICK: Duration = Duration::from_micros(50);
 /// How long after exit to wait for output still in the pipes.
 const DRAIN: Duration = Duration::from_millis(500);
 
@@ -56,7 +58,14 @@ fn spawn_stdin_writer(child: &mut Child, input: Option<&[u8]>) {
     }
 }
 
-fn wait_with_deadline(child: &mut Child, start: Instant, limit: Duration) -> Result<ExitStatus> {
+/// Poll until the child exits. `pause` waits for up to the given time between
+/// polls, and returns true when it was cut short by a sign that the exit is near.
+fn wait_with_deadline(
+    child: &mut Child,
+    start: Instant,
+    limit: Duration,
+    mut pause: impl FnMut(Duration) -> bool,
+) -> Result<ExitStatus> {
     let mut tick = INITIAL_TICK;
     loop {
         if let Some(status) = child.try_wait().context("waiting for child")? {
@@ -69,8 +78,7 @@ fn wait_with_deadline(child: &mut Child, start: Instant, limit: Duration) -> Res
             bail!("no answer within {limit:?}; it may still have taken effect");
         }
         let remaining = limit - elapsed;
-        std::thread::sleep(tick.min(remaining));
-        tick = (tick * 2).min(MAX_TICK);
+        tick = if pause(tick.min(remaining)) { EXIT_TICK } else { (tick * 2).min(MAX_TICK) };
     }
 }
 
@@ -86,7 +94,10 @@ pub fn run_quiet(mut cmd: Command, input: Option<&[u8]>, limit: Duration) -> Res
         .spawn()
         .context("could not start")?;
     spawn_stdin_writer(&mut child, input);
-    wait_with_deadline(&mut child, start, limit)
+    wait_with_deadline(&mut child, start, limit, |tick| {
+        std::thread::sleep(tick);
+        false
+    })
 }
 
 /// Run `cmd` with `input` on stdin, killing and reaping it at `limit`.
@@ -101,12 +112,29 @@ pub fn run(mut cmd: Command, input: Option<&[u8]>, limit: Duration) -> Result<Ou
         .spawn()
         .context("could not start")?;
     spawn_stdin_writer(&mut child, input);
-    let stdout = drain(child.stdout.take().context("child stdout")?);
+    let stdout_end = drain(child.stdout.take().context("child stdout")?);
     let stderr = drain(child.stderr.take().context("child stderr")?);
-    let status = wait_with_deadline(&mut child, start, limit)?;
+    // The end of stdout nearly always comes with the exit, so wait on that rather
+    // than sleep: a plain sleep notices the exit up to MAX_TICK late, on every
+    // call. Only a hint: a child may close stdout and live on, or leave it open.
+    let mut stdout = None;
+    let status = wait_with_deadline(&mut child, start, limit, |tick| {
+        if stdout.is_none() {
+            match stdout_end.recv_timeout(tick) {
+                Ok(bytes) => {
+                    stdout = Some(bytes);
+                    return true;
+                }
+                Err(RecvTimeoutError::Timeout) => return false,
+                Err(RecvTimeoutError::Disconnected) => {}
+            }
+        }
+        std::thread::sleep(tick);
+        false
+    })?;
     // A background grandchild can hold a pipe open after the child is gone, so
     // this wait is bounded too.
-    let stdout = stdout.recv_timeout(DRAIN).ok();
+    let stdout = stdout.or_else(|| stdout_end.recv_timeout(DRAIN).ok());
     let stderr = stderr.recv_timeout(DRAIN).unwrap_or_default();
     Ok(Output { status, stdout, stderr })
 }
@@ -135,6 +163,18 @@ mod tests {
         let out = run(sh("cat"), Some(&data), Duration::from_secs(20)).unwrap();
         assert!(out.status.success());
         assert_eq!(out.stdout.unwrap(), data);
+    }
+
+    #[test]
+    fn a_child_that_closes_its_output_and_lives_on_is_still_waited_for() {
+        let out = run(sh("echo out; exec >&-; sleep 0.3; exit 3"), None, Duration::from_secs(20)).unwrap();
+        assert_eq!(out.status.code(), Some(3), "the end of stdout is not the exit");
+        assert_eq!(out.stdout.unwrap(), b"out\n");
+        // And the deadline still holds after the output has ended.
+        let start = Instant::now();
+        let err = run(sh("exec >&-; exec sleep 30"), None, Duration::from_millis(200)).err().expect("times out");
+        assert!(format!("{err:#}").contains("no answer within"), "{err:#}");
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     fn tmp() -> tempfile::TempDir {
