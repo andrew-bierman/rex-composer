@@ -303,10 +303,13 @@ impl DraftFile {
         &self.path
     }
 
-    /// Leave the file on disk: it holds the only copy of unsent text.
+    /// Leave the file on disk: it holds the only copy of unsent text. The new
+    /// name says that no editor has it open any more (see `drafts::is_free`).
     pub fn keep(mut self) -> PathBuf {
         self.keep = true;
-        self.path.clone()
+        let name = self.path.file_name().and_then(OsStr::to_str).unwrap_or_default();
+        let saved = self.path.with_file_name(name.replacen("draft-", "saved-", 1));
+        if std::fs::rename(&self.path, &saved).is_ok() { saved } else { self.path.clone() }
     }
 }
 

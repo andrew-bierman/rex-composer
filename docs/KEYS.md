@@ -13,6 +13,7 @@ The Rex action is `composer_open`. It takes six optional arguments: `ratio` (the
 | `Shift+Enter` | New line (needs the kitty keyboard protocol, which Rex supports). |
 | `Alt+Enter`, `Ctrl+J` | New line, for terminals that cannot send Shift+Enter. |
 | `Ctrl+R` | Fuzzy history search. Enter loads the pick into the editor. It never sends. See [History search](#history-search). |
+| `Ctrl+G` | List saved drafts and restore one. See [Saved drafts](#saved-drafts). |
 | `Up` on the first line, `Down` on the last | Browse history, then return to your draft. `Up` stops at the oldest entry. |
 | `Ctrl+Z`, `Ctrl+Y` | Undo, redo. |
 | `Esc` | Cancel. With an unsent draft, press twice. |
@@ -40,6 +41,14 @@ With `enter = false` (`--no-enter`), `Enter` only pastes and `Ctrl+O` also press
 | `Esc`, `Ctrl+C`, `Ctrl+R` | Back to the draft. |
 
 When a result has more text than its row shows and the pane is tall enough (about 11 rows), the lower half of the list previews the selected entry.
+
+### Saved drafts
+
+A draft that was not sent when its composer closed is kept on disk ([CONFIG.md](CONFIG.md) says when). The built-in editor mentions it at startup if it was saved in the last 24 hours. `Ctrl+G` lists saved drafts, newest first with their age, and works like history search: type to filter, `Enter` or double-click to restore, `Esc` or `Ctrl+G` to go back.
+
+Restoring moves the draft into the editor and removes its file. It never sends. If you were writing something else, that text is saved in its place, so the two swap. Undo does not go back past a restored draft. To delete a saved draft, restore it and discard it with `Esc` twice.
+
+External editors have no `Ctrl+G`. Run `rex do composer_open editor=builtin` to get at a draft one of them left. A draft that an external editor still has open is not listed.
 
 ## Mouse
 

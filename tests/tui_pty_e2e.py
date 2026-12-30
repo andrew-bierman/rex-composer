@@ -430,6 +430,7 @@ def paste_bytes(text):
     return b"\x1b[200~" + text.encode() + b"\x1b[201~"
 
 
+CTRL_G = "\x07"
 ESC, ENTER, CTRL_C, CTRL_J, CTRL_O, CTRL_R, CTRL_Z = "\x1b", "\r", "\x03", "\n", "\x0f", "\x12", "\x1a"
 UP, DOWN, LEFT, RIGHT, HOME, END, BACKSPACE, DELETE = "\x1b[A", "\x1b[B", "\x1b[D", "\x1b[C", "\x1b[H", "\x1b[F", "\x7f", "\x1b[3~"
 
@@ -1136,6 +1137,37 @@ def closing_the_terminal_ends_the_process_and_saves_the_draft(box):
         assert box.drafts() == ["pane closed"], box.drafts()
         active = box.history.parent / "active"
         assert not active.is_dir() or list(active.iterdir()) == [], "stale active marker after the pane closed"
+    finally:
+        t.close()
+
+
+@test
+def a_draft_saved_by_a_closed_pane_is_restored_in_the_next_composer(box):
+    t = Term(box, box.argv())
+    try:
+        t.ready()
+        t.type("lost and found", settle="lost and found")
+        t.alive(0.4)
+        os.close(t.master)
+        t.master = None
+        t.wait("the draft on disk", lambda: box.drafts() == ["lost and found"])
+    finally:
+        t.close()
+    t = Term(box, box.argv())
+    try:
+        t.ready()
+        t.see("Ctrl+G shows saved drafts")
+        t.send(CTRL_G)
+        t.see("saved drafts: 1 of 1")
+        t.send(ENTER)
+        t.see("Draft restored")
+        t.see("lost and found")
+        assert box.drafts() == [], "a restored draft lives in the editor, not on disk"
+        assert box.writes() == [], "restoring never sends"
+        t.send(ENTER)
+        assert t.exit() == 0
+        assert box.writes() == ["paste:lost and found", "enter", "focus"], box.writes()
+        assert box.drafts() == []
     finally:
         t.close()
 

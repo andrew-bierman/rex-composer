@@ -8,6 +8,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
@@ -153,6 +154,8 @@ fn footer_line(app: &App, width: u16) -> Line<'static> {
         }
         (Mode::Compose, 52..=95) => " Enter send  C-j nl  C-r hist  C-z undo  Esc cancel",
         (Mode::Compose, _) => " Enter send  C-r hist  Esc quit",
+        (Mode::Search(s), 52..) if s.drafts.is_some() => " type to filter  Up/Dn move  Enter restore  Esc back",
+        (Mode::Search(s), _) if s.drafts.is_some() => " Up/Dn  Enter restore  Esc back",
         (Mode::Search(_), 88..) => " type to filter  Up/Down/PgUp/PgDn select  Enter or double-click load  Esc back",
         (Mode::Search(_), 52..=87) => " filter  Up/Dn move  Enter load  Esc back",
         (Mode::Search(_), _) => " Up/Dn  Enter load  Esc back",
@@ -174,6 +177,16 @@ fn draw_editor(f: &mut Frame, area: Rect, app: &App) {
     // mouse positions are converted with.
     app.editor_area.set(editor_block().inner(area));
     f.render_widget(&app.editor, area);
+}
+
+/// Seconds as a short age: `now`, `5m`, `3h`, `12d`.
+fn age(secs: f64) -> String {
+    match secs.max(0.0) as u64 / 60 {
+        0 => "now".to_string(),
+        m @ 1..60 => format!("{m}m"),
+        m @ 60..1440 => format!("{}h", m / 60),
+        m => format!("{}d", m / 1440),
+    }
 }
 
 fn first_line(e: &Entry) -> String {
@@ -211,7 +224,10 @@ fn draw_search(f: &mut Frame, area: Rect, s: &Search, app: &App) {
         0 => String::new(),
         n => format!(", {n} unreadable ledger lines skipped"),
     };
-    let title = format!(" history: {} of {}{skipped} ", s.results.len(), app.history_len());
+    let title = match &s.drafts {
+        Some(saved) => format!(" saved drafts: {} of {} ", s.results.len(), saved.list.entries.len()),
+        None => format!(" history: {} of {}{skipped} ", s.results.len(), app.history_len()),
+    };
     let title = truncate_right(&title, area.width.saturating_sub(2) as usize);
     let block = Block::default().borders(Borders::ALL).title(title);
     let inner = block.inner(area);
@@ -234,18 +250,20 @@ fn draw_search(f: &mut Frame, area: Rect, s: &Search, app: &App) {
     if let Some(e) = s.results.get(s.selected).filter(|_| preview.height > 0) {
         draw_preview(f, preview, e);
     }
-    let avail = inner.width.saturating_sub(2) as usize;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
     let items: Vec<ListItem> = s
         .results
         .iter()
         .map(|e| {
             let tag = match e.source {
-                Source::Composer => "c",
-                Source::Ledger => "l",
-                Source::Shell => "s",
+                _ if s.drafts.is_some() => format!("{:>4} ", age(now - e.ts.unwrap_or(now))),
+                Source::Composer => "c ".to_string(),
+                Source::Ledger => "l ".to_string(),
+                Source::Shell => "s ".to_string(),
             };
+            let avail = usize::from(inner.width).saturating_sub(tag.len());
             ListItem::new(Line::from(vec![
-                Span::styled(format!("{tag} "), DIM),
+                Span::styled(tag, DIM),
                 Span::raw(truncate_right(&one_line(&first_line(e)), avail)),
             ]))
         })
@@ -416,6 +434,7 @@ mod tests {
     fn search_truncates_long_history_entries_cleanly() {
         let mut app = test_app("/home/u/x");
         app.mode = Mode::Search(Search {
+            drafts: None,
             query: "cmd".into(),
             selected: 0,
             results: vec![Entry {
@@ -435,7 +454,7 @@ mod tests {
             .iter()
             .map(|t| Entry { ts: None, source: Source::Composer, cwd: None, text: t.to_string() })
             .collect();
-        app.mode = Mode::Search(Search { query: String::new(), selected, results });
+        app.mode = Mode::Search(Search { query: String::new(), selected, results, drafts: None });
         app
     }
 
@@ -535,6 +554,7 @@ mod tests {
     fn a_tab_in_a_history_entry_does_not_glue_its_words_together() {
         let mut app = test_app("/home/u/x");
         app.mode = Mode::Search(Search {
+            drafts: None,
             query: String::new(),
             selected: 0,
             results: vec![Entry { ts: None, source: Source::Shell, cwd: None, text: "git\tcommit\t-m x".into() }],
@@ -559,6 +579,7 @@ mod tests {
         assert!(!out_16x3.contains("bash [shell]"), "header hidden when height < 4:\n{out_16x3}");
 
         app.mode = Mode::Search(Search {
+            drafts: None,
             query: "hi".into(),
             selected: 0,
             results: vec![Entry { ts: None, source: Source::Shell, cwd: None, text: "echo micro-pane-test".into() }],
@@ -573,5 +594,30 @@ mod tests {
         });
         let out_confirm = render(&app, 20, 5);
         assert!(out_confirm.contains("y:send n:back"), "{out_confirm}");
+    }
+
+    #[test]
+    fn saved_drafts_show_their_age_and_what_enter_does() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        crate::drafts::save(dir.path(), "fix the parser\nand the tests").unwrap();
+        let mut app = test_app("/home/u/x");
+        let saved = crate::drafts::Saved::load(dir.path());
+        let results = saved.list.entries.clone();
+        app.mode = Mode::Search(Search { query: String::new(), selected: 0, results, drafts: Some(saved) });
+        let out = render(&app, 60, 8);
+        assert!(out.contains("saved drafts: 1 of 1"), "{out}");
+        assert!(out.contains(" now fix the parser  (+1 lines)"), "{out}");
+        assert!(out.contains("Enter restore"), "{out}");
+        for w in [87, 52, 34] {
+            let out = render(&app, w, 8);
+            let footer = out.lines().last().unwrap();
+            assert!(footer.contains("Esc back") && !footer.contains('…'), "{w}: {footer}");
+        }
+    }
+
+    #[test]
+    fn age_is_short() {
+        let ages = [-5.0, 59.0, 60.0, 3599.0, 3600.0, 86_399.0, 86_400.0].map(age);
+        assert_eq!(ages, ["now", "now", "1m", "59m", "1h", "23h", "1d"]);
     }
 }
