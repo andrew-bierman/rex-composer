@@ -4,6 +4,7 @@
 //! `rex api call` is the documented way to reach the control API from a
 //! program (Rex docs: "Command-line interface", `rex api call`). One process
 //! spawn per call is fine here: calls happen on submit and on a 2 s refresh.
+//! The two reads a submit starts with run side by side (`Rex::probe`).
 //!
 //! Always pass an explicit `--session session:<uuid>`. The docs say
 //! `-s "$REX_BLOCK"` selects a block's session, but prototyping showed that
@@ -98,6 +99,10 @@ pub trait Rex {
     fn process(&self) -> Result<ProcessReply>;
     /// Terminal block method `modes`.
     fn modes(&self) -> Result<Modes>;
+    /// `process` and `modes` together: what a send needs to know about its target.
+    fn probe(&self) -> Result<(ProcessReply, Modes)> {
+        Ok((self.process()?, self.modes()?))
+    }
     /// `block.event` with a `paste` event. OBSERVED on Rex 0.1.0-preview.22,
     /// not documented (the docs only give the payload `{"text"}`): the server
     /// picks bracketed or raw encoding from the target's own mode. Only the
@@ -181,6 +186,17 @@ impl Rex for RexCli {
 
     fn modes(&self) -> Result<Modes> {
         Ok(serde_json::from_value(self.block_method("modes")?)?)
+    }
+
+    /// Both calls only read, and the user is waiting for the send, so they run at
+    /// the same time. That also narrows the window in which the target can change
+    /// between the two answers. The error of `process` wins, as it did in sequence.
+    fn probe(&self) -> Result<(ProcessReply, Modes)> {
+        let (process, modes) = std::thread::scope(|s| {
+            let modes = s.spawn(|| self.modes());
+            (self.process(), modes.join())
+        });
+        Ok((process?, modes.unwrap_or_else(|_| Err(anyhow!("reading the target's modes panicked")))?))
     }
 
     fn paste(&self, text: &str) -> Result<()> {

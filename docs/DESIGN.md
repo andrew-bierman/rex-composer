@@ -84,7 +84,9 @@ bracket. Smoke D only checks that a confirmation appears and can be declined.
   undo-able path, so Ctrl+Z restores what was there.
 - **The CLI, not the socket.** The sidecar shells out to `rex api call` and
   `rex send-key`. The wire protocol is not a documented contract. A spawn per
-  call is fine: calls happen on send and every 2 seconds for the header.
+  call is fine: calls happen on send and every 2 seconds for the header. A send
+  first asks for `process` and `modes`; both only read, so they run at the same
+  time. Everything that writes (paste, Enter, focus) stays strictly in order.
 - **Kitty keyboard flag `DISAMBIGUATE_ESCAPE_CODES` only.** Requesting
   more flags was considered, including event types; that only adds release events we would discard.
   Alt+Enter and Ctrl+J stay as fallbacks.

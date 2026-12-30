@@ -677,7 +677,7 @@ impl App {
 
     /// Ask what the target is right now. On failure, says so and returns None.
     fn probe(&mut self, rex: &dyn Rex) -> Option<Modes> {
-        match rex.process().and_then(|p| Ok((p, rex.modes()?))) {
+        match rex.probe() {
             Ok((reply, modes)) => {
                 self.target = target::classify(&reply, &self.cfg.agents);
                 self.bracketed = modes.bracketed_paste;
