@@ -53,6 +53,9 @@ const path = require("node:path");
 const dir = process.env.FAKE_REX_DIR;
 const args = process.argv.slice(2);
 process.on("SIGTERM", () => process.exit(0));
+const activeDir = path.join(process.env.XDG_DATA_HOME, "rex-composer", "active");
+const activeMarkers = () =>
+  Object.fromEntries(fs.readdirSync(activeDir).map((f) => [f, Number(fs.readFileSync(path.join(activeDir, f), "utf8"))]));
 (async () => {
   const bridge = new URL(args[args.indexOf("--url") + 1]);
   const token = bridge.searchParams.get("token");
@@ -64,7 +67,7 @@ process.on("SIGTERM", () => process.exit(0));
   });
   fs.writeFileSync(
     path.join(dir, "host.json"),
-    JSON.stringify({ args, envUrl: process.env.REX_COMPOSER_BRIDGE_URL, page: page.status, submit: await res.json() }),
+    JSON.stringify({ args, envUrl: process.env.REX_COMPOSER_BRIDGE_URL, page: page.status, submit: await res.json(), markers: activeMarkers() }),
   );
   setInterval(() => {}, 1000);
 })();
@@ -528,6 +531,8 @@ describe("compiled CLI against a fake rex, over real HTTP", () => {
       [["bogus"], 'Unknown command "bogus"'],
       [["serve"], "Missing --target"],
       [["open", "--target", "block:t"], "Missing --session"],
+      [["serve", "--target", "t", "--session", "session:s"], '--target must start with "block:"'],
+      [["serve", "--target", "block:t", "--session", "session:"], "--session has an invalid identifier"],
       [[...base, "--wat"], "Unknown option: --wat"],
       [[...base, "--port"], "--port requires a port number"],
       [[...base, "--port", "65536"], "Invalid port: 65536"],
@@ -595,6 +600,29 @@ describe("compiled CLI against a fake rex, over real HTTP", () => {
     expect(box.pastes()).toEqual([]);
   });
 
+  test("open refuses a pane whose marker names a live composer, and drops the marker of a dead one", async () => {
+    const box = sandbox();
+    const active = path.join(path.dirname(box.historyFile), "active");
+    const marker = path.join(active, "block_t");
+    fs.mkdirSync(active, { recursive: true });
+    const args = ["open", "--target", "block:t", "--session", "session:s"];
+
+    fs.writeFileSync(marker, String(process.pid));
+    const live = await runCli(box, args);
+    expect(live.code).toBe(1);
+    expect(live.stderr).toContain("is another rex-composer");
+    expect(fs.existsSync(marker)).toBe(true);
+
+    const gone = Bun.spawnSync(["true"]).pid;
+    fs.writeFileSync(marker, String(gone));
+    // No pixel runtime here, so `open` gets past the check and fails later.
+    const dead = await runCli(box, args, { REX_BLOCK: "block:me", PIXEL_PACKAGE_DIR: path.join(box.root, "absent") });
+    expect(dead.code).toBe(1);
+    expect(dead.stderr).not.toContain("is another rex-composer");
+    // Neither the dead marker nor our own stays behind.
+    expect(fs.readdirSync(active)).toEqual([]);
+  });
+
   test("open hands the bridge URL to the pixel host, sends, closes it, and leaves nothing running", async () => {
     const box = sandbox();
     // The runtime `open` starts the host with, and a host that is ours
@@ -606,7 +634,7 @@ describe("compiled CLI against a fake rex, over real HTTP", () => {
     const result = await runCli(
       box,
       ["open", "--target", "block:t", "--session", "session:s", "--confirm", "never", "--enter-delay-ms", "0", "--theme", "nord"],
-      { PIXEL_PACKAGE_DIR: pixelPkg },
+      { PIXEL_PACKAGE_DIR: pixelPkg, REX_BLOCK: "block:me" },
     );
     expect(result.stderr).toBe("");
     expect(result.code).toBe(0);
@@ -616,7 +644,12 @@ describe("compiled CLI against a fake rex, over real HTTP", () => {
       envUrl: string;
       page: number;
       submit: { ok: boolean; submitted?: boolean };
+      markers: Record<string, number>;
     };
+    // While open, our pane is marked for the TUI and the Lua plugin.
+    expect(Object.keys(host.markers)).toEqual(["block_me"]);
+    expect(host.markers.block_me).toBeGreaterThan(0);
+    expect(fs.readdirSync(path.join(path.dirname(box.historyFile), "active"))).toEqual([]);
     expect(host.page).toBe(200);
     expect(host.submit).toEqual({ ok: true, submitted: true });
     expect(host.args[0]).toEndWith("pixel-app.js");

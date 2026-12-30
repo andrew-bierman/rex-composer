@@ -209,6 +209,96 @@ describe("bridge server", () => {
     expect(calls).toEqual(["paste:ls", "paste:ls"]);
   });
 
+  /** A target the test can swap, and a submit that takes any body. */
+  async function startMoving(name: string, bracketedPaste = true) {
+    const now = { name, bracketedPaste, enterFails: false };
+    const calls: string[] = [];
+    const started = await start({
+      process: async () => ({ foreground: { name: now.name } }),
+      modes: async () => ({ bracketedPaste: now.bracketedPaste }),
+      paste: async (text) => {
+        calls.push(`paste:${text}`);
+      },
+      pressEnter: async () => {
+        if (now.enterFails) throw new Error("pane busy");
+        calls.push("enter");
+      },
+    });
+    const post = async (body: Record<string, unknown>) => {
+      const res = await fetch(`${server!.origin}/api/submit`, {
+        method: "POST",
+        headers: { "X-Rex-Token": server!.token },
+        body: JSON.stringify(body),
+      });
+      const reply = (await res.json()) as { ok: boolean; needsConfirm?: boolean; confirmReason?: string; error?: string };
+      return { status: res.status, ...reply };
+    };
+    return { ...started, calls, now, post };
+  }
+
+  test("a confirmation given for one program does not send to the one that replaced it", async () => {
+    const { calls, now, post } = await startMoving("sudo");
+    expect((await post({ text: "hunter2" })).confirmReason).toContain("`sudo` is not a shell");
+    now.name = "zsh";
+    // zsh alone would not ask, but the answer was about sudo.
+    const moved = await post({ text: "hunter2", force: true });
+    expect(moved.needsConfirm).toBe(true);
+    expect(moved.confirmReason).toBe("the target changed from `sudo` to `zsh` before you confirmed");
+    expect(calls).toEqual([]);
+    // Answering the new question sends.
+    expect((await post({ text: "hunter2", force: true })).ok).toBe(true);
+    expect(calls).toEqual(["paste:hunter2", "enter"]);
+  });
+
+  test("a confirmation does not cover a new risk, other text, or a question never asked", async () => {
+    const { calls, now, post } = await startMoving("vim");
+    expect((await post({ text: "a\nb", force: true })).needsConfirm).toBe(true);
+    now.bracketedPaste = false;
+    const risk = await post({ text: "a\nb", force: true });
+    expect(risk.needsConfirm).toBe(true);
+    expect(risk.confirmReason).toContain("every newline will run as Enter");
+    expect((await post({ text: "a\nb\nc", force: true })).needsConfirm).toBe(true);
+    expect((await post({ text: "a\nb\nc", enter: false, force: true })).needsConfirm).toBe(true);
+    expect(calls).toEqual([]);
+    expect((await post({ text: "a\nb\nc", enter: false, force: true })).ok).toBe(true);
+    expect(calls).toEqual(["paste:a\nb\nc"]);
+    // The answer is used up.
+    expect((await post({ text: "a\nb\nc", enter: false, force: true })).needsConfirm).toBe(true);
+  });
+
+  test("the Enter retry is not pressed into a different program", async () => {
+    const { calls, now, post } = await startMoving("claude");
+    now.enterFails = true;
+    expect((await post({ text: "rm -rf x" })).error).toContain("Pasted, but Enter failed");
+    now.enterFails = false;
+    now.name = "zsh";
+    const moved = await post({ text: "rm -rf x" });
+    expect(moved.status).toBe(409);
+    expect(moved.error).toContain("changed from `claude` to `zsh` after the paste, so Enter was not pressed");
+    expect(calls).toEqual(["paste:rm -rf x"]);
+    // From here on it is an ordinary send to the new target.
+    expect((await post({ text: "rm -rf x" })).ok).toBe(true);
+    expect(calls).toEqual(["paste:rm -rf x", "paste:rm -rf x", "enter"]);
+  });
+
+  test("a confirmed send whose Enter failed retries Enter only", async () => {
+    const { calls, now, post } = await startMoving("vim");
+    expect((await post({ text: ":w" })).needsConfirm).toBe(true);
+    now.enterFails = true;
+    expect((await post({ text: ":w", force: true })).status).toBe(500);
+    now.enterFails = false;
+    expect((await post({ text: ":w", force: true })).ok).toBe(true);
+    expect(calls).toEqual(["paste::w", "enter"]);
+  });
+
+  test("force must be a boolean when given", async () => {
+    const { calls, post } = await startMoving("vim");
+    for (const force of ["true", 1, null]) {
+      expect(await post({ text: "ls", force })).toMatchObject({ status: 400, error: "force must be a boolean" });
+    }
+    expect(calls).toEqual([]);
+  });
+
   test("an unreachable target gets nothing, whatever it was before", async () => {
     let up = true;
     const { calls, submit } = await start({

@@ -3,7 +3,9 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { isComposerProcess, RexCliTransport, type ConfirmMode } from "./rex";
+import { activeDirFor, isActiveComposer, registerActive } from "./active";
+import { defaultHistoryFile } from "./history";
+import { isComposerProcess, isExecutableFile, RexCliTransport, type ConfirmMode } from "./rex";
 import { startBridgeServer } from "./server";
 
 const VERSION = "0.1.0";
@@ -57,6 +59,16 @@ export interface ParsedArgs {
 /** Digits only. `Number` also takes "", " ", "0x10" and "1e3". */
 function parseCount(raw: string): number {
   return /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+}
+
+/** As in src/main.rs, so a mistyped ID fails here and not at the first send. */
+function checkRexId(raw: string, prefix: string, flag: string): void {
+  if (!raw.startsWith(prefix)) {
+    throw new Error(`${flag} must start with "${prefix}" (got ${JSON.stringify(raw)})`);
+  }
+  if (!/^[^\s\x00-\x1f\x7f]+$/.test(raw.slice(prefix.length))) {
+    throw new Error(`${flag} has an invalid identifier (got ${JSON.stringify(raw)})`);
+  }
 }
 
 export function parseCliArgs(argv: string[]): ParsedArgs {
@@ -151,6 +163,8 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
   if (!parsed.session) {
     throw new Error(`Missing --session <id> for "${cmd}".`);
   }
+  checkRexId(parsed.target, "block:", "--target");
+  checkRexId(parsed.session, "session:", "--session");
 
   return parsed;
 }
@@ -295,16 +309,6 @@ function resolveElectronBinary(pixelPkgDir: string): string {
     );
   }
   return bin;
-}
-
-function isExecutableFile(filePath: string): boolean {
-  try {
-    if (!fs.statSync(filePath).isFile()) return false;
-    fs.accessSync(filePath, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 export function findJsRuntime(): string | null {
@@ -486,10 +490,18 @@ async function main(): Promise<number> {
   const transport = new RexCliTransport(session, target);
   if (parsed.command === "open") {
     const proc = await transport.process().catch(() => ({}));
-    if (isComposerProcess(proc)) {
+    // macOS `login` can hide the composer's name in `process`, so look for the
+    // marker a running composer leaves too.
+    const activeDir = activeDirFor(parsed.historyFile ?? defaultHistoryFile());
+    if (isComposerProcess(proc) || isActiveComposer(activeDir, target)) {
       throw new Error(
         `target ${target} is another rex-composer; run the action from the pane you want to type into`,
       );
+    }
+    if (process.env.REX_BLOCK) {
+      const release = registerActive(activeDir, process.env.REX_BLOCK);
+      // Every way out below ends in `process.exit`.
+      process.on("exit", release);
     }
   }
 
@@ -521,6 +533,11 @@ async function main(): Promise<number> {
   process.on("SIGINT", () => {
     shutdown();
     process.exit(130);
+  });
+  // The pane was closed
+  process.on("SIGHUP", () => {
+    shutdown();
+    process.exit(129);
   });
   process.on("SIGTERM", () => {
     shutdown();

@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 
 export interface ProcInfo {
+  /** Only compared, never read as a number. */
+  pid?: unknown;
   name?: string | null;
   argv0?: string | null;
   script?: string | null;
@@ -28,6 +30,12 @@ export interface TargetInfo {
   name: string;
   cwd: string | null;
   home: string | null;
+  /**
+   * As in src/target.rs: the foreground shell was started by the pane's own
+   * shell. With bracketed paste off that is usually a script waiting on
+   * `read`, not a prompt, and Rex on Linux names no `script` for it.
+   */
+  subshell: boolean;
 }
 
 export type ConfirmMode = "auto" | "always" | "never";
@@ -47,7 +55,9 @@ export interface RexTransport {
   focusOrigin(): Promise<void>;
 }
 
-const SHELLS = new Set(["bash", "zsh", "fish", "sh", "dash", "ksh", "nu", "xonsh", "elvish", "login"]);
+const SHELLS = new Set(["bash", "zsh", "fish", "sh", "dash", "ksh", "nu", "xonsh", "elvish"]);
+// Linux cuts process names to 15 bytes, hence "rex-composer-pi".
+const COMPOSERS = new Set(["rex-composer", "rex-composer-pixel", "rex-composer-pi"]);
 export const DEFAULT_AGENTS = ["claude", "codex", "gemini", "opencode", "agy"];
 const JS_RUNTIMES = new Set(["node", "bun", "deno"]);
 
@@ -92,13 +102,17 @@ function matchAgent(p: ProcInfo, agents: string[]): string | undefined {
   return agents.find((a) => a === s || inAgentPackage(script, a));
 }
 
+function isShell(p: ProcInfo): boolean {
+  return SHELLS.has(stem((p.name ?? p.argv0 ?? "").replace(/^-+/, "")));
+}
+
 export function isComposerProcess(reply: ProcessReply): boolean {
   for (const proc of [reply.foreground, reply.child]) {
     if (!proc) continue;
     for (const field of [proc.name, proc.argv0]) {
       if (!field) continue;
       const cleaned = stem(field.replace(/^-+/, ""));
-      if (cleaned === "rex-composer" || cleaned === "rex-composer-pixel") {
+      if (COMPOSERS.has(cleaned)) {
         return true;
       }
     }
@@ -110,7 +124,7 @@ export function classifyTarget(reply: ProcessReply, extraAgents: string[] = []):
   const agents = [...DEFAULT_AGENTS, ...extraAgents.map((a) => a.toLowerCase())];
   const proc = reply.foreground ?? reply.child;
   if (!proc) {
-    return { kind: "unknown", name: "?", cwd: null, home: reply.home ?? null };
+    return { kind: "unknown", name: "?", cwd: null, home: reply.home ?? null, subshell: false };
   }
   const nameRaw = proc.name ?? proc.argv0 ?? "?";
   const name = basename(nameRaw.replace(/^-+/, ""));
@@ -119,15 +133,38 @@ export function classifyTarget(reply: ProcessReply, extraAgents: string[] = []):
 
   // As in src/target.rs: a shell running a script is neither a prompt nor an
   // agent. It may be waiting for a password.
-  const s = stem(nameRaw.replace(/^-+/, ""));
-  if (SHELLS.has(s)) {
-    return { kind: proc.script ? "other" : "shell", name, cwd, home };
+  const shell = isShell(proc);
+  // macOS `login` wraps the pane's shell. It is not a shell itself, so the
+  // login shell under it does not count as started by another one.
+  if (shell || stem(name) === "login") {
+    const child = reply.child;
+    const subshell =
+      shell &&
+      child != null &&
+      isShell(child) &&
+      child.pid != null &&
+      proc.pid != null &&
+      child.pid !== proc.pid;
+    return { kind: proc.script ? "other" : "shell", name, cwd, home, subshell };
   }
   const agent = matchAgent(proc, agents);
   if (agent) {
-    return { kind: "agent", agentName: agent, name: agent, cwd, home };
+    return { kind: "agent", agentName: agent, name: agent, cwd, home, subshell: false };
   }
-  return { kind: "other", name, cwd, home };
+  return { kind: "other", name, cwd, home, subshell: false };
+}
+
+/**
+ * Whether an answer or an Enter meant for `asked` still fits the target. The
+ * question may have been open for a while: a password meant for `sudo` must
+ * not reach the shell that replaced it.
+ */
+export function sameTarget(asked: TargetInfo, now: TargetInfo): boolean {
+  return asked.kind === now.kind && asked.name === now.name;
+}
+
+export function samePlan(a: SendPlan, b: SendPlan): boolean {
+  return a.text === b.text && a.enter === b.enter && a.confirm === b.confirm && a.stripped === b.stripped;
 }
 
 export function displayCwd(cwd: string | null, home: string | null): string {
@@ -135,6 +172,16 @@ export function displayCwd(cwd: string | null, home: string | null): string {
   if (home && cwd === home) return "~";
   if (home && cwd.startsWith(`${home}/`)) return `~${cwd.slice(home.length)}`;
   return cwd;
+}
+
+export function isExecutableFile(filePath: string): boolean {
+  try {
+    if (!fs.statSync(filePath).isFile()) return false;
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function resolveRexBin(
@@ -149,7 +196,7 @@ export function resolveRexBin(
   if (!bin || bin.includes("/") || bin.includes(path.sep)) {
     return bin;
   }
-  const exists = env.exists ?? ((p: string) => fs.existsSync(p) && fs.statSync(p).isFile());
+  const exists = env.exists ?? isExecutableFile;
   const rexBinDir = env.rexBinDir ?? process.env.REX_BIN_DIR;
   if (rexBinDir) {
     const candidate = path.join(rexBinDir, bin);
@@ -213,9 +260,12 @@ export function sanitize(text: string): { clean: string; removed: number } {
 
 export function normalize(text: string): string | null {
   const unified = text.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
-  const trimmedEnd = unified.replace(/[ \t\n]+$/, "");
-  if (trimmedEnd.trim().length === 0) return null;
-  return trimmedEnd;
+  const kept = unified.trimEnd();
+  if (kept.length === 0) return null;
+  // `dir\ ` ends in an escaped space. Without the space, the backslash would
+  // escape the Enter instead.
+  const escapes = kept.length - kept.replace(/\\+$/, "").length;
+  return escapes % 2 === 1 && unified[kept.length] === " " ? `${kept} ` : kept;
 }
 
 export function planSend(
@@ -243,6 +293,10 @@ export function planSend(
     confirm = null;
   } else if (mode === "always") {
     confirm = "confirm each send (--confirm always)";
+  } else if (!multiline && !modes.bracketedPaste && text.includes("\t")) {
+    confirm = "target has bracketed paste off: a tab may trigger completion";
+  } else if (!multiline && !modes.bracketedPaste && target.subshell) {
+    confirm = "a script may be waiting for input here, not a prompt (bracketed paste is off)";
   } else if (!multiline) {
     confirm = unsureTarget();
   } else if (!modes.bracketedPaste) {
