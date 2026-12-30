@@ -3,14 +3,32 @@
 use crate::app::{App, Mode, Search};
 use crate::history::{Entry, Source};
 use crate::target::Kind;
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config as MatcherConfig, Matcher, Utf32Str};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use std::cell::RefCell;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
+const MATCH_STYLE: Style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+
+struct HighlightScratch {
+    matcher: Matcher,
+    buf: Vec<char>,
+    indices: Vec<u32>,
+}
+
+thread_local! {
+    static HIGHLIGHT_SCRATCH: RefCell<HighlightScratch> = RefCell::new(HighlightScratch {
+        matcher: Matcher::new(MatcherConfig::DEFAULT),
+        buf: Vec::new(),
+        indices: Vec::new(),
+    });
+}
 
 pub fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
@@ -169,11 +187,83 @@ pub fn editor_block() -> Block<'static> {
     Block::default().borders(Borders::ALL).title(" compose ")
 }
 
+fn compose_badge(app: &App) -> Option<String> {
+    if let Some((pos, total)) = app.browse_position() {
+        return Some(format!(" history {pos}/{total} "));
+    }
+    let sel = app.selection_chars();
+    if sel > 0 {
+        return Some(format!(" sel {sel}ch "));
+    }
+    let (lines, chars) = app.draft_stats();
+    if chars == 0 {
+        return (!app.enter_sends()).then(|| " paste-only ".to_string());
+    }
+    let suffix = if app.enter_sends() { "" } else { " · paste-only" };
+    if lines > 1 { Some(format!(" {lines}L · {chars}ch{suffix} ")) } else { Some(format!(" {chars}ch{suffix} ")) }
+}
+
 fn draw_editor(f: &mut Frame, area: Rect, app: &App) {
     // Render the real editor, not a clone: it records the scroll offset that
-    // mouse positions are converted with.
-    app.editor_area.set(editor_block().inner(area));
+    // mouse positions are converted with. When the interior collapses to zero
+    // cells (e.g., 1x1 or 2x2 panes), skip rendering the textarea so
+    // `ratatui-textarea`'s `next_scroll_top(..., 0)` does not push viewport
+    // scroll past the cursor and leave the editor looking blank after resize.
+    let block = editor_block();
+    let inner = block.inner(area);
+    app.editor_area.set(inner);
+    if inner.width == 0 || inner.height == 0 {
+        f.render_widget(block, area);
+        return;
+    }
     f.render_widget(&app.editor, area);
+    if area.height >= 3
+        && area.width >= 32
+        && let Some(badge) = compose_badge(app)
+    {
+        let badge_w = badge.width();
+        // Leave clear breathing room past the left `" compose "` title and corners.
+        if badge_w + 14 <= usize::from(area.width)
+            && let Ok(w) = u16::try_from(badge_w)
+        {
+            let x = area.right().saturating_sub(1 + w);
+            f.render_widget(Paragraph::new(Line::styled(badge, DIM)), Rect::new(x, area.y, w, 1));
+        }
+    }
+}
+
+fn highlighted_spans(text: &str, pat: Option<&Pattern>, scratch: &mut HighlightScratch) -> Vec<Span<'static>> {
+    let Some(pat) = pat else {
+        return vec![Span::raw(text.to_owned())];
+    };
+    scratch.buf.clear();
+    scratch.indices.clear();
+    let haystack = Utf32Str::new(text, &mut scratch.buf);
+    if pat.indices(haystack, &mut scratch.matcher, &mut scratch.indices).is_none() || scratch.indices.is_empty() {
+        return vec![Span::raw(text.to_owned())];
+    }
+    scratch.indices.sort_unstable();
+    scratch.indices.dedup();
+    let mut spans = Vec::new();
+    let mut run = String::new();
+    let mut run_highlighted = false;
+    let mut idx_pos = 0;
+    for (ci, ch) in text.chars().enumerate() {
+        let matched = scratch.indices.get(idx_pos).is_some_and(|&m| m as usize == ci);
+        if matched {
+            idx_pos += 1;
+        }
+        if !run.is_empty() && matched != run_highlighted {
+            let chunk = std::mem::take(&mut run);
+            spans.push(if run_highlighted { Span::styled(chunk, MATCH_STYLE) } else { Span::raw(chunk) });
+        }
+        run_highlighted = matched;
+        run.push(ch);
+    }
+    if !run.is_empty() {
+        spans.push(if run_highlighted { Span::styled(run, MATCH_STYLE) } else { Span::raw(run) });
+    }
+    spans
 }
 
 fn first_line(e: &Entry) -> String {
@@ -234,31 +324,64 @@ fn draw_search(f: &mut Frame, area: Rect, s: &Search, app: &App) {
     if let Some(e) = s.results.get(s.selected).filter(|_| preview.height > 0) {
         draw_preview(f, preview, e);
     }
+    if list.width == 0 || list.height == 0 {
+        return;
+    }
+    if s.results.is_empty() {
+        let msg = if s.query.trim().is_empty() { " No history yet" } else { " No matching history" };
+        f.render_widget(Paragraph::new(Line::styled(truncate_right(msg, usize::from(list.width)), DIM)), list);
+        app.results_view.set((list, 0));
+        return;
+    }
+    let height = usize::from(list.height);
+    let selected = s.selected.min(s.results.len() - 1);
+    let prev_offset = offset.min(s.results.len().saturating_sub(height));
+    let new_offset = if selected < prev_offset {
+        selected
+    } else if selected >= prev_offset + height {
+        selected + 1 - height
+    } else {
+        prev_offset
+    };
+    let visible = &s.results[new_offset..(new_offset + height).min(s.results.len())];
     let avail = inner.width.saturating_sub(2) as usize;
-    let items: Vec<ListItem> = s
-        .results
-        .iter()
-        .map(|e| {
-            let tag = match e.source {
-                Source::Composer => "c",
-                Source::Ledger => "l",
-                Source::Shell => "s",
-            };
-            ListItem::new(Line::from(vec![
-                Span::styled(format!("{tag} "), DIM),
-                Span::raw(truncate_right(&one_line(&first_line(e)), avail)),
-            ]))
-        })
-        .collect();
-    let mut state = ListState::default()
-        .with_offset(app.results_view.get().1)
-        .with_selected((!items.is_empty()).then_some(s.selected));
+    let target_cwd = app.target.cwd.as_deref();
+    let pat = (!s.query.trim().is_empty()).then(|| Pattern::parse(&s.query, CaseMatching::Smart, Normalization::Smart));
+
+    let items: Vec<ListItem> = HIGHLIGHT_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        visible
+            .iter()
+            .map(|e| {
+                let tag = match e.source {
+                    Source::Composer => "c",
+                    Source::Ledger => "l",
+                    Source::Shell => "s",
+                };
+                let same_cwd = target_cwd.is_some() && e.cwd.as_deref() == target_cwd;
+                let tag_style = if same_cwd {
+                    Style::new().fg(Color::Green)
+                } else if e.source == Source::Composer {
+                    Style::new().fg(Color::Cyan)
+                } else {
+                    DIM
+                };
+                let display = truncate_right(&one_line(&first_line(e)), avail);
+                let mut spans = Vec::with_capacity(4);
+                spans.push(Span::styled(format!("{tag} "), tag_style));
+                spans.extend(highlighted_spans(&display, pat.as_ref(), &mut scratch));
+                ListItem::new(Line::from(spans))
+            })
+            .collect()
+    });
+    let rel_selected = selected.checked_sub(new_offset).filter(|&i| i < items.len());
+    let mut state = ListState::default().with_selected(rel_selected);
     f.render_stateful_widget(
         List::new(items).highlight_style(Style::new().add_modifier(Modifier::REVERSED)),
         list,
         &mut state,
     );
-    app.results_view.set((list, state.offset()));
+    app.results_view.set((list, new_offset));
 }
 
 fn draw_confirm(f: &mut Frame, area: Rect, lines: usize, reason: &str, enter: bool) {
@@ -573,5 +696,46 @@ mod tests {
         });
         let out_confirm = render(&app, 20, 5);
         assert!(out_confirm.contains("y:send n:back"), "{out_confirm}");
+    }
+
+    #[test]
+    fn compose_badge_and_search_empty_and_highlights_render_cleanly() {
+        let mut app = test_app("/home/u/x");
+        app.on_paste("line1\nline2");
+        let out = render(&app, 60, 8);
+        assert!(out.contains("2L · 11ch"), "{out}");
+
+        app.editor.select_all();
+        let sel_out = render(&app, 60, 8);
+        assert!(sel_out.contains("sel 11ch"), "{sel_out}");
+
+        app.mode = Mode::Search(Search { query: "zzz".into(), selected: 0, results: vec![] });
+        let empty = render(&app, 50, 10);
+        assert!(empty.contains("No matching history"), "{empty}");
+
+        let mut scratch =
+            HighlightScratch { matcher: Matcher::new(MatcherConfig::DEFAULT), buf: Vec::new(), indices: Vec::new() };
+        let pat = Pattern::parse("gt", CaseMatching::Smart, Normalization::Smart);
+        let spans = highlighted_spans("git status", Some(&pat), &mut scratch);
+        let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(joined, "git status");
+        assert!(spans.iter().any(|s| s.style == MATCH_STYLE), "matched characters are highlighted");
+    }
+
+    #[test]
+    fn resizing_through_zero_inner_area_preserves_visible_draft() {
+        let mut app = test_app("/home/u/x");
+        app.on_paste("line one\nline two\n\tthree");
+        let before = render(&app, 80, 24);
+        assert!(before.contains("line one") && before.contains("three"), "{before}");
+
+        for (w, h) in [(1, 1), (2, 2), (200, 1), (1, 60)] {
+            let _ = render(&app, w, h);
+        }
+
+        let after = render(&app, 80, 24);
+        assert!(after.contains("line one"), "first line stayed visible after tiny resize:\n{after}");
+        assert!(after.contains("line two"), "second line stayed visible after tiny resize:\n{after}");
+        assert!(after.contains("three"), "last line stayed visible after tiny resize:\n{after}");
     }
 }
