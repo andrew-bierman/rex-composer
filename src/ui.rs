@@ -3,14 +3,32 @@
 use crate::app::{App, Mode, Search};
 use crate::history::{Entry, Source};
 use crate::target::Kind;
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config as MatcherConfig, Matcher, Utf32Str};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use std::cell::RefCell;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
+const MATCH_STYLE: Style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+
+struct HighlightScratch {
+    matcher: Matcher,
+    buf: Vec<char>,
+    indices: Vec<u32>,
+}
+
+thread_local! {
+    static HIGHLIGHT_SCRATCH: RefCell<HighlightScratch> = RefCell::new(HighlightScratch {
+        matcher: Matcher::new(MatcherConfig::DEFAULT),
+        buf: Vec::new(),
+        indices: Vec::new(),
+    });
+}
 
 pub fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
@@ -141,20 +159,25 @@ fn footer_line(app: &App, width: u16) -> Line<'static> {
     if let (Some(e), Mode::Compose | Mode::Search(_)) = (&app.target_error, &app.mode) {
         return Line::styled(truncate_right(&one_line(&format!(" {e}")), w), Style::new().fg(Color::Yellow));
     }
-    let hints = match (&app.mode, w) {
-        (Mode::Compose, 88..) => {
+    let hints = match (&app.mode, app.enter_sends(), w) {
+        (Mode::Compose, true, 88..) => {
             " Enter send  S-Enter/A-Enter/C-j newline  C-o send w/o Enter  C-r history  C-z undo  Esc cancel"
         }
-        (Mode::Compose, 52..=87) => " Enter send  C-j nl  C-r hist  C-z undo  Esc cancel",
-        (Mode::Compose, _) => " Enter send  C-r hist  Esc quit",
-        (Mode::Search(_), 88..) => " type to filter  Up/Down select  Enter load into editor  Esc back",
-        (Mode::Search(_), 52..=87) => " filter  Up/Dn move  Enter load  Esc back",
-        (Mode::Search(_), _) => " Up/Dn  Enter load  Esc back",
-        (Mode::Confirm(_), 52..) => " y send  n cancel",
-        (Mode::Confirm(_), _) => " y send  n back",
-        (Mode::EnterRetry(_), 88..) => " Enter retry Enter only  Esc give up",
-        (Mode::EnterRetry(_), 52..=87) => " Enter retry  Esc give up",
-        (Mode::EnterRetry(_), _) => " Enter retry  Esc quit",
+        (Mode::Compose, true, 52..=87) => " Enter send  C-j nl  C-r hist  C-z undo  Esc cancel",
+        (Mode::Compose, true, _) => " Enter send  C-r hist  Esc quit",
+        (Mode::Compose, false, 88..) => {
+            " Enter paste  S-Enter/A-Enter/C-j newline  C-o send+Enter  C-r history  C-z undo  Esc cancel"
+        }
+        (Mode::Compose, false, 52..=87) => " Enter paste  C-j nl  C-o send+CR  C-r hist  Esc cancel",
+        (Mode::Compose, false, _) => " Enter paste  C-r hist  Esc quit",
+        (Mode::Search(_), _, 88..) => " type to filter  Up/Down/PgUp/PgDn select  Enter/Tab load  C-w word  Esc back",
+        (Mode::Search(_), _, 52..=87) => " filter  Up/Dn move  Enter/Tab load  Esc back",
+        (Mode::Search(_), _, _) => " Up/Dn  Enter load  Esc back",
+        (Mode::Confirm(_), _, 52..) => " y send  n cancel",
+        (Mode::Confirm(_), _, _) => " y send  n back",
+        (Mode::EnterRetry(_), _, 88..) => " Enter retry Enter only  Esc give up",
+        (Mode::EnterRetry(_), _, 52..=87) => " Enter retry  Esc give up",
+        (Mode::EnterRetry(_), _, _) => " Enter retry  Esc quit",
     };
     Line::styled(truncate_right(hints, w), DIM)
 }
@@ -163,11 +186,74 @@ pub fn editor_block() -> Block<'static> {
     Block::default().borders(Borders::ALL).title(" compose ")
 }
 
+fn compose_badge(app: &App) -> Option<String> {
+    if let Some((pos, total)) = app.browse_position() {
+        return Some(format!(" history {pos}/{total} "));
+    }
+    let sel = app.selection_chars();
+    if sel > 0 {
+        return Some(format!(" sel {sel}ch "));
+    }
+    let (lines, chars) = app.draft_stats();
+    if chars == 0 {
+        return (!app.enter_sends()).then(|| " paste-only ".to_string());
+    }
+    let suffix = if app.enter_sends() { "" } else { " · paste-only" };
+    if lines > 1 { Some(format!(" {lines}L · {chars}ch{suffix} ")) } else { Some(format!(" {chars}ch{suffix} ")) }
+}
+
 fn draw_editor(f: &mut Frame, area: Rect, app: &App) {
     // Render the real editor, not a clone: it records the scroll offset that
     // mouse positions are converted with.
     app.editor_area.set(editor_block().inner(area));
     f.render_widget(&app.editor, area);
+    if area.height >= 3
+        && area.width >= 32
+        && let Some(badge) = compose_badge(app)
+    {
+        let badge_w = badge.width();
+        // Leave clear breathing room past the left `" compose "` title and corners.
+        if badge_w + 14 <= usize::from(area.width)
+            && let Ok(w) = u16::try_from(badge_w)
+        {
+            let x = area.right().saturating_sub(1 + w);
+            f.render_widget(Paragraph::new(Line::styled(badge, DIM)), Rect::new(x, area.y, w, 1));
+        }
+    }
+}
+
+fn highlighted_spans(text: &str, pat: Option<&Pattern>, scratch: &mut HighlightScratch) -> Vec<Span<'static>> {
+    let Some(pat) = pat else {
+        return vec![Span::raw(text.to_owned())];
+    };
+    scratch.buf.clear();
+    scratch.indices.clear();
+    let haystack = Utf32Str::new(text, &mut scratch.buf);
+    if pat.indices(haystack, &mut scratch.matcher, &mut scratch.indices).is_none() || scratch.indices.is_empty() {
+        return vec![Span::raw(text.to_owned())];
+    }
+    scratch.indices.sort_unstable();
+    scratch.indices.dedup();
+    let mut spans = Vec::new();
+    let mut run = String::new();
+    let mut run_highlighted = false;
+    let mut idx_pos = 0;
+    for (ci, ch) in text.chars().enumerate() {
+        let matched = scratch.indices.get(idx_pos).is_some_and(|&m| m as usize == ci);
+        if matched {
+            idx_pos += 1;
+        }
+        if !run.is_empty() && matched != run_highlighted {
+            let chunk = std::mem::take(&mut run);
+            spans.push(if run_highlighted { Span::styled(chunk, MATCH_STYLE) } else { Span::raw(chunk) });
+        }
+        run_highlighted = matched;
+        run.push(ch);
+    }
+    if !run.is_empty() {
+        spans.push(if run_highlighted { Span::styled(run, MATCH_STYLE) } else { Span::raw(run) });
+    }
+    spans
 }
 
 fn first_line(e: &Entry) -> String {
@@ -190,37 +276,98 @@ fn draw_search(f: &mut Frame, area: Rect, s: &Search, app: &App) {
     let inner = block.inner(area);
     f.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
+        app.search_list_area.set(Rect::default());
         return;
     }
     let query_line = Line::from(vec![Span::styled("> ", DIM), Span::raw(s.query.clone())]);
     if inner.height == 1 {
+        app.search_list_area.set(Rect::default());
         f.render_widget(Paragraph::new(query_line), inner);
         return;
     }
-    let [q, list] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+    let selected_idx = s.selected.min(s.results.len().saturating_sub(1));
+    let selected_entry = s.results.get(selected_idx);
+    let show_preview = inner.height >= 9 && selected_entry.is_some_and(|e| e.text.contains('\n'));
+    let (q, list, preview_area) = if show_preview {
+        let [q, list, preview] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(4)]).areas(inner);
+        (q, list, Some(preview))
+    } else {
+        let [q, list] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+        (q, list, None)
+    };
     f.render_widget(Paragraph::new(query_line), q);
-    let avail = inner.width.saturating_sub(2) as usize;
-    let items: Vec<ListItem> = s
-        .results
-        .iter()
-        .map(|e| {
-            let tag = match e.source {
-                Source::Composer => "c",
-                Source::Ledger => "l",
-                Source::Shell => "s",
-            };
-            ListItem::new(Line::from(vec![
-                Span::styled(format!("{tag} "), DIM),
-                Span::raw(truncate_right(&one_line(&first_line(e)), avail)),
-            ]))
-        })
-        .collect();
-    let mut state = ListState::default().with_selected((!items.is_empty()).then_some(s.selected));
+    app.search_list_area.set(list);
+    if list.width == 0 || list.height == 0 {
+        return;
+    }
+    if s.results.is_empty() {
+        app.search_scroll_offset.set(0);
+        let msg = if s.query.trim().is_empty() { " No history yet" } else { " No matching history" };
+        f.render_widget(Paragraph::new(Line::styled(truncate_right(msg, usize::from(list.width)), DIM)), list);
+        return;
+    }
+    let height = usize::from(list.height);
+    let prev_offset = app.search_scroll_offset.get();
+    let offset = if selected_idx < prev_offset {
+        selected_idx
+    } else if selected_idx >= prev_offset + height {
+        selected_idx + 1 - height
+    } else {
+        prev_offset
+    }
+    .min(s.results.len().saturating_sub(height));
+    app.search_scroll_offset.set(offset);
+    let visible = &s.results[offset..(offset + height).min(s.results.len())];
+    let avail = usize::from(list.width).saturating_sub(2);
+    let target_cwd = app.target.cwd.as_deref();
+    let pat = (!s.query.trim().is_empty()).then(|| Pattern::parse(&s.query, CaseMatching::Smart, Normalization::Smart));
+
+    let items: Vec<ListItem> = HIGHLIGHT_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        visible
+            .iter()
+            .map(|e| {
+                let tag = match e.source {
+                    Source::Composer => "c",
+                    Source::Ledger => "l",
+                    Source::Shell => "s",
+                };
+                let same_cwd = target_cwd.is_some() && e.cwd.as_deref() == target_cwd;
+                let tag_style = if same_cwd {
+                    Style::new().fg(Color::Green)
+                } else if e.source == Source::Composer {
+                    Style::new().fg(Color::Cyan)
+                } else {
+                    DIM
+                };
+                let display = truncate_right(&one_line(&first_line(e)), avail);
+                let mut spans = Vec::with_capacity(4);
+                spans.push(Span::styled(format!("{tag} "), tag_style));
+                spans.extend(highlighted_spans(&display, pat.as_ref(), &mut scratch));
+                ListItem::new(Line::from(spans))
+            })
+            .collect()
+    });
+    let rel_selected = selected_idx.checked_sub(offset).filter(|&i| i < items.len());
+    let mut state = ListState::default().with_selected(rel_selected);
     f.render_stateful_widget(
         List::new(items).highlight_style(Style::new().add_modifier(Modifier::REVERSED)),
         list,
         &mut state,
     );
+
+    if let (Some(preview_rect), Some(entry)) = (preview_area, selected_entry) {
+        let total_lines = entry.text.lines().count();
+        let w = usize::from(preview_rect.width);
+        let sep_label = format!("── preview ({total_lines}L) ");
+        let sep_fill = "─".repeat(w.saturating_sub(sep_label.width()));
+        let mut preview_lines = vec![Line::styled(truncate_right(&format!("{sep_label}{sep_fill}"), w), DIM)];
+        for line in entry.text.lines().take(3) {
+            preview_lines.push(Line::raw(truncate_right(&one_line(line), w)));
+        }
+        f.render_widget(Paragraph::new(preview_lines), preview_rect);
+    }
 }
 
 fn draw_confirm(f: &mut Frame, area: Rect, lines: usize, reason: &str, enter: bool) {
@@ -443,5 +590,56 @@ mod tests {
         });
         let out_confirm = render(&app, 20, 5);
         assert!(out_confirm.contains("y:send n:back"), "{out_confirm}");
+    }
+
+    #[test]
+    fn compose_badge_and_no_enter_footer_hints_render_cleanly() {
+        let paths =
+            Paths { own: "/nonexistent/h.jsonl".into(), ledger_dir: "/nonexistent".into(), shell_files: vec![] };
+        let cfg = Config {
+            after: After::Close,
+            confirm: ConfirmMode::Auto,
+            enter: false,
+            enter_delay: Duration::ZERO,
+            agents: vec![],
+            paths,
+            record_history: true,
+        };
+        let mut target = TargetInfo::unknown();
+        target.name = "bash".into();
+        target.kind = Kind::Shell;
+        let mut app = App::new(cfg, target);
+        let empty_out = render(&app, 92, 8);
+        assert!(empty_out.contains("Enter paste"), "{empty_out}");
+        assert!(empty_out.contains("C-o send+Enter"), "{empty_out}");
+        assert!(empty_out.contains("paste-only"), "{empty_out}");
+
+        app.on_paste("line1\nline2");
+        let filled_out = render(&app, 64, 8);
+        assert!(filled_out.contains("2L · 11ch"), "{filled_out}");
+    }
+
+    #[test]
+    fn search_renders_multiline_preview_empty_state_and_highlights() {
+        let mut app = test_app("/home/u/x");
+        app.mode = Mode::Search(Search { query: "zzz".into(), selected: 0, results: vec![] });
+        let empty = render(&app, 50, 10);
+        assert!(empty.contains("No matching history"), "{empty}");
+
+        app.mode = Mode::Search(Search {
+            query: "echo".into(),
+            selected: 0,
+            results: vec![Entry {
+                ts: None,
+                source: Source::Composer,
+                cwd: Some("/home/u/x".into()),
+                text: "echo first\necho second\necho third".into(),
+            }],
+        });
+        let out = render(&app, 60, 14);
+        assert!(out.contains("preview (3L)"), "{out}");
+        assert!(out.contains("echo second"), "{out}");
+        assert!(out.contains("echo third"), "{out}");
+        assert!(app.search_list_area.get().height >= 3);
     }
 }

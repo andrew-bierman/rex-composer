@@ -74,6 +74,9 @@ pub struct App {
     pub quit: bool,
     cfg: Config,
     history: History,
+    /// False until the user opens search or browses with Up, keeping startup
+    /// free of disk I/O and shell-history parsing.
+    history_loaded: bool,
     /// Set by the file watcher; the history reloads lazily when search opens.
     pub history_dirty: Arc<AtomicBool>,
     browse: Option<Browse>,
@@ -90,6 +93,10 @@ pub struct App {
     pub clipboard: Box<dyn Clipboard>,
     /// The editor's text area (inside the border) as drawn last frame.
     pub editor_area: Cell<Rect>,
+    /// The search results list area as drawn last frame, for click-to-select.
+    pub search_list_area: Cell<Rect>,
+    /// Top visible index of the search results list as drawn last frame.
+    pub search_scroll_offset: Cell<usize>,
     /// A left-button drag that started in the editor is in progress.
     dragging: bool,
     /// Time, cell and run length of the last left press, for double/triple click.
@@ -119,7 +126,8 @@ impl App {
             status: None,
             target_error: None,
             quit: false,
-            history: History::load(&cfg.paths),
+            history: History::default(),
+            history_loaded: false,
             history_dirty: Arc::new(AtomicBool::new(false)),
             cfg,
             browse: None,
@@ -129,9 +137,44 @@ impl App {
             discard_armed: false,
             clipboard: Box::new(NullClipboard),
             editor_area: Cell::new(Rect::default()),
+            search_list_area: Cell::new(Rect::default()),
+            search_scroll_offset: Cell::new(0),
             dragging: false,
             last_click: None,
         }
+    }
+
+    pub fn enter_sends(&self) -> bool {
+        self.cfg.enter
+    }
+
+    /// 1-based `(position, total)` while browsing history with Up/Down.
+    pub fn browse_position(&self) -> Option<(usize, usize)> {
+        self.browse.as_ref().filter(|b| b.loaded == self.text()).map(|b| (b.idx + 1, self.history.entries.len().max(1)))
+    }
+
+    /// Character count of the current selection, or 0 when nothing is selected.
+    pub fn selection_chars(&self) -> usize {
+        let Some(((r0, c0), (r1, c1))) = self.editor.selection_range() else { return 0 };
+        if (r0, c0) == (r1, c1) {
+            return 0;
+        }
+        let lines = self.editor.lines();
+        if r0 == r1 {
+            return c1.saturating_sub(c0);
+        }
+        let mut total = lines.get(r0).map_or(0, |l| l.chars().count().saturating_sub(c0));
+        for row in (r0 + 1)..r1 {
+            total += 1 + lines.get(row).map_or(0, |l| l.chars().count());
+        }
+        total + 1 + c1
+    }
+
+    /// `(lines, chars)` for the current draft, or `(0, 0)` when empty.
+    pub fn draft_stats(&self) -> (usize, usize) {
+        let lines = self.editor.lines();
+        let chars: usize = lines.iter().map(|l| l.chars().count()).sum::<usize>() + lines.len().saturating_sub(1);
+        if chars == 0 { (0, 0) } else { (lines.len(), chars) }
     }
 
     pub fn paths(&self) -> &Paths {
@@ -322,6 +365,7 @@ impl App {
             Mode::Search(_) => match m.kind {
                 MouseEventKind::ScrollUp => self.move_selection(-1),
                 MouseEventKind::ScrollDown => self.move_selection(1),
+                MouseEventKind::Down(MouseButton::Left) => self.search_click(m.column, m.row),
                 _ => {}
             },
             // Clicks must never change the draft while a confirmation is up.
@@ -426,13 +470,15 @@ impl App {
         self.browse.as_ref().is_some_and(|b| b.loaded == self.text())
     }
 
-    /// Reload history if a source changed, keeping the browse position on the
-    /// same entry (indexes shift when entries are added or removed).
+    /// Reload history on first use or when a source changed, keeping the browse
+    /// position on the same entry (indexes shift when entries are added or removed).
     fn refresh_history(&mut self) {
-        if !self.history_dirty.swap(false, Ordering::Relaxed) {
+        let dirty = self.history_dirty.swap(false, Ordering::Relaxed);
+        if self.history_loaded && !dirty {
             return;
         }
         self.history = History::load(&self.cfg.paths);
+        self.history_loaded = true;
         if let Some(b) = &mut self.browse {
             let entries = &self.history.entries;
             b.idx = entries
@@ -445,7 +491,11 @@ impl App {
     fn browse_older(&mut self) {
         let (idx, draft) = if self.browsing() {
             let b = self.browse.as_ref().expect("browsing");
-            ((b.idx + 1).min(self.history.entries.len().saturating_sub(1)), b.draft.clone())
+            if b.idx + 1 >= self.history.entries.len() {
+                self.status = Some("Oldest history entry".into());
+                return;
+            }
+            (b.idx + 1, b.draft.clone())
         } else {
             self.browse = None;
             self.refresh_history();
@@ -641,6 +691,7 @@ impl App {
 
     fn open_search(&mut self) {
         self.refresh_history();
+        self.search_scroll_offset.set(0);
         let mut s = Search { query: String::new(), selected: 0, results: vec![] };
         self.refresh_results(&mut s);
         self.mode = Mode::Search(s);
@@ -656,8 +707,47 @@ impl App {
         let Mode::Search(mut s) = std::mem::replace(&mut self.mode, Mode::Compose) else { return };
         f(&mut s.query);
         s.selected = 0;
+        self.search_scroll_offset.set(0);
         self.refresh_results(&mut s);
         self.mode = Mode::Search(s);
+    }
+
+    fn load_selected_search(&mut self) {
+        let Mode::Search(s) = std::mem::replace(&mut self.mode, Mode::Compose) else { return };
+        if let Some(e) = s.results.get(s.selected) {
+            self.set_text(&e.text.clone());
+            self.editor.move_cursor(CursorMove::Bottom);
+            self.editor.move_cursor(CursorMove::End);
+            self.browse = None;
+        }
+    }
+
+    fn search_page_step(&self) -> isize {
+        (self.search_list_area.get().height as isize).saturating_sub(1).max(5)
+    }
+
+    fn search_click(&mut self, col: u16, row: u16) {
+        let area = self.search_list_area.get();
+        if !area.contains(Position::new(col, row)) {
+            return;
+        }
+        let idx = self.search_scroll_offset.get() + usize::from(row - area.y);
+        let valid = matches!(&self.mode, Mode::Search(s) if idx < s.results.len());
+        if !valid {
+            return;
+        }
+        let now = Instant::now();
+        let run = match self.last_click {
+            Some((t, c, r, n)) if c == col && r == row && now - t <= MULTI_CLICK => n.saturating_add(1),
+            _ => 1,
+        };
+        self.last_click = Some((now, col, row, run));
+        if let Mode::Search(s) = &mut self.mode {
+            s.selected = idx;
+        }
+        if run >= 2 {
+            self.load_selected_search();
+        }
     }
 
     fn search_key(&mut self, key: KeyEvent) {
@@ -665,20 +755,17 @@ impl App {
         match key.code {
             KeyCode::Esc => self.mode = Mode::Compose,
             KeyCode::Char('c' | 'r') if ctrl => self.mode = Mode::Compose,
-            KeyCode::Enter => {
-                let Mode::Search(s) = std::mem::replace(&mut self.mode, Mode::Compose) else { return };
-                if let Some(e) = s.results.get(s.selected) {
-                    self.set_text(&e.text.clone());
-                    self.editor.move_cursor(CursorMove::Bottom);
-                    self.editor.move_cursor(CursorMove::End);
-                    self.browse = None;
-                }
-            }
+            KeyCode::Enter | KeyCode::Tab => self.load_selected_search(),
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Char('p') if ctrl => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
             KeyCode::Char('n') if ctrl => self.move_selection(1),
+            KeyCode::PageUp => self.move_selection(-self.search_page_step()),
+            KeyCode::PageDown => self.move_selection(self.search_page_step()),
+            KeyCode::Home => self.jump_selection(0),
+            KeyCode::End => self.jump_selection(usize::MAX),
             KeyCode::Char('u') if ctrl => self.search_edit(|q| q.clear()),
+            KeyCode::Char('w') if ctrl => self.search_edit(delete_prev_word),
             KeyCode::Backspace => self.search_edit(|q| {
                 q.pop();
             }),
@@ -694,6 +781,12 @@ impl App {
         }
     }
 
+    fn jump_selection(&mut self, target: usize) {
+        if let Mode::Search(s) = &mut self.mode {
+            s.selected = target.min(s.results.len().saturating_sub(1));
+        }
+    }
+
     /// Entries the history holds, for the UI footer.
     pub fn history_len(&self) -> usize {
         self.history.entries.len()
@@ -702,6 +795,13 @@ impl App {
     pub fn ledger_skipped(&self) -> usize {
         self.history.ledger_skipped
     }
+}
+
+/// Remove trailing whitespace and the word before it (standard readline Ctrl+W).
+fn delete_prev_word(s: &mut String) {
+    let trimmed_ws = s.trim_end_matches(char::is_whitespace);
+    let new_len = trimmed_ws.rfind(char::is_whitespace).map_or(0, |idx| idx + 1);
+    s.truncate(new_len);
 }
 
 #[cfg(test)]
@@ -2220,5 +2320,77 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    }
+
+    #[test]
+    fn startup_loads_history_lazily_on_first_search_or_browse() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let own = dir.path().join("history.jsonl");
+        history::append_own(&own, "echo lazy", None).unwrap();
+        let mut a = app_in(&dir, After::Stay);
+        assert_eq!(a.history_len(), 0, "App::new does not touch disk before history is needed");
+        let rex = Mock::new(BASH, true);
+        a.on_key(key(KeyCode::Up, NONE), &rex);
+        assert_eq!(a.history_len(), 1);
+        assert_eq!(a.text(), "echo lazy");
+        assert_eq!(a.browse_position(), Some((1, 1)));
+        // Pressing Up at the oldest entry reports the boundary instead of silently repeating.
+        a.on_key(key(KeyCode::Up, NONE), &rex);
+        assert_eq!(a.status.as_deref(), Some("Oldest history entry"));
+    }
+
+    #[test]
+    fn search_supports_tab_load_page_home_end_ctrl_w_and_mouse_click() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let own = dir.path().join("history.jsonl");
+        for i in 0..12 {
+            history::append_own(&own, &format!("cmd-{i:02} alpha beta"), None).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut a = app_in(&dir, After::Stay);
+        let rex = Mock::new(BASH, true);
+        a.on_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL), &rex);
+        a.search_list_area.set(Rect::new(1, 3, 40, 6));
+        a.search_scroll_offset.set(0);
+
+        // PageDown / End / Home navigation
+        a.on_key(key(KeyCode::PageDown, NONE), &rex);
+        let Mode::Search(s) = &a.mode else { panic!("expected search") };
+        assert_eq!(s.selected, 5);
+        a.on_key(key(KeyCode::End, NONE), &rex);
+        let Mode::Search(s) = &a.mode else { panic!("expected search") };
+        assert_eq!(s.selected, 11);
+        a.on_key(key(KeyCode::Home, NONE), &rex);
+        let Mode::Search(s) = &a.mode else { panic!("expected search") };
+        assert_eq!(s.selected, 0);
+
+        // Single click selects row; double-click loads into editor
+        a.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 5));
+        let Mode::Search(s) = &a.mode else { panic!("expected search after single click") };
+        assert_eq!(s.selected, 2);
+        a.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 5));
+        assert!(matches!(a.mode, Mode::Compose));
+        assert_eq!(a.text(), "cmd-09 alpha beta");
+
+        // Ctrl+W deletes previous word in search query, Tab loads selection
+        a.on_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL), &rex);
+        type_str(&mut a, &rex, "cmd-03 alpha");
+        a.on_key(key(KeyCode::Char('w'), KeyModifiers::CONTROL), &rex);
+        let Mode::Search(s) = &a.mode else { panic!("expected search") };
+        assert_eq!(s.query, "cmd-03 ");
+        a.on_key(key(KeyCode::Tab, NONE), &rex);
+        assert!(matches!(a.mode, Mode::Compose));
+        assert_eq!(a.text(), "cmd-03 alpha beta");
+    }
+
+    #[test]
+    fn draft_stats_and_selection_chars_report_exact_counts() {
+        let (mut a, _d) = app(After::Stay);
+        assert_eq!(a.draft_stats(), (0, 0));
+        assert_eq!(a.selection_chars(), 0);
+        a.on_paste("hello\nworld");
+        assert_eq!(a.draft_stats(), (2, 11));
+        a.editor.select_all();
+        assert_eq!(a.selection_chars(), 11);
     }
 }
