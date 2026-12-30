@@ -22,6 +22,7 @@ jobs:
       unit: ${{ steps.unit.outcome }}
       e2e: ${{ steps.e2e.outcome }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain pins agree

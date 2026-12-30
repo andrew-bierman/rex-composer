@@ -1,3 +1,8 @@
+# Linux checks the packages on every trigger. macOS builds and tests them on pull
+# requests, on the tag and when started by hand, but not on a push to main: a merge
+# is tagged only after this workflow passes on that commit, and a hosted macOS runner
+# can take longer to start than everything else takes to run. A skipped job does not
+# fail the run.
 name: Pixel UI (Bun + PixelGUI)
 
 on:
@@ -17,9 +22,44 @@ on:
 permissions:
   contents: read
 
+# The event is part of the group: a run started by hand on main waits for macOS,
+# and the run for a push must not wait behind it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  pixel-ui:
+  # No LuaJIT here: ci.yml runs the Lua lint and plugin tests on Linux.
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Build and test rex-composer-pixel-web
+        working-directory: packages/rex-composer-pixel-web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+          bun test
+
+      - name: Typecheck, compile, and test rex-composer-pixel
+        working-directory: packages/rex-composer-pixel
+        run: |
+          bun install --frozen-lockfile --ignore-scripts
+          bun run typecheck
+          bun run build
+          bun test
+          git diff --exit-code src/assets.generated.ts
+
+  macos:
+    if: github.event_name != 'push'
     runs-on: macos-15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
