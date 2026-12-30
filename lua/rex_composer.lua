@@ -34,6 +34,7 @@ local defaults = {
   shell_history = nil,      -- shell history files to search instead of the defaults; {} for none
   no_shell_history = false, -- true: never read shell history files
   mouse = true,             -- false: leave mouse capture off (terminal-native selection)
+  wrap = true,              -- false: long lines scroll sideways instead of wrapping
   editor = "auto",          -- "auto", "builtin", "edit", "msedit", "micro", "fresh", or custom command
 }
 
@@ -138,6 +139,7 @@ function M.command(o, ctx)
     end
   end
   if o.mouse == false then cmd[#cmd + 1] = "--no-mouse" end
+  if o.wrap == false then cmd[#cmd + 1] = "--no-wrap" end
   if o.history_file and o.history_file ~= "" then cmd[#cmd + 1] = "--history-file"; cmd[#cmd + 1] = expand_home(o.history_file) end
   if o.editor and o.editor ~= "" then
     local ed = expand_home(o.editor)
@@ -307,7 +309,7 @@ end
 -- "false" is a true value in Lua, so a quoted boolean would do the opposite of
 -- what it says.
 local function validate_types(o)
-  for _, name in ipairs({ "transparent", "enter", "mouse", "no_history", "no_shell_history" }) do
+  for _, name in ipairs({ "transparent", "enter", "mouse", "wrap", "no_history", "no_shell_history" }) do
     if type(o[name]) ~= "boolean" then
       error("composer_open: " .. name .. " must be a boolean, got " .. type(o[name]), 0)
     end

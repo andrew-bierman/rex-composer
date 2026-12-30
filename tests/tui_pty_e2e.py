@@ -464,7 +464,7 @@ def cli_help_and_version(box):
     for flag in ("--help", "-h"):
         r = run_plain(box, [str(box.sidecar), flag])
         assert r.returncode == 0, r
-        for word in ("--target", "--session", "--after", "--confirm", "--no-enter", "--editor", "--no-mouse"):
+        for word in ("--target", "--session", "--after", "--confirm", "--no-enter", "--editor", "--no-mouse", "--no-wrap"):
             assert word in r.stdout, f"{flag}: {word} missing from help"
         assert r.stderr == ""
     cargo = re.search(r'^version = "([^"]+)"', (REPO / "Cargo.toml").read_text(), re.M).group(1)

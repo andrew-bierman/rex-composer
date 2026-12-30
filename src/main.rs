@@ -76,6 +76,9 @@ struct Args {
     /// Leave mouse capture off, so the terminal's own selection and copy work.
     #[arg(long)]
     no_mouse: bool,
+    /// Let long lines scroll sideways instead of wrapping them.
+    #[arg(long)]
+    no_wrap: bool,
     /// Editor mode: "auto", "builtin", "edit", "msedit", "micro", "fresh", or a custom command.
     #[arg(long, default_value = "auto")]
     editor: String,
@@ -170,6 +173,7 @@ fn main() -> Result<()> {
         },
         TargetInfo::unknown(),
     );
+    app.set_wrap(!args.no_wrap);
     app.on_target_update(first);
 
     // Keep the header current: poll the target's foreground process.

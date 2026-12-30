@@ -101,6 +101,7 @@ do
     ledger_dir = nil,
     no_history = false,
     mouse = true,
+    wrap = true,
     history_file = nil,
     editor = "auto",
   }
@@ -172,6 +173,7 @@ do
   )
 
   opts.mouse = false
+  opts.wrap = false
   opts.ledger_dir = "/data/ledger"
   opts.editor = "builtin"
   assert_list_eq(
@@ -188,6 +190,7 @@ do
       "--ledger-dir", "/data/ledger",
       "--no-history",
       "--no-mouse",
+      "--no-wrap",
       "--history-file", "/tmp/hist.jsonl",
       "--editor", "builtin",
     },
@@ -299,7 +302,7 @@ assert_throws(function() M.setup({ panel_bounds = { 0 / 0, 0, 0.5, 0.5 } }) end,
 assert_throws(function() M.setup({ ratio = 2 }) end, "ratio must be", "setup ratio")
 assert_throws(function() M.setup({ after = "cloze" }) end, "invalid after", "setup after")
 assert_throws(function() M.setup({ ledger_dir = 5 }) end, "ledger_dir must be a string", "setup ledger_dir")
-for _, name in ipairs({ "enter", "mouse", "no_history", "no_shell_history" }) do
+for _, name in ipairs({ "enter", "mouse", "wrap", "no_history", "no_shell_history" }) do
   assert_throws(function() M.setup({ [name] = "false" }) end, name .. " must be a boolean", "quoted " .. name)
 end
 for _, files in ipairs({ "~/.zsh_history", { zsh = "~/.zsh_history" }, { "/a", extra = "/b" } }) do
