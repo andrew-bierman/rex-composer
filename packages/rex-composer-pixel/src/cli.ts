@@ -5,7 +5,14 @@ import os from "node:os";
 import path from "node:path";
 import { activeDirFor, isActiveComposer, registerActive } from "./active";
 import { defaultHistoryFile } from "./history";
-import { isComposerProcess, isExecutableFile, RexCliTransport, type ConfirmMode } from "./rex";
+import {
+  isComposerProcess,
+  isExecutableFile,
+  RexCliTransport,
+  type ConfirmMode,
+  type Modes,
+  type ProcessReply,
+} from "./rex";
 import { startBridgeServer } from "./server";
 
 const VERSION = "0.1.0";
@@ -169,9 +176,17 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
   return parsed;
 }
 
-function findDirUpwards(startDir: string, predicate: (dir: string) => boolean): string | null {
+function findDirUpwards(
+  startDir: string,
+  predicate: (dir: string) => boolean,
+  visited?: Set<string>,
+): string | null {
   let dir = path.resolve(startDir);
   while (true) {
+    if (visited) {
+      if (visited.has(dir)) return null;
+      visited.add(dir);
+    }
     if (predicate(dir)) return dir;
     const parent = path.dirname(dir);
     if (parent === dir) return null;
@@ -189,19 +204,26 @@ export function getLegacyPixelBootstrapDir(): string {
   return path.join(dataHome, "rat-chat", "pixel");
 }
 
-function hasPixelPackage(pkgDir: string): boolean {
-  return fs.existsSync(path.join(pkgDir, "dist", "bootstrap.js"));
-}
-
 export function findPixelPackageDir(
   searchRoots: string[] = [path.dirname(process.execPath), import.meta.dir, process.cwd()],
+  exists: (p: string) => boolean = fs.existsSync,
 ): string {
   if (process.env.PIXEL_PACKAGE_DIR) {
     return path.resolve(process.env.PIXEL_PACKAGE_DIR);
   }
+  const visitedDirs = new Set<string>();
+  const checkedPkgs = new Set<string>();
+  const checkPkg = (pkgDir: string): boolean => {
+    const resolved = path.resolve(pkgDir);
+    if (checkedPkgs.has(resolved)) return false;
+    checkedPkgs.add(resolved);
+    return exists(path.join(pkgDir, "dist", "bootstrap.js"));
+  };
   for (const start of searchRoots) {
-    const found = findDirUpwards(start, (dir) =>
-      hasPixelPackage(path.join(dir, "node_modules", "@zenbu-labs", "pixel")),
+    const found = findDirUpwards(
+      start,
+      (dir) => checkPkg(path.join(dir, "node_modules", "@zenbu-labs", "pixel")),
+      visitedDirs,
     );
     if (found) {
       return path.join(found, "node_modules", "@zenbu-labs", "pixel");
@@ -216,7 +238,7 @@ export function findPixelPackageDir(
     "/usr/local/lib/node_modules/@zenbu-labs/pixel",
   ];
   for (const candidate of extraCandidates) {
-    if (hasPixelPackage(candidate)) {
+    if (checkPkg(candidate)) {
       return candidate;
     }
   }
@@ -311,18 +333,33 @@ function resolveElectronBinary(pixelPkgDir: string): string {
   return bin;
 }
 
-export function findJsRuntime(): string | null {
-  const pathEntries = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+export function findJsRuntime(
+  env: {
+    pathEnv?: string;
+    home?: string;
+    exists?: (p: string) => boolean;
+  } = {},
+): string | null {
+  const exists = env.exists ?? isExecutableFile;
+  const seen = new Set<string>();
+  const check = (candidate: string): boolean => {
+    const normalized = path.normalize(candidate);
+    if (seen.has(normalized)) return false;
+    seen.add(normalized);
+    return exists(candidate);
+  };
+
+  const pathEntries = (env.pathEnv ?? process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
   for (const name of ["bun", "node"]) {
     for (const dir of pathEntries) {
       const candidate = path.join(dir, name);
-      if (isExecutableFile(candidate)) {
+      if (check(candidate)) {
         return candidate;
       }
     }
   }
 
-  const home = os.homedir();
+  const home = env.home ?? os.homedir();
   const fallbacks = [
     path.join(home, ".bun", "bin", "bun"),
     "/opt/homebrew/bin/bun",
@@ -332,7 +369,7 @@ export function findJsRuntime(): string | null {
     path.join(home, ".local", "share", "mise", "shims", "node"),
   ];
   for (const candidate of fallbacks) {
-    if (isExecutableFile(candidate)) {
+    if (check(candidate)) {
       return candidate;
     }
   }
@@ -351,7 +388,11 @@ function resolvePixelAppEntry(): string {
     path.resolve(import.meta.dir, "../dist/pixel-app.js"),
     path.resolve(process.cwd(), "dist/pixel-app.js"),
   ];
+  const seen = new Set<string>();
   for (const candidate of candidates) {
+    const resolved = path.resolve(candidate);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
     if (fs.existsSync(candidate)) return candidate;
   }
   throw new Error(
@@ -488,16 +529,29 @@ async function main(): Promise<number> {
   }
 
   const transport = new RexCliTransport(session, target);
+  let initialProcessReply: ProcessReply | undefined;
+  let initialModes: Modes | undefined;
   if (parsed.command === "open") {
-    const proc = await transport.process().catch(() => ({}));
     // macOS `login` can hide the composer's name in `process`, so look for the
-    // marker a running composer leaves too.
+    // marker a running composer leaves too. Checking the local marker first
+    // avoids spawning `rex` at all when a live composer owns `target`.
     const activeDir = activeDirFor(parsed.historyFile ?? defaultHistoryFile());
-    if (isComposerProcess(proc) || isActiveComposer(activeDir, target)) {
+    if (isActiveComposer(activeDir, target)) {
       throw new Error(
         `target ${target} is another rex-composer; run the action from the pane you want to type into`,
       );
     }
+    const [proc, modes] = await Promise.all([
+      transport.process().catch(() => ({})),
+      transport.modes().catch(() => ({ bracketedPaste: false })),
+    ]);
+    if (isComposerProcess(proc)) {
+      throw new Error(
+        `target ${target} is another rex-composer; run the action from the pane you want to type into`,
+      );
+    }
+    initialProcessReply = proc;
+    initialModes = modes;
     if (process.env.REX_BLOCK) {
       const release = registerActive(activeDir, process.env.REX_BLOCK);
       // Every way out below ends in `process.exit`.
@@ -520,6 +574,8 @@ async function main(): Promise<number> {
     historyFile: parsed.historyFile,
     noHistory: parsed.noHistory,
     port: parsed.port,
+    initialProcessReply,
+    initialModes,
     onRequestClose: () => {
       killHost?.();
     },

@@ -612,6 +612,7 @@ describe("compiled CLI against a fake rex, over real HTTP", () => {
     expect(live.code).toBe(1);
     expect(live.stderr).toContain("is another rex-composer");
     expect(fs.existsSync(marker)).toBe(true);
+    expect(box.calls()).toEqual([]);
 
     const gone = Bun.spawnSync(["true"]).pid;
     fs.writeFileSync(marker, String(gone));
@@ -657,6 +658,17 @@ describe("compiled CLI against a fake rex, over real HTTP", () => {
     expect(host.args[3]).toBe(host.envUrl);
     expect(host.args.slice(4)).toEqual(["--theme", "nord"]);
     expect(box.pastes()).toEqual(["from the host"]);
+    const methodCalls = (method: string) =>
+      box.calls().filter((c) => {
+        try {
+          return (JSON.parse(c.stdin) as { method?: string }).method === method;
+        } catch {
+          return false;
+        }
+      });
+    // One initial probe on open + one fresh probe on /api/submit (no duplicate startup probe).
+    expect(methodCalls("process").length).toBe(2);
+    expect(methodCalls("modes").length).toBe(2);
     expect(box.calls().at(-1)?.argv[4]).toBe("session.focus_block");
     expect(await portIsFree(Number(new URL(host.envUrl).port))).toBe(true);
   });

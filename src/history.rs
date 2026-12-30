@@ -402,11 +402,21 @@ fn parse_shell_file(path: &Path) -> Vec<Entry> {
     parse_shell_bytes(path, bytes)
 }
 
+/// Highest `v` this reader understands for composer-owned history records.
+const SUPPORTED_OWN_SCHEMA: u32 = 1;
+
+fn saved_to_entry(s: Saved) -> Option<Entry> {
+    if s.v > SUPPORTED_OWN_SCHEMA || !s.ts.is_finite() || s.text.trim().is_empty() {
+        return None;
+    }
+    Some(Entry { text: s.text, ts: Some(s.ts), cwd: s.cwd, source: Source::Composer })
+}
+
 fn parse_own_bytes(bytes: &[u8]) -> Vec<Entry> {
     bytes
         .split(|&b| b == b'\n')
-        .filter_map(|l| serde_json::from_slice::<Saved>(l).ok())
-        .map(|s| Entry { text: s.text, ts: Some(s.ts), cwd: s.cwd, source: Source::Composer })
+        .filter(|l| !l.trim_ascii().is_empty())
+        .filter_map(|l| serde_json::from_slice::<Saved>(l).ok().and_then(saved_to_entry))
         .collect()
 }
 
@@ -1155,5 +1165,43 @@ mod tests {
         let out = unmetafy_owned(plain);
         assert_eq!(out.as_ptr(), ptr, "plain bytes reuse the existing allocation");
         assert_eq!(unmetafy_owned(b"a\xc3\x83\x80b".to_vec()), "a\u{e0}b".as_bytes());
+    }
+
+    #[test]
+    fn read_own_skips_future_schema_non_finite_ts_and_blank_entries() {
+        let dir = tmp();
+        let p = dir.path().join("history.jsonl");
+        std::fs::write(
+            &p,
+            concat!(
+                "\n",
+                "{\"v\":1,\"ts\":10.0,\"text\":\"echo keep\",\"cwd\":null}\n",
+                "{\"v\":2,\"ts\":20.0,\"text\":\"echo future\",\"cwd\":null}\n",
+                "{\"v\":1,\"ts\":30.0,\"text\":\"\",\"cwd\":null}\n",
+                "{\"v\":1,\"ts\":40.0,\"text\":\"   \\n\\t \",\"cwd\":null}\n",
+                "{\"v\":1,\"ts\":1e400,\"text\":\"echo overflow\",\"cwd\":null}\n",
+                "{\"v\":1,\"ts\":50.0,\"text\":\"git status\",\"cwd\":\"/repo\"}\n",
+            ),
+        )
+        .unwrap();
+        let got = read_own(&p);
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].text.as_str(), got[0].ts, got[0].cwd.as_deref()), ("echo keep", Some(10.0), None));
+        assert_eq!((got[1].text.as_str(), got[1].ts, got[1].cwd.as_deref()), ("git status", Some(50.0), Some("/repo")));
+
+        for bad in [
+            Saved { v: 2, ts: 1.0, text: "future".into(), cwd: None },
+            Saved { v: 1, ts: f64::NAN, text: "nan".into(), cwd: None },
+            Saved { v: 1, ts: f64::INFINITY, text: "inf".into(), cwd: None },
+            Saved { v: 1, ts: f64::NEG_INFINITY, text: "neg-inf".into(), cwd: None },
+            Saved { v: 1, ts: 1.0, text: " \t\n ".into(), cwd: None },
+        ] {
+            assert!(saved_to_entry(bad).is_none());
+        }
+        let ok = saved_to_entry(Saved { v: 1, ts: 42.0, text: "ok".into(), cwd: Some("/w".into()) });
+        assert_eq!(
+            ok,
+            Some(Entry { text: "ok".into(), ts: Some(42.0), cwd: Some("/w".into()), source: Source::Composer })
+        );
     }
 }
