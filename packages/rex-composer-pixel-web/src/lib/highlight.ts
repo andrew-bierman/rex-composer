@@ -38,10 +38,10 @@ export function previewHtml(highlightedHtml: string, text: string): string {
 }
 
 /**
- * A draft up to this size is coloured without a delay: it costs less than a
- * frame, so the colours may follow the typing.
+ * A draft up to this size is coloured without a delay: it costs a fraction of
+ * a frame, so the colours may follow the typing.
  */
-export const HIGHLIGHT_INSTANT_BYTES = 4096;
+export const HIGHLIGHT_INSTANT_BYTES = 2048;
 
 /**
  * How long the typing has to pause before a big draft is coloured. The colour
@@ -104,7 +104,8 @@ export function createHighlightScheduler(
     const request = pending;
     pending = null;
     if (disposed || !request) return;
-    run(request)
+    Promise.resolve()
+      .then(() => run(request))
       .then((html) => {
         // A newer draft was asked for while this one was being coloured: these
         // colours belong to text that is no longer on screen.

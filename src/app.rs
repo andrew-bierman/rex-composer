@@ -92,6 +92,10 @@ pub struct App {
     pub editor_area: Cell<Rect>,
     /// A left-button drag that started in the editor is in progress.
     dragging: bool,
+    /// The search result list as drawn last frame: its area and first visible
+    /// entry. The offset goes back into the next draw, so a click selects the row
+    /// under the pointer without scrolling another one there.
+    pub results_view: Cell<(Rect, usize)>,
     /// Time, cell and run length of the last left press, for double/triple click.
     last_click: Option<(Instant, u16, u16, u8)>,
 }
@@ -100,20 +104,37 @@ pub struct App {
 const WHEEL_ROWS: i16 = 3;
 const MULTI_CLICK: Duration = Duration::from_millis(400);
 
-pub fn new_editor() -> TextArea<'static> {
+/// `enter`: whether plain Enter also presses Enter in the target.
+pub fn new_editor(enter: bool) -> TextArea<'static> {
     let mut ed = TextArea::default();
     ed.set_cursor_line_style(Style::default());
     ed.set_block(crate::ui::editor_block());
     // Fixed fg and bg so the highlight reads on dark and light terminals alike.
     ed.set_selection_style(Style::new().fg(Color::White).bg(Color::Indexed(25)));
-    ed.set_placeholder_text("Type a command or prompt. Enter sends, Shift+Enter adds a line, Ctrl+R searches history.");
+    let does = if enter { "sends" } else { "pastes" };
+    ed.set_placeholder_text(format!(
+        "Type a command or prompt. Enter {does}, Shift+Enter adds a line, Ctrl+R searches history."
+    ));
     ed
+}
+
+/// The letter of a plain `Ctrl+letter`, whatever its case: with Caps Lock on, a
+/// terminal may report `Ctrl+R` as `R`. With Shift held it is another shortcut.
+fn ctrl_letter(key: &KeyEvent) -> Option<char> {
+    match key.code {
+        KeyCode::Char(c)
+            if key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::SHIFT) =>
+        {
+            Some(c.to_ascii_lowercase())
+        }
+        _ => None,
+    }
 }
 
 impl App {
     pub fn new(cfg: Config, target: TargetInfo) -> Self {
         Self {
-            editor: new_editor(),
+            editor: new_editor(cfg.enter),
             mode: Mode::Compose,
             target,
             status: None,
@@ -130,12 +151,18 @@ impl App {
             clipboard: Box::new(NullClipboard),
             editor_area: Cell::new(Rect::default()),
             dragging: false,
+            results_view: Cell::new((Rect::default(), 0)),
             last_click: None,
         }
     }
 
     pub fn paths(&self) -> &Paths {
         &self.cfg.paths
+    }
+
+    /// False with `--no-enter`: plain Enter only pastes, and Ctrl+O sends.
+    pub fn enter_sends(&self) -> bool {
+        self.cfg.enter
     }
 
     pub fn agents(&self) -> &[String] {
@@ -240,14 +267,14 @@ impl App {
             // Newline: shift+enter arrives as a kitty-protocol key; alt+enter and
             // ctrl+j are the fallbacks that every terminal can send.
             KeyCode::Enter if shift || alt => self.newline(),
-            KeyCode::Char('j') if ctrl => self.newline(),
+            _ if ctrl_letter(&key) == Some('j') => self.newline(),
             KeyCode::Enter => self.submit(self.cfg.enter, rex),
-            KeyCode::Char('o') if ctrl => self.submit(!self.cfg.enter, rex),
-            KeyCode::Char('r') if ctrl => self.open_search(),
-            KeyCode::Char('z') if ctrl && !shift => {
+            _ if ctrl_letter(&key) == Some('o') => self.submit(!self.cfg.enter, rex),
+            _ if ctrl_letter(&key) == Some('r') => self.open_search(),
+            _ if ctrl_letter(&key) == Some('z') && !alt => {
                 self.editor.undo();
             }
-            KeyCode::Char('y') if ctrl => {
+            _ if ctrl_letter(&key) == Some('y') => {
                 self.editor.redo();
             }
             KeyCode::Char('z' | 'Z') if (ctrl && shift) || alt => {
@@ -322,6 +349,7 @@ impl App {
             Mode::Search(_) => match m.kind {
                 MouseEventKind::ScrollUp => self.move_selection(-1),
                 MouseEventKind::ScrollDown => self.move_selection(1),
+                MouseEventKind::Down(MouseButton::Left) => self.click_result(m),
                 _ => {}
             },
             // Clicks must never change the draft while a confirmation is up.
@@ -353,6 +381,37 @@ impl App {
         self.jump((row, to));
     }
 
+    /// Count this left press: 1, or 2 and 3 for quick repeats on the same cell.
+    fn click_run(&mut self, m: MouseEvent) -> u8 {
+        let now = Instant::now();
+        let run = match self.last_click {
+            Some((t, c, r, n)) if n < 3 && c == m.column && r == m.row && now - t <= MULTI_CLICK => n + 1,
+            _ => 1,
+        };
+        self.last_click = Some((now, m.column, m.row, run));
+        run
+    }
+
+    /// A click selects a result, a double click loads it. Neither sends.
+    fn click_result(&mut self, m: MouseEvent) {
+        let (area, offset) = self.results_view.get();
+        if !area.contains(Position::new(m.column, m.row)) {
+            return;
+        }
+        let row = offset + usize::from(m.row - area.y);
+        let run = self.click_run(m);
+        let Mode::Search(s) = &mut self.mode else { return };
+        if row >= s.results.len() {
+            return;
+        }
+        // The first click may have been on another entry, if a key moved the list between.
+        let again = s.selected == row;
+        s.selected = row;
+        if run >= 2 && again {
+            self.load_selected();
+        }
+    }
+
     fn compose_mouse(&mut self, m: MouseEvent) {
         if matches!(m.kind, MouseEventKind::Down(_)) {
             self.disarm_discard();
@@ -362,12 +421,7 @@ impl App {
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) if inside => {
                 let pos = self.data_at(m.column, m.row);
-                let now = Instant::now();
-                let run = match self.last_click {
-                    Some((t, c, r, n)) if n < 3 && c == m.column && r == m.row && now - t <= MULTI_CLICK => n + 1,
-                    _ => 1,
-                };
-                self.last_click = Some((now, m.column, m.row, run));
+                let run = self.click_run(m);
                 self.dragging = false;
                 let line: Vec<char> = self.editor.lines()[usize::from(pos.0)].chars().collect();
                 let len = line.len() as u16;
@@ -445,7 +499,12 @@ impl App {
     fn browse_older(&mut self) {
         let (idx, draft) = if self.browsing() {
             let b = self.browse.as_ref().expect("browsing");
-            ((b.idx + 1).min(self.history.entries.len().saturating_sub(1)), b.draft.clone())
+            if b.idx + 1 >= self.history.entries.len() {
+                // Loading the same entry again would only add an undo step.
+                self.status = Some("This is the oldest history entry".into());
+                return;
+            }
+            (b.idx + 1, b.draft.clone())
         } else {
             self.browse = None;
             self.refresh_history();
@@ -527,7 +586,7 @@ impl App {
                 self.send_confirmed(plan, rex);
             }
             KeyCode::Char('n' | 'N') | KeyCode::Esc => self.mode = Mode::Compose,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.mode = Mode::Compose,
+            _ if ctrl_letter(&key) == Some('c') => self.mode = Mode::Compose,
             _ => {}
         }
     }
@@ -624,7 +683,7 @@ impl App {
         match self.cfg.after {
             After::Close => self.cancel(rex),
             After::Stay => {
-                self.editor = new_editor();
+                self.editor = new_editor(self.cfg.enter);
                 let lines = plan.text.lines().count();
                 self.status = Some(match history_note {
                     None if plan.stripped > 0 => {
@@ -643,7 +702,15 @@ impl App {
         self.refresh_history();
         let mut s = Search { query: String::new(), selected: 0, results: vec![] };
         self.refresh_results(&mut s);
+        self.reset_results_view();
         self.mode = Mode::Search(s);
+    }
+
+    /// Back to the top of the list. A click before the next draw hits nothing,
+    /// and one from before does not count toward a double click on a new list.
+    fn reset_results_view(&mut self) {
+        self.results_view.set((Rect::default(), 0));
+        self.last_click = None;
     }
 
     fn refresh_results(&self, s: &mut Search) {
@@ -657,28 +724,51 @@ impl App {
         f(&mut s.query);
         s.selected = 0;
         self.refresh_results(&mut s);
+        self.reset_results_view();
         self.mode = Mode::Search(s);
+    }
+
+    /// Put the selected entry in the editor and leave the search.
+    fn load_selected(&mut self) {
+        let Mode::Search(s) = std::mem::replace(&mut self.mode, Mode::Compose) else { return };
+        // A third quick click lands in the editor, where it must not select the line.
+        self.last_click = None;
+        if let Some(e) = s.results.get(s.selected) {
+            self.set_text(&e.text);
+            self.editor.move_cursor(CursorMove::Bottom);
+            self.editor.move_cursor(CursorMove::End);
+            self.browse = None;
+        }
     }
 
     fn search_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // One row stays in view, as in a pager.
+        let page = (self.results_view.get().0.height as isize - 1).max(1);
+        match ctrl_letter(&key) {
+            Some('c' | 'r') => return self.mode = Mode::Compose,
+            Some('p') => return self.move_selection(-1),
+            Some('n') => return self.move_selection(1),
+            Some('u') => return self.search_edit(|q| q.clear()),
+            Some('w') => {
+                return self.search_edit(|q| {
+                    let kept = q.trim_end().rfind(char::is_whitespace);
+                    // Keep the space itself, so the next word can be typed right away.
+                    let end = kept.map_or(0, |i| i + q[i..].chars().next().map_or(0, char::len_utf8));
+                    q.truncate(end);
+                });
+            }
+            _ => {}
+        }
         match key.code {
             KeyCode::Esc => self.mode = Mode::Compose,
-            KeyCode::Char('c' | 'r') if ctrl => self.mode = Mode::Compose,
-            KeyCode::Enter => {
-                let Mode::Search(s) = std::mem::replace(&mut self.mode, Mode::Compose) else { return };
-                if let Some(e) = s.results.get(s.selected) {
-                    self.set_text(&e.text.clone());
-                    self.editor.move_cursor(CursorMove::Bottom);
-                    self.editor.move_cursor(CursorMove::End);
-                    self.browse = None;
-                }
-            }
+            KeyCode::Enter => self.load_selected(),
             KeyCode::Up => self.move_selection(-1),
-            KeyCode::Char('p') if ctrl => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
-            KeyCode::Char('n') if ctrl => self.move_selection(1),
-            KeyCode::Char('u') if ctrl => self.search_edit(|q| q.clear()),
+            KeyCode::PageUp => self.move_selection(-page),
+            KeyCode::PageDown => self.move_selection(page),
+            KeyCode::Home => self.move_selection(-(MAX_RESULTS as isize)),
+            KeyCode::End => self.move_selection(MAX_RESULTS as isize),
             KeyCode::Backspace => self.search_edit(|q| {
                 q.pop();
             }),
@@ -1505,6 +1595,136 @@ mod tests {
         assert!(matches!(a.mode, Mode::Compose));
         assert_eq!(a.text(), "cargo build --release");
         assert!(rex.calls().is_empty(), "loading from history never sends");
+    }
+
+    const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+
+    /// An app whose history holds `texts`, newest first.
+    fn app_with_history(texts: &[&str]) -> (App, tempfile::TempDir) {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let own: String = texts
+            .iter()
+            .enumerate()
+            .map(|(i, t)| format!("{}\n", serde_json::json!({"v": 1, "ts": 1000 - i, "text": t, "cwd": null})))
+            .collect();
+        std::fs::write(dir.path().join("history.jsonl"), own).unwrap();
+        (app_in(&dir, After::Stay), dir)
+    }
+
+    fn search(a: &App) -> &Search {
+        let Mode::Search(s) = &a.mode else { panic!("not searching") };
+        s
+    }
+
+    #[test]
+    fn search_moves_by_page_and_to_the_ends() {
+        let texts: Vec<String> = (0..30).map(|i| format!("cmd {i}")).collect();
+        let (mut a, _d) = app_with_history(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+        let rex = Mock::new(BASH, true);
+        a.on_key(key(KeyCode::Char('r'), CTRL), &rex);
+        a.results_view.set((Rect::new(1, 3, 40, 8), 0));
+        for (code, expected) in [
+            (KeyCode::PageDown, 7),
+            (KeyCode::PageDown, 14),
+            (KeyCode::PageUp, 7),
+            (KeyCode::End, 29),
+            (KeyCode::PageDown, 29),
+            (KeyCode::Home, 0),
+            (KeyCode::PageUp, 0),
+        ] {
+            a.on_key(key(code, NONE), &rex);
+            assert_eq!(search(&a).selected, expected, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_w_deletes_the_last_word_of_the_query() {
+        let (mut a, _d) = app_with_history(&["git commit"]);
+        let rex = Mock::new(BASH, true);
+        a.on_key(key(KeyCode::Char('r'), CTRL), &rex);
+        type_str(&mut a, &rex, "git  \u{e9}t\u{e9}\u{3000}com ");
+        for expected in ["git  \u{e9}t\u{e9}\u{3000}", "git  ", "", ""] {
+            a.on_key(key(KeyCode::Char('w'), CTRL), &rex);
+            assert_eq!(search(&a).query, expected);
+        }
+        assert_eq!(search(&a).results.len(), 1, "the results follow the query");
+    }
+
+    #[test]
+    fn a_click_selects_a_result_and_a_double_click_loads_it() {
+        let (mut a, _d) = app_with_history(&["zero", "one", "two", "three", "four"]);
+        let rex = Mock::new(BASH, true);
+        a.on_key(key(KeyCode::Char('r'), CTRL), &rex);
+        // Scrolled by one: the first row shows entry 1.
+        a.results_view.set((Rect::new(1, 3, 40, 6), 1));
+        click(&mut a, (5, 4));
+        assert_eq!(search(&a).selected, 2);
+        for outside in [(5, 2), (0, 4), (5, 9), (5, 8)] {
+            click(&mut a, outside); // query line, border, below, and an empty row
+            assert_eq!(search(&a).selected, 2, "{outside:?}");
+        }
+        click(&mut a, (5, 5));
+        assert!(matches!(a.mode, Mode::Search(_)), "one click does not load");
+        click(&mut a, (5, 5));
+        assert!(matches!(a.mode, Mode::Compose));
+        assert_eq!(a.text(), "three");
+        assert!(rex.calls().is_empty(), "a click never sends");
+        a.editor_area.set(Rect::new(1, 1, 40, 10));
+        click(&mut a, (5, 5));
+        assert!(!a.has_selection(), "a third click does not select the loaded line");
+    }
+
+    #[test]
+    fn ctrl_shortcuts_work_with_caps_lock_on() {
+        let (mut a, _d) = app_with_history(&["alpha", "beta"]);
+        let rex = Mock::new(BASH, true);
+        let ctrl = |c| key(KeyCode::Char(c), CTRL);
+        type_str(&mut a, &rex, "x");
+        a.on_key(ctrl('J'), &rex);
+        assert_eq!(a.text(), "x\n");
+        a.on_key(ctrl('Z'), &rex);
+        assert_eq!(a.text(), "x");
+        a.on_key(ctrl('Y'), &rex);
+        assert_eq!(a.text(), "x\n");
+        a.on_key(ctrl('R'), &rex);
+        a.on_key(ctrl('N'), &rex);
+        assert_eq!(search(&a).selected, 1);
+        a.on_key(ctrl('P'), &rex);
+        assert_eq!(search(&a).selected, 0);
+        type_str(&mut a, &rex, "be");
+        a.on_key(ctrl('U'), &rex);
+        assert_eq!(search(&a).query, "");
+        a.on_key(ctrl('C'), &rex);
+        assert!(matches!(a.mode, Mode::Compose));
+        a.on_key(ctrl('O'), &rex);
+        assert_eq!(rex.calls(), ["paste:x"]);
+        // Shift is a different shortcut, not Caps Lock.
+        type_str(&mut a, &rex, "y");
+        a.on_key(key(KeyCode::Char('O'), CTRL | KeyModifiers::SHIFT), &rex);
+        assert_eq!(rex.calls(), ["paste:x"]);
+
+        let other = Mock::new(SLEEP, true);
+        a.on_key(key(KeyCode::Enter, NONE), &other);
+        assert!(matches!(a.mode, Mode::Confirm(_)));
+        a.on_key(ctrl('C'), &other);
+        assert!(matches!(a.mode, Mode::Compose));
+    }
+
+    #[test]
+    fn up_past_the_oldest_entry_says_so_and_adds_no_undo_step() {
+        let (mut a, _d) = app_with_history(&["second", "first"]);
+        let rex = Mock::new(BASH, true);
+        for _ in 0..2 {
+            a.on_key(key(KeyCode::Up, NONE), &rex);
+        }
+        assert_eq!((a.text().as_str(), &a.status), ("first", &None));
+        for _ in 0..3 {
+            a.on_key(key(KeyCode::Up, NONE), &rex);
+            assert_eq!(a.text(), "first");
+            assert!(a.status.as_ref().unwrap().contains("oldest"));
+        }
+        a.on_key(key(KeyCode::Down, NONE), &rex);
+        assert_eq!((a.text().as_str(), &a.status), ("second", &None));
     }
 
     #[test]
