@@ -35,6 +35,12 @@ const PLACEHOLDER_HTML = `<!doctype html>
 </html>
 `;
 
+const TEXT_ENCODER = new TextEncoder();
+const PLACEHOLDER_ASSET: ResolvedAsset = {
+  mime: "text/html; charset=utf-8",
+  body: TEXT_ENCODER.encode(PLACEHOLDER_HTML),
+};
+
 export function mimeForPath(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase();
   return MIME_TYPES[ext] ?? "application/octet-stream";
@@ -44,12 +50,13 @@ function decodeEmbedded(asset: EmbeddedAsset): ResolvedAsset {
   const body =
     asset.encoding === "base64"
       ? new Uint8Array(Buffer.from(asset.content, "base64"))
-      : new TextEncoder().encode(asset.content);
+      : TEXT_ENCODER.encode(asset.content);
   return { mime: asset.mime, body };
 }
 
 export function createAssetResolver(webDistDir?: string): (requestPath: string) => ResolvedAsset | null {
   const hasGenerated = Object.keys(GENERATED_ASSETS).length > 0;
+  const decodedCache = new Map<string, ResolvedAsset>();
   const distRoot = webDistDir
     ? path.resolve(webDistDir)
     : path.resolve(import.meta.dir, "../../rex-composer-pixel-web/dist");
@@ -62,8 +69,13 @@ export function createAssetResolver(webDistDir?: string): (requestPath: string) 
     }
 
     if (hasGenerated) {
+      const cached = decodedCache.get(cleanPath);
+      if (cached) return cached;
       const hit = GENERATED_ASSETS[cleanPath] ?? (requestPath === "/" ? GENERATED_ASSETS["/"] : undefined);
-      return hit ? decodeEmbedded(hit) : null;
+      if (!hit) return null;
+      const decoded = decodeEmbedded(hit);
+      decodedCache.set(cleanPath, decoded);
+      return decoded;
     }
 
     if (diskExists) {
@@ -84,10 +96,7 @@ export function createAssetResolver(webDistDir?: string): (requestPath: string) 
     }
 
     if (cleanPath === "/index.html") {
-      return {
-        mime: "text/html; charset=utf-8",
-        body: new TextEncoder().encode(PLACEHOLDER_HTML),
-      };
+      return PLACEHOLDER_ASSET;
     }
 
     return null;

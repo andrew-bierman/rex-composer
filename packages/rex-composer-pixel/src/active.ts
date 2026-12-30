@@ -53,7 +53,25 @@ export function registerActive(activeDir: string, blockId: string): () => void {
   try {
     // Runs before the first history write, so this creates the data directory.
     fs.mkdirSync(activeDir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(file, String(process.pid));
+    if (process.platform !== "win32") {
+      try {
+        if ((fs.statSync(activeDir).mode & 0o077) !== 0) {
+          fs.chmodSync(activeDir, 0o700);
+        }
+      } catch {
+        // Ignore chmod errors on non-standard filesystems
+      }
+    }
+    fs.writeFileSync(file, String(process.pid), { mode: 0o600 });
+    if (process.platform !== "win32") {
+      try {
+        if ((fs.statSync(file).mode & 0o077) !== 0) {
+          fs.chmodSync(file, 0o600);
+        }
+      } catch {
+        // Ignore chmod errors on non-standard filesystems
+      }
+    }
   } catch {
     return () => {};
   }
