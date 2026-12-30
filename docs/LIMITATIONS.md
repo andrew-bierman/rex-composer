@@ -20,8 +20,8 @@ All unit tests use a fake `rex` and fake pane output. The end-to-end tests (`scr
 
 ## Known limits
 
-- Backspace, Delete and the arrow keys work per code point, not per grapheme: Backspace on a joined emoji or an accented letter built from a combining mark removes one part of it.
-- A mouse click after a joined emoji (such as a family emoji) puts the cursor a few characters too far left, and clicks do not work past line or column 65,535.
+- Backspace, Delete, the arrow keys and clicks treat a joined emoji or a letter with a combining accent as one character. Word deletion (`Ctrl+W`, `Alt+D`) still works per code point: it can stop at a combining accent.
+- Clicks do not work past line or column 65,535, and past it Backspace, Delete and the arrow keys work per code point.
 - **The mouse is captured.** Terminal-native selection needs `Shift` (or `Option` on macOS terminals) held while dragging, or `mouse = false`. See [KEYS.md](KEYS.md).
 - Same session only. The sidecar talks to the server it started on. Remote servers (`-S`) and cross-session targets are not handled.
 - A paste lands after anything already typed at the target's prompt.
