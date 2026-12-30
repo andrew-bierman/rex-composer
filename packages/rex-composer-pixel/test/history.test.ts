@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { appendHistory, defaultHistoryFile, readHistory, shouldRecordHistory } from "../src/history";
+import { appendHistory, defaultHistoryFile, prependHistoryEntry, readHistory, shouldRecordHistory } from "../src/history";
 
 describe("composer history", () => {
   test("defaultHistoryFile matches rex-composer paths", () => {
@@ -145,5 +145,42 @@ describe("composer history", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("readHistory short-circuits from the tail without parsing older lines beyond limit", () => {
+    const base = path.join(os.homedir(), ".cache", "rex-pixel", "tmp");
+    fs.mkdirSync(base, { recursive: true });
+    const dir = fs.mkdtempSync(path.join(base, "hist-tail-"));
+    try {
+      const file = path.join(dir, "history.jsonl");
+      const lines = [
+        "{not-json-old",
+        JSON.stringify({ v: 1, ts: 1, text: "oldest", cwd: "/a" }),
+        JSON.stringify({ v: 1, ts: 2, text: "second", cwd: "/b" }),
+        JSON.stringify({ v: 1, ts: 3, text: "newest", cwd: "/c" }),
+        JSON.stringify({ v: 1, ts: 4, text: "second", cwd: "/d" }),
+      ];
+      fs.writeFileSync(file, `${lines.join("\n")}\n`, "utf8");
+      const top2 = readHistory(file, 2);
+      expect(top2.map((e) => e.text)).toEqual(["second", "newest"]);
+      expect(top2[0].cwd).toBe("/d");
+      expect(readHistory(file, 0)).toEqual([]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("prependHistoryEntry deduplicates, keeps newest first, and respects limit", () => {
+    const initial = [
+      { text: "b", ts: 2, cwd: "/b", source: "composer" as const },
+      { text: "a", ts: 1, cwd: "/a", source: "composer" as const },
+    ];
+    const deduped = prependHistoryEntry(initial, { text: "a", ts: 3, cwd: "/a2", source: "composer" }, 2);
+    expect(deduped.map((e) => [e.text, e.cwd])).toEqual([
+      ["a", "/a2"],
+      ["b", "/b"],
+    ]);
+    const capped = prependHistoryEntry(deduped, { text: "c", ts: 4, cwd: "/c", source: "composer" }, 2);
+    expect(capped.map((e) => e.text)).toEqual(["c", "a"]);
   });
 });

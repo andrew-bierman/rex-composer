@@ -238,23 +238,25 @@ export function resolveRexBin(
   return bin;
 }
 
+// C0 controls other than \n (0x0a) and \t (0x09), plus DEL (0x7f) and C1 (0x80-0x9f).
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional terminal control stripping
+const DISALLOWED_CONTROL_TEST_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional terminal control stripping
+const DISALLOWED_CONTROL_GLOBAL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
+
 /**
  * Remove ESC and every other C0 control character except `\n` and `\t`,
  * plus DEL (0x7f) and C1 controls (0x80-0x9f).
  */
 export function sanitize(text: string): { clean: string; removed: number } {
-  let removed = 0;
-  let clean = "";
-  for (const ch of text) {
-    const code = ch.codePointAt(0)!;
-    const isC0 = code < 0x20 && ch !== "\n" && ch !== "\t";
-    const isDelOrC1 = code === 0x7f || (code >= 0x80 && code <= 0x9f);
-    if (isC0 || isDelOrC1) {
-      removed += 1;
-    } else {
-      clean += ch;
-    }
+  if (!DISALLOWED_CONTROL_TEST_RE.test(text)) {
+    return { clean: text, removed: 0 };
   }
+  let removed = 0;
+  const clean = text.replace(DISALLOWED_CONTROL_GLOBAL_RE, () => {
+    removed += 1;
+    return "";
+  });
   return { clean, removed };
 }
 
@@ -354,13 +356,22 @@ function unwrapResult<T>(value: unknown): T {
 const CALL_LIMIT_MS = 10_000;
 
 export class RexCliTransport implements RexTransport {
+  private resolvedBin: string | null = null;
+
   constructor(
     public readonly session: string,
     public readonly target: string,
   ) {}
 
+  private rexBin(): string {
+    if (this.resolvedBin === null) {
+      this.resolvedBin = resolveRexBin("rex");
+    }
+    return this.resolvedBin;
+  }
+
   private run(args: string[], stdinData?: string): Promise<string> {
-    const bin = resolveRexBin("rex");
+    const bin = this.rexBin();
     return new Promise((resolve, reject) => {
       const child = spawn(bin, args, {
         stdio: [stdinData !== undefined ? "pipe" : "ignore", "pipe", "pipe"],

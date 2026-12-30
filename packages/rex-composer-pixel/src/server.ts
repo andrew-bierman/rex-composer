@@ -3,6 +3,7 @@ import { createAssetResolver } from "./assets";
 import {
   appendHistory,
   defaultHistoryFile,
+  prependHistoryEntry,
   readHistory,
   shouldRecordHistory,
   type HistoryEntry,
@@ -71,11 +72,10 @@ export interface BridgeServer {
   stop(closeActiveConnections?: boolean): void;
 }
 
-function timingSafeEqualStr(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+function timingSafeEqualBuf(candidate: string, expectedBuf: Buffer): boolean {
+  const bufA = Buffer.from(candidate, "utf8");
+  if (bufA.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(bufA, expectedBuf);
 }
 
 function parseCookies(header: string | null): Record<string, string> {
@@ -176,8 +176,11 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
 
   const sseClients = new Set<ReadableStreamDefaultController<Uint8Array>>();
   const encoder = new TextEncoder();
+  const keepaliveChunk = encoder.encode(": keepalive\n\n");
+  const tokenBuf = Buffer.from(token, "utf8");
 
   const broadcast = (event: string, data: unknown) => {
+    if (sseClients.size === 0) return;
     const chunk = encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     for (const ctrl of sseClients) {
       try {
@@ -189,10 +192,10 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
   };
 
   const keepaliveTimer = setInterval(() => {
-    const chunk = encoder.encode(": keepalive\n\n");
+    if (sseClients.size === 0) return;
     for (const ctrl of sseClients) {
       try {
-        ctrl.enqueue(chunk);
+        ctrl.enqueue(keepaliveChunk);
       } catch {
         sseClients.delete(ctrl);
       }
@@ -205,11 +208,11 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
     const reqOrigin = req.headers.get("Origin");
     if (reqOrigin && reqOrigin !== url.origin) return false;
     const headerToken = req.headers.get("X-Rex-Token");
-    if (headerToken && timingSafeEqualStr(headerToken, token)) return true;
+    if (headerToken && timingSafeEqualBuf(headerToken, tokenBuf)) return true;
     const cookieToken = parseCookies(req.headers.get("Cookie")).rex_composer_token;
-    if (cookieToken && timingSafeEqualStr(cookieToken, token)) return true;
+    if (cookieToken && timingSafeEqualBuf(cookieToken, tokenBuf)) return true;
     const queryToken = url.searchParams.get("token");
-    if (queryToken && timingSafeEqualStr(queryToken, token)) return true;
+    if (queryToken && timingSafeEqualBuf(queryToken, tokenBuf)) return true;
     return false;
   };
 
@@ -401,8 +404,10 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
         const record = () => {
           if (!shouldRecordHistory(plan.text, sentTo.kind, historyEnabled, sentModes.bracketedPaste)) return;
           try {
-            appendHistory(historyFile, plan.text, sentTo.cwd);
-            history = readHistory(historyFile);
+            const entry = appendHistory(historyFile, plan.text, sentTo.cwd);
+            if (entry) {
+              history = prependHistoryEntry(history, entry);
+            }
           } catch {
             // History write failure should not fail the send
           }

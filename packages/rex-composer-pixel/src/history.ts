@@ -39,8 +39,23 @@ export function defaultHistoryFile(
   return path.join(dataDir, "rex-composer", "history.jsonl");
 }
 
+export function prependHistoryEntry(
+  history: HistoryEntry[],
+  entry: HistoryEntry,
+  limit = 200,
+): HistoryEntry[] {
+  if (limit <= 0) return [];
+  const next: HistoryEntry[] = [entry];
+  for (const item of history) {
+    if (next.length >= limit) break;
+    if (item.text === entry.text) continue;
+    next.push(item);
+  }
+  return next;
+}
+
 export function readHistory(filePath: string, limit = 200): HistoryEntry[] {
-  if (!filePath) return [];
+  if (!filePath || limit <= 0) return [];
   let raw: string;
   try {
     // Reading a FIFO waits for a writer that may never come.
@@ -50,9 +65,13 @@ export function readHistory(filePath: string, limit = 200): HistoryEntry[] {
     return [];
   }
 
-  const parsed: HistoryEntry[] = [];
-  for (const line of raw.split("\n")) {
-    const trimmed = line.trim();
+  // Scan backwards from the end so large histories only JSON.parse enough tail
+  // lines to fill `limit` unique entries.
+  const lines = raw.split("\n");
+  const seen = new Set<string>();
+  const deduped: HistoryEntry[] = [];
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const trimmed = lines[i].trim();
     if (!trimmed) continue;
     let rec: SavedHistoryRecord | null;
     try {
@@ -65,22 +84,14 @@ export function readHistory(filePath: string, limit = 200): HistoryEntry[] {
     // Written by a newer version, whose fields may mean something else
     if (typeof rec.v === "number" && rec.v > 1) continue;
     if (typeof rec.text !== "string" || rec.text.trim() === "") continue;
-    parsed.push({
+    if (seen.has(rec.text)) continue;
+    seen.add(rec.text);
+    deduped.push({
       text: rec.text,
       ts: Number.isFinite(rec.ts) ? rec.ts : undefined,
       cwd: typeof rec.cwd === "string" ? rec.cwd : null,
       source: "composer",
     });
-  }
-
-  // Newest first, deduplicated by text
-  const seen = new Set<string>();
-  const deduped: HistoryEntry[] = [];
-  for (let i = parsed.length - 1; i >= 0; i -= 1) {
-    const item = parsed[i];
-    if (seen.has(item.text)) continue;
-    seen.add(item.text);
-    deduped.push(item);
     if (deduped.length >= limit) break;
   }
   return deduped;
@@ -106,8 +117,7 @@ export function shouldRecordHistory(
 }
 
 /** Whether the last line was torn: the file does not end in a newline. */
-function endsMidLine(fd: number): boolean {
-  const size = fs.fstatSync(fd).size;
+function endsMidLine(fd: number, size: number): boolean {
   if (size === 0) return false;
   const last = Buffer.alloc(1);
   fs.readSync(fd, last, 0, 1, size - 1);
@@ -118,14 +128,15 @@ export function appendHistory(
   filePath: string,
   text: string,
   cwd: string | null,
-): void {
+): HistoryEntry | null {
   const dir = path.dirname(filePath);
   if (dir && dir !== ".") {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
+  const ts = Date.now() / 1000;
   const rec = JSON.stringify({
     v: 1,
-    ts: Date.now() / 1000,
+    ts,
     text,
     cwd,
   });
@@ -134,10 +145,11 @@ export function appendHistory(
   try {
     // A history file pointed at /dev/null must not change the mode of the
     // device, and only a regular file has a last line to look at.
-    const regular = fs.fstatSync(fd).isFile();
+    const stat = fs.fstatSync(fd);
+    const regular = stat.isFile();
     // After a torn last line, start on a fresh line, or both records would be
     // unreadable. One write, so composers sending at once do not interleave.
-    fs.writeSync(fd, `${regular && endsMidLine(fd) ? "\n" : ""}${rec}\n`, undefined, "utf8");
+    fs.writeSync(fd, `${regular && endsMidLine(fd, stat.size) ? "\n" : ""}${rec}\n`, undefined, "utf8");
     if (regular && process.platform !== "win32") {
       try {
         fs.fchmodSync(fd, 0o600);
@@ -145,6 +157,7 @@ export function appendHistory(
         // Ignore chmod errors on non-standard filesystems
       }
     }
+    return regular ? { text, ts, cwd, source: "composer" } : null;
   } finally {
     fs.closeSync(fd);
   }
