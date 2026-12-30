@@ -866,13 +866,17 @@ def resizing_to_tiny_and_back_keeps_running(box):
         for rows, cols in [(1, 1), (2, 2), (3, 5), (1, 200), (60, 1), (4, 16), (5, 20), (7, 30), (300, 300), (24, 80)]:
             t.resize(rows, cols)
             t.alive(0.3)
-        # Modes change the layout too.
+        # Modes change the layout too. Wait for search mode to render before
+        # resizing so the resize exercises search layout (matching confirm
+        # below) and SIGWINCH does not race CTRL_R in crossterm's mio poll.
         t.send(CTRL_R)
+        t.see("history:")
         for rows, cols in [(1, 1), (3, 3), (2, 40), (24, 80)]:
             t.resize(rows, cols)
             t.alive(0.3)
         t.see("history:")
         t.send(ESC)
+        t.see("compose")
         box.target("process_sleep.json")
         t.send(ENTER)
         t.see("confirm")
