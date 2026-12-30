@@ -1,8 +1,9 @@
 //! Composer state and key handling. No terminal I/O here: everything goes
 //! through the `Rex` trait so the behaviour is unit-testable.
 
+mod grapheme;
+
 use crate::clipboard::{Clipboard, NullClipboard};
-use crate::grapheme;
 use crate::history::{self, Entry, History, Paths};
 use crate::rex::Rex;
 use crate::send::{self, ConfirmMode, Plan};
