@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Far above a normal call (milliseconds), so only a hung server reaches it.
@@ -108,17 +109,27 @@ pub trait Rex {
     fn focus_origin(&self) -> Result<()>;
 }
 
+#[derive(Clone)]
 pub struct RexCli {
     pub session: String,
     pub target: String,
+    bin: OnceLock<String>,
 }
 
 impl RexCli {
+    pub fn new(session: String, target: String) -> Self {
+        Self { session, target, bin: OnceLock::new() }
+    }
+
+    fn bin(&self) -> &str {
+        self.bin.get_or_init(|| resolve_rex_bin("rex"))
+    }
+
     /// Run `rex`, with `input` on its stdin so that it never shows in argv. An
     /// error means `rex` failed; its output is `None` when it could not be read
     /// to the end, which only matters to a caller that needs the reply.
     fn run(&self, args: &[&str], input: Option<&str>) -> Result<Option<String>> {
-        let mut cmd = Command::new(resolve_rex_bin("rex"));
+        let mut cmd = Command::new(self.bin());
         cmd.args(args);
         let what = || format!("rex {}", args.first().unwrap_or(&""));
         let out = proc::run(cmd, input.map(str::as_bytes), CALL_LIMIT).with_context(what)?;

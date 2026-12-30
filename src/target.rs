@@ -65,7 +65,7 @@ pub enum Kind {
     Unknown,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetInfo {
     pub kind: Kind,
     /// Foreground process name for display.
@@ -90,7 +90,9 @@ impl TargetInfo {
         let Some(cwd) = &self.cwd else { return "?".into() };
         match &self.home {
             Some(h) if cwd == h => "~".into(),
-            Some(h) if cwd.starts_with(&format!("{h}/")) => format!("~{}", &cwd[h.len()..]),
+            Some(h) if cwd.strip_prefix(h.as_str()).is_some_and(|rest| rest.starts_with('/')) => {
+                format!("~{}", &cwd[h.len()..])
+            }
             _ => cwd.clone(),
         }
     }
@@ -106,30 +108,53 @@ fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// File name without its last extension, lowercased: `/x/Claude.exe` -> `claude`.
-fn stem(path: &str) -> String {
-    let base = basename(path).to_lowercase();
+/// File name without its last extension, preserving original case: `/x/Claude.exe` -> `Claude`.
+fn stem_slice(path: &str) -> &str {
+    let base = basename(path);
     match base.rsplit_once('.') {
-        Some((s, _)) if !s.is_empty() => s.to_string(),
+        Some((s, _)) if !s.is_empty() => s,
         _ => base,
     }
 }
 
+/// Case-insensitive comparison against a pre-lowercased target string, avoiding
+/// heap allocation when the candidate is ASCII.
+fn eq_lowercased(candidate: &str, lower: &str) -> bool {
+    if candidate.is_ascii() { candidate.eq_ignore_ascii_case(lower) } else { candidate.to_lowercase() == lower }
+}
+
 fn is_shell(p: &Proc) -> bool {
-    p.name.as_deref().is_some_and(|name| SHELLS.contains(&stem(name.trim_start_matches('-')).as_str()))
+    p.name.as_deref().is_some_and(|name| {
+        let s = stem_slice(name.trim_start_matches('-'));
+        SHELLS.iter().any(|&shell| s.eq_ignore_ascii_case(shell))
+    })
+}
+
+fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let b = s.as_bytes();
+    let n = suffix.len();
+    (b.len() >= n && b[b.len() - n..].eq_ignore_ascii_case(suffix.as_bytes())).then(|| &s[..b.len() - n])
 }
 
 /// An installed npm package directory for the agent, such as
 /// `.../node_modules/@anthropic-ai/claude-code/cli.js` or `.../gemini-cli/...`.
 fn in_agent_package(script: &str, agent: &str) -> bool {
-    let parts: Vec<&str> = script.split('/').collect();
-    let Some(i) = parts.iter().rposition(|p| *p == "node_modules") else { return false };
-    // Directories between `node_modules` and the file. None when the path ends
-    // at `node_modules` itself: the range would run backwards.
-    let dirs = parts.get(i + 1..parts.len() - 1).unwrap_or_default();
-    dirs.iter().any(|dir| {
-        let d = dir.to_lowercase();
-        d == agent || d == format!("{agent}-code") || d == format!("{agent}-cli")
+    // Directories strictly between the last `node_modules` segment and the final
+    // file segment. Nothing matches when the path ends at `node_modules` itself.
+    let mut after_nm = None;
+    let mut segments = script.split('/');
+    while let Some(seg) = segments.next() {
+        if seg == "node_modules" {
+            after_nm = Some(segments.clone());
+        }
+    }
+    let Some(mut dirs) = after_nm else { return false };
+    // Drop the trailing file segment (if any).
+    let _ = dirs.next_back();
+    dirs.any(|dir| {
+        eq_lowercased(dir, agent)
+            || strip_ascii_suffix_ignore_case(dir, "-code").is_some_and(|p| eq_lowercased(p, agent))
+            || strip_ascii_suffix_ignore_case(dir, "-cli").is_some_and(|p| eq_lowercased(p, agent))
     })
 }
 
@@ -137,21 +162,21 @@ fn in_agent_package(script: &str, agent: &str) -> bool {
 /// `gemini_test.py` or `~/opencode-notes/x.js` must not count as an agent,
 /// because an agent match relaxes confirmation for multi-line sends.
 fn match_agent(p: &Proc, agents: &[String]) -> Option<String> {
-    let by_exe = [&p.name, &p.argv0].into_iter().flatten().map(|f| stem(f));
-    for t in by_exe {
-        if let Some(a) = agents.iter().find(|a| **a == t) {
+    for f in [&p.name, &p.argv0].into_iter().flatten() {
+        let s = stem_slice(f);
+        if let Some(a) = agents.iter().find(|a| eq_lowercased(s, a)) {
             return Some(a.clone());
         }
     }
     // Agents shipped as JS run as `node <script>`; only trust the script when
     // the interpreter is a JS runtime.
-    let interp = p.name.as_deref().map(stem).or_else(|| p.argv0.as_deref().map(stem))?;
-    if !JS_RUNTIMES.contains(&interp.as_str()) {
+    let interp = p.name.as_deref().map(stem_slice).or_else(|| p.argv0.as_deref().map(stem_slice))?;
+    if !JS_RUNTIMES.iter().any(|&rt| interp.eq_ignore_ascii_case(rt)) {
         return None;
     }
     let script = p.script.as_deref()?;
-    let s = stem(script);
-    agents.iter().find(|a| **a == s || in_agent_package(script, a)).cloned()
+    let s = stem_slice(script);
+    agents.iter().find(|a| eq_lowercased(s, a) || in_agent_package(script, a)).cloned()
 }
 
 /// True when the foreground (or child) process is a rex-composer itself, so a
@@ -161,7 +186,10 @@ pub fn is_composer(reply: &ProcessReply) -> bool {
     // bytes, hence "rex-composer-pi".
     const NAMES: [&str; 3] = ["rex-composer", "rex-composer-pixel", "rex-composer-pi"];
     [reply.foreground.as_ref(), reply.child.as_ref()].into_iter().flatten().any(|p| {
-        [&p.name, &p.argv0].into_iter().flatten().any(|f| NAMES.contains(&stem(f.trim_start_matches('-')).as_str()))
+        [&p.name, &p.argv0].into_iter().flatten().any(|f| {
+            let s = stem_slice(f.trim_start_matches('-'));
+            NAMES.iter().any(|&name| s.eq_ignore_ascii_case(name))
+        })
     })
 }
 
@@ -352,5 +380,33 @@ mod tests {
         }
         let script = parse(r#"{"foreground":{"name":"-zsh","script":"/tmp/foo.sh"}}"#);
         assert_eq!(classify(&script, &agents()).kind, Kind::Other);
+    }
+
+    #[test]
+    fn agent_package_handles_mixed_case_and_multibyte_dirs_without_panicking() {
+        assert_eq!(
+            agent_kind(r#"{"foreground":{"name":"node","script":"/opt/node_modules/@org/Claude-CODE/cli.js"}}"#),
+            Kind::Agent("claude".into())
+        );
+        assert_eq!(
+            agent_kind(r#"{"foreground":{"name":"node","script":"/opt/node_modules/caf\u00e9/Gemini-CLI/bin.js"}}"#),
+            Kind::Agent("gemini".into())
+        );
+        assert_eq!(
+            agent_kind(r#"{"foreground":{"name":"node","script":"/opt/node_modules/\u65e5\u672c/run.js"}}"#),
+            Kind::Other
+        );
+    }
+
+    #[test]
+    fn display_cwd_shortens_home_only_on_directory_boundary() {
+        let mut t = TargetInfo::unknown();
+        t.home = Some("/home/u".into());
+        t.cwd = Some("/home/u".into());
+        assert_eq!(t.display_cwd(), "~");
+        t.cwd = Some("/home/u/work".into());
+        assert_eq!(t.display_cwd(), "~/work");
+        t.cwd = Some("/home/user/work".into());
+        assert_eq!(t.display_cwd(), "/home/user/work");
     }
 }

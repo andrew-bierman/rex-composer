@@ -16,8 +16,8 @@ use anyhow::{Context, Result};
 use app::{After, App, Config};
 use clap::Parser;
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode,
+    KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use history::Paths;
@@ -118,7 +118,7 @@ fn main() -> Result<()> {
     agents.extend(args.agents.iter().map(|a| a.to_lowercase()));
 
     let active_dir = active_dir_for(&paths.own);
-    let rex = RexCli { session: args.session.clone(), target: args.target.clone() };
+    let rex = RexCli::new(args.session.clone(), args.target.clone());
     let probe = rex.process();
     // The hotkey pressed inside a composer targets that composer's block, which
     // is not this sidecar's own block, so the guard above cannot see it. On
@@ -174,7 +174,7 @@ fn main() -> Result<()> {
 
     // Keep the header current: poll the target's foreground process.
     let (tx, rx) = mpsc::channel();
-    let poller = RexCli { session: args.session, target: args.target };
+    let poller = rex.clone();
     let poll_agents = app.agents().to_vec();
     let poller_handle = std::thread::spawn(move || {
         let mut delay = Duration::from_secs(2);
@@ -215,10 +215,16 @@ fn refuse(msg: &str) -> ! {
     std::process::exit(1);
 }
 
+fn should_mark_history_dirty(kind: &notify::EventKind) -> bool {
+    !matches!(kind, notify::EventKind::Access(_))
+}
+
 fn watch(app: &App) -> Option<notify::RecommendedWatcher> {
     let flag = app.history_dirty.clone();
     let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if res.is_ok() {
+        if let Ok(ev) = res
+            && should_mark_history_dirty(&ev.kind)
+        {
             flag.store(true, Ordering::Relaxed);
         }
     })
@@ -416,6 +422,58 @@ fn watch_terminal_hangup(stop: Arc<AtomicBool>, draft: Arc<Mutex<String>>) {
 #[cfg(not(unix))]
 fn watch_terminal_hangup(_stop: Arc<AtomicBool>, _draft: Arc<Mutex<String>>) {}
 
+/// Maximum queued input events drained per frame before redrawing.
+const MAX_EVENTS_PER_FRAME: usize = 64;
+
+/// True when handling `ev` may block in a `rex` RPC or exit, so the rescue
+/// snapshot should be synced before dispatching it.
+fn may_submit_or_exit(ev: &Event) -> bool {
+    matches!(
+        ev,
+        Event::Key(k)
+            if k.kind != KeyEventKind::Release
+                && matches!(
+                    k.code,
+                    KeyCode::Enter
+                        | KeyCode::Esc
+                        | KeyCode::Char('o' | 'O' | 'y' | 'Y' | 'c' | 'C')
+                )
+    )
+}
+
+/// Apply one terminal event to `app`. Returns true when the UI needs a redraw.
+fn apply_event(app: &mut App, rex: &dyn Rex, ev: Event) -> bool {
+    match ev {
+        Event::Key(k) => {
+            if k.kind == KeyEventKind::Release {
+                return false;
+            }
+            app.on_key(k, rex);
+            true
+        }
+        Event::Paste(s) => {
+            app.on_paste(&s);
+            true
+        }
+        Event::Mouse(m) => {
+            app.on_mouse(m);
+            true
+        }
+        Event::Resize(_, _) => true,
+        _ => false,
+    }
+}
+
+/// Apply a background target refresh and report whether anything rendered changed.
+fn apply_target_update(app: &mut App, update: Result<TargetInfo, String>) -> bool {
+    let changed = match &update {
+        Ok(info) => app.target != *info || app.target_error.is_some(),
+        Err(e) => app.target_error.as_deref().and_then(|s| s.strip_prefix("Cannot reach target: ")) != Some(e.as_str()),
+    };
+    app.on_target_update(update);
+    changed
+}
+
 fn run(
     app: &mut App,
     rex: &dyn Rex,
@@ -441,33 +499,57 @@ fn run(
     }
     let mut poller_reported = false;
     let mut hung_up = false;
+    let mut dirty = true;
+    let mut draft_dirty = true;
     while !app.quit && !stop.load(Ordering::Relaxed) {
-        rescue.set(app.unsent_text());
+        if draft_dirty {
+            rescue.set(app.unsent_text());
+            draft_dirty = false;
+        }
         if stdin_hung_up() {
             hung_up = true;
             break;
         }
-        terminal.draw(|f| ui::draw(f, app))?;
+        if dirty {
+            terminal.draw(|f| ui::draw(f, app))?;
+            dirty = false;
+        }
         if event::poll(Duration::from_millis(150))? {
-            match event::read()? {
-                Event::Key(k) => app.on_key(k, rex),
-                Event::Paste(s) => app.on_paste(&s),
-                Event::Mouse(m) => app.on_mouse(m),
-                _ => {}
-            }
-            if std::mem::take(&mut app.drop_queued_input) {
-                while event::poll(Duration::ZERO)? {
-                    event::read()?;
+            for i in 0..MAX_EVENTS_PER_FRAME {
+                if i > 0 && !event::poll(Duration::ZERO)? {
+                    break;
+                }
+                let ev = event::read()?;
+                let resize = matches!(ev, Event::Resize(_, _));
+                if draft_dirty && may_submit_or_exit(&ev) {
+                    rescue.set(app.unsent_text());
+                    draft_dirty = false;
+                }
+                if apply_event(app, rex, ev) {
+                    dirty = true;
+                    draft_dirty = true;
+                }
+                if std::mem::take(&mut app.drop_queued_input) {
+                    while event::poll(Duration::ZERO)? {
+                        event::read()?;
+                    }
+                    break;
+                }
+                if app.quit || stop.load(Ordering::Relaxed) || resize {
+                    break;
                 }
             }
         }
         while let Ok(update) = rx.try_recv() {
-            app.on_target_update(update);
+            if apply_target_update(app, update) {
+                dirty = true;
+            }
         }
         if poller.is_finished() && !poller_reported {
             // A panic in the poller thread would otherwise leave a stale header.
             poller_reported = true;
             app.status = Some("Target refresh stopped; the header may be stale".into());
+            dirty = true;
         }
     }
     rescue.set(app.unsent_text());
@@ -635,5 +717,41 @@ mod tests {
         assert!(validate_rex_id("block:a b", "block:", "--target").is_err());
         assert!(validate_rex_id("block:a\nb", "block:", "--target").is_err());
         assert!(validate_rex_id("", "session:", "--session").is_err());
+    }
+
+    #[test]
+    fn watch_ignores_read_access_events_and_marks_writes_dirty() {
+        use notify::event::{AccessKind, CreateKind, ModifyKind, RemoveKind};
+        assert!(!should_mark_history_dirty(&notify::EventKind::Access(AccessKind::Any)));
+        assert!(should_mark_history_dirty(&notify::EventKind::Create(CreateKind::File)));
+        assert!(should_mark_history_dirty(&notify::EventKind::Modify(ModifyKind::Any)));
+        assert!(should_mark_history_dirty(&notify::EventKind::Remove(RemoveKind::File)));
+        assert!(should_mark_history_dirty(&notify::EventKind::Any));
+    }
+
+    #[test]
+    fn apply_target_update_reports_dirty_only_when_state_changes() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let paths = Paths { own: dir.path().join("h.jsonl"), ledger_dir: dir.path().join("none"), shell_files: vec![] };
+        let cfg = Config {
+            after: After::Close,
+            confirm: ConfirmMode::Auto,
+            enter: true,
+            enter_delay: Duration::ZERO,
+            agents: vec![],
+            paths,
+            record_history: true,
+        };
+        let mut target = TargetInfo::unknown();
+        target.name = "bash".into();
+        target.kind = target::Kind::Shell;
+        let mut app = App::new(cfg, target.clone());
+
+        assert!(!apply_target_update(&mut app, Ok(target.clone())), "unchanged target skips redraw");
+        assert!(apply_target_update(&mut app, Err("down".into())), "first outage marks dirty");
+        assert!(!apply_target_update(&mut app, Err("down".into())), "identical outage error skips redraw");
+        assert!(apply_target_update(&mut app, Err("timeout".into())), "new error marks dirty");
+        assert!(apply_target_update(&mut app, Ok(target.clone())), "recovery clears error and marks dirty");
+        assert!(!apply_target_update(&mut app, Ok(target)), "steady recovered target skips redraw");
     }
 }
