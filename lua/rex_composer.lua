@@ -66,37 +66,49 @@ function M.resolve_binary(bin, env)
   if expanded:find("/", 1, true) then return expanded end
 
   local exists = env.exists or default_exists
+  local seen = {}
+  local function probe_dir(dir)
+    if type(dir) ~= "string" or dir == "" then return nil end
+    local clean = dir:gsub("/+$", "")
+    local candidate = clean .. "/" .. expanded
+    if seen[candidate] then return nil end
+    seen[candidate] = true
+    if exists(candidate) then return candidate end
+    return nil
+  end
+
   local path_env = env.path
   if path_env == nil then path_env = (os.getenv and os.getenv("PATH")) or "" end
   for dir in path_env:gmatch("[^:]+") do
-    local candidate = dir .. "/" .. expanded
-    if exists(candidate) then return candidate end
+    local hit = probe_dir(dir)
+    if hit then return hit end
   end
 
   local fallbacks = {}
   if type(env.prefix) == "string" and env.prefix ~= "" then
-    fallbacks[#fallbacks + 1] = env.prefix .. "/bin/" .. expanded
+    fallbacks[#fallbacks + 1] = env.prefix .. "/bin"
   end
   local amber_prefix = env.amber_prefix
   if amber_prefix == nil then amber_prefix = os.getenv and os.getenv("AMBER_PREFIX") end
   if type(amber_prefix) == "string" and amber_prefix ~= "" then
-    fallbacks[#fallbacks + 1] = amber_prefix .. "/bin/" .. expanded
+    fallbacks[#fallbacks + 1] = amber_prefix .. "/bin"
   end
   local xdg_data_home = env.xdg_data_home
   if xdg_data_home == nil then xdg_data_home = os.getenv and os.getenv("XDG_DATA_HOME") end
   if type(xdg_data_home) == "string" and xdg_data_home ~= "" then
-    fallbacks[#fallbacks + 1] = xdg_data_home .. "/rex/plugins/.amber/bin/" .. expanded
+    fallbacks[#fallbacks + 1] = xdg_data_home .. "/rex/plugins/.amber/bin"
   end
   if home and home ~= "" then
-    fallbacks[#fallbacks + 1] = home .. "/.local/share/rex/plugins/.amber/bin/" .. expanded
-    fallbacks[#fallbacks + 1] = home .. "/.local/bin/" .. expanded
-    fallbacks[#fallbacks + 1] = home .. "/.bun/bin/" .. expanded
-    fallbacks[#fallbacks + 1] = home .. "/.cargo/bin/" .. expanded
+    fallbacks[#fallbacks + 1] = home .. "/.local/share/rex/plugins/.amber/bin"
+    fallbacks[#fallbacks + 1] = home .. "/.local/bin"
+    fallbacks[#fallbacks + 1] = home .. "/.bun/bin"
+    fallbacks[#fallbacks + 1] = home .. "/.cargo/bin"
   end
-  fallbacks[#fallbacks + 1] = "/opt/homebrew/bin/" .. expanded
-  fallbacks[#fallbacks + 1] = "/usr/local/bin/" .. expanded
-  for _, candidate in ipairs(fallbacks) do
-    if exists(candidate) then return candidate end
+  fallbacks[#fallbacks + 1] = "/opt/homebrew/bin"
+  fallbacks[#fallbacks + 1] = "/usr/local/bin"
+  for _, dir in ipairs(fallbacks) do
+    local hit = probe_dir(dir)
+    if hit then return hit end
   end
   return expanded
 end
@@ -175,27 +187,36 @@ end
 
 local function active_marker_dirs(history_file)
   local dirs = {}
+  local seen = {}
+  local function add(dir)
+    if not seen[dir] then
+      seen[dir] = true
+      dirs[#dirs + 1] = dir
+    end
+  end
   if type(history_file) == "string" and history_file ~= "" then
     local expanded = expand_home(history_file)
     -- "/hist.jsonl" has the parent "" here, which is "/" to the sidecar.
     local parent = expanded:match("^(.*)/[^/]+$")
-    dirs[#dirs + 1] = (parent or ".") .. "/active"
+    add((parent or ".") .. "/active")
     return dirs
   end
   local xdg = os.getenv and os.getenv("XDG_DATA_HOME")
   if type(xdg) == "string" and xdg ~= "" then
-    dirs[#dirs + 1] = xdg .. "/rex-composer/active"
+    add(xdg:gsub("/+$", "") .. "/rex-composer/active")
   end
   local home = os.getenv and os.getenv("HOME")
   if type(home) == "string" and home ~= "" then
-    dirs[#dirs + 1] = home .. "/Library/Application Support/rex-composer/active"
-    dirs[#dirs + 1] = home .. "/.local/share/rex-composer/active"
+    local clean_home = home:gsub("/+$", "")
+    add(clean_home .. "/Library/Application Support/rex-composer/active")
+    add(clean_home .. "/.local/share/rex-composer/active")
   end
   return dirs
 end
 
 local function is_active_composer_block(block_id, history_file)
   local name = sanitize_block_id(block_id)
+  local checked_pids = {}
   for _, dir in ipairs(active_marker_dirs(history_file)) do
     local f = io.open(dir .. "/" .. name, "rb")
     if f then
@@ -207,8 +228,11 @@ local function is_active_composer_block(block_id, history_file)
       local n = pid and tonumber(pid)
       if n and n >= 1 and n <= 2147483647 then
         pid = string.format("%d", n)
-        local res = rex.exec({ "/bin/kill", "-0", pid }, { timeout = 2 })
-        if res and res.ok then return true end
+        if not checked_pids[pid] then
+          checked_pids[pid] = true
+          local res = rex.exec({ "/bin/kill", "-0", pid }, { timeout = 2 })
+          if res and res.ok then return true end
+        end
       end
     end
   end
@@ -425,7 +449,6 @@ function M.setup(opts, plugin)
   warn_unknown(opts or {})
   local prefix = plugin_prefix(plugin)
   local raw_bin = (type(o.bin) == "string" and o.bin ~= "") and o.bin or nil
-  o.bin = M.resolve_binary(raw_bin or "rex-composer", { prefix = prefix })
 
   rex.action{ -- customize/actions.md, "Defining an Action"
     name = o.action,
