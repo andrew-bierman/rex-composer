@@ -31,6 +31,8 @@ local defaults = {
   ledger_dir = nil,
   history_file = nil,
   no_history = false,       -- true: never write the composer's own history
+  shell_history = nil,      -- shell history files to search instead of the defaults; {} for none
+  no_shell_history = false, -- true: never read shell history files
   mouse = true,             -- false: leave mouse capture off (terminal-native selection)
   editor = "auto",          -- "auto", "builtin", "edit", "msedit", "micro", "fresh", or custom command
 }
@@ -113,6 +115,16 @@ function M.command(o, ctx)
   for _, a in ipairs(o.agents) do cmd[#cmd + 1] = "--agent"; cmd[#cmd + 1] = a end
   if o.ledger_dir and o.ledger_dir ~= "" then cmd[#cmd + 1] = "--ledger-dir"; cmd[#cmd + 1] = expand_home(o.ledger_dir) end
   if o.no_history then cmd[#cmd + 1] = "--no-history" end
+  -- An empty list has no flag of its own; without one the sidecar would read the
+  -- default files, the opposite of what was asked.
+  if o.no_shell_history or (o.shell_history and #o.shell_history == 0) then
+    cmd[#cmd + 1] = "--no-shell-history"
+  else
+    for _, path in ipairs(o.shell_history or {}) do
+      cmd[#cmd + 1] = "--shell-history"
+      cmd[#cmd + 1] = expand_home(path)
+    end
+  end
   if o.mouse == false then cmd[#cmd + 1] = "--no-mouse" end
   if o.history_file and o.history_file ~= "" then cmd[#cmd + 1] = "--history-file"; cmd[#cmd + 1] = expand_home(o.history_file) end
   if o.editor and o.editor ~= "" then
@@ -247,10 +259,31 @@ local function validate_ratio(ratio)
   end
 end
 
+-- ipairs and # skip named keys, so { aider = true } would count as an empty list.
+local function is_list(t)
+  local entries = 0
+  for _ in pairs(t) do entries = entries + 1 end
+  return entries == #t
+end
+
+local function validate_shell_history(files)
+  if files == nil then return end
+  if type(files) ~= "table" or not is_list(files) then
+    error('composer_open: shell_history must be a list of paths, such as { "~/.zsh_history" }', 0)
+  end
+  for _, path in ipairs(files) do
+    -- The sidecar skips a file it cannot find, so a path relative to whatever
+    -- directory it starts in would silently search nothing.
+    if type(path) ~= "string" or not (path:sub(1, 1) == "/" or path:sub(1, 2) == "~/") then
+      error("composer_open: shell_history paths must start with / or ~/, got " .. tostring(path), 0)
+    end
+  end
+end
+
 -- "false" is a true value in Lua, so a quoted boolean would do the opposite of
 -- what it says.
 local function validate_types(o)
-  for _, name in ipairs({ "transparent", "enter", "mouse", "no_history" }) do
+  for _, name in ipairs({ "transparent", "enter", "mouse", "no_history", "no_shell_history" }) do
     if type(o[name]) ~= "boolean" then
       error("composer_open: " .. name .. " must be a boolean, got " .. type(o[name]), 0)
     end
@@ -265,7 +298,7 @@ local function validate_types(o)
   end
 end
 
-local KNOWN = { bin = true, theme = true, key = true, ledger_dir = true, history_file = true }
+local KNOWN = { bin = true, theme = true, key = true, ledger_dir = true, history_file = true, shell_history = true }
 for name in pairs(defaults) do KNOWN[name] = true end
 
 -- A warning, not an error: an error here would stop the rest of init.lua.
@@ -325,10 +358,7 @@ local function validate_send_options(o)
   if type(o.agents) ~= "table" then
     error("composer_open: agents must be a list of process names, got " .. type(o.agents), 0)
   end
-  -- ipairs skips named keys, so { aider = true } would add no agent at all.
-  local entries = 0
-  for _ in pairs(o.agents) do entries = entries + 1 end
-  if entries ~= #o.agents then
+  if not is_list(o.agents) then
     error('composer_open: agents must be a list of process names, such as { "aider" }', 0)
   end
   for _, a in ipairs(o.agents) do
@@ -389,6 +419,7 @@ function M.setup(opts, plugin)
   validate_panel_bounds(o.panel_bounds)
   validate_send_options(o)
   validate_types(o)
+  validate_shell_history(o.shell_history)
   validate_after(o.after)
   validate_ratio(o.ratio)
   warn_unknown(opts or {})

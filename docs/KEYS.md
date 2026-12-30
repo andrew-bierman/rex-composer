@@ -62,4 +62,4 @@ Because the sidecar captures the mouse, **terminal-native selection needs `Shift
 
 Copy and cut write to the **system clipboard** two ways at once: an OSC 52 escape (base64, `ST` terminator), which travels through Rex and SSH when the terminal client honours it, and the first of `pbcopy`, `wl-copy`, `xclip -selection clipboard` or `xsel -ib` found on `PATH`. Paste reads `pbpaste`, `wl-paste -n`, `xclip -o` or `xsel -ob`, whichever works first. A copy clears the selection (an editor-library behaviour).
 
-Sidecar-only flags: `--shell-history FILE` (repeatable, replaces the default bash, zsh and fish history files) and `--no-shell-history`.
+The shell history flags, `--shell-history FILE` (repeatable, replaces the default bash, zsh and fish history files) and `--no-shell-history`, are `shell_history` and `no_shell_history` in `setup{}`. See [CONFIG.md](CONFIG.md#history).

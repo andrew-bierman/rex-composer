@@ -18,9 +18,11 @@
 | `ledger_dir` | `~/.local/share/rex-ledger` | rex-ledger data directory. |
 | `history_file` | `~/.local/share/rex-composer/history.jsonl` | The composer's own history. |
 | `no_history` | `false` | `true`: never write the composer's own history. |
+| `shell_history` | bash, zsh and fish files | List of shell history files to search instead of the defaults, such as `{ "~/.zsh_history" }`. Paths start with `/` or `~/`. The format follows the file name: zsh if it contains `zsh`, fish if it contains `fish`, else bash. `{}` reads none. |
+| `no_shell_history` | `false` | `true`: never read shell history files, even those in `shell_history`. |
 | `mouse` | `true` | `false`: leave mouse capture off, so the terminal's own selection works without `Shift`. |
 | `editor` | `"auto"` | `"auto"` (`edit`/`msedit` -> `micro` -> `fresh` -> `$VISUAL`/`$EDITOR`, else built-in), `"builtin"`, or an explicit editor command/path. |
-| `renderer` | `"tui"` | `"tui"`, `"pixel"` (needs `rex-composer-pixel`), or `"auto"`: pixel if installed, else TUI. The pixel renderer ignores `editor`, `mouse` and `ledger_dir`. |
+| `renderer` | `"tui"` | `"tui"`, `"pixel"` (needs `rex-composer-pixel`), or `"auto"`: pixel if installed, else TUI. The pixel renderer ignores `editor`, `mouse` and `ledger_dir`, and never reads shell history. |
 | `placement` | `"auto"` | `"split"`, `"panel"` (a floating layer over the target's window), or `"auto"`: a panel for pixel, a split for the TUI. |
 | `panel_bounds` | `{ 0.12, 0.56, 0.76, 0.36 }` | Panel `{ x, y, width, height }` as fractions of the window. |
 | `transparent` | `true` | Transparent pixel window. |
@@ -67,4 +69,4 @@ Sends are saved in **plaintext** in `history.jsonl`, like a shell history file.
 - Text that starts with a space is not saved, like bash `HISTCONTROL=ignorespace`.
 - `no_history = true` turns recording off.
 
-Search also **shows** your shell history files and the ledger. An old `export TOKEN=...` line will appear in the search view. Use `--no-shell-history` where that matters. Nothing is size-capped or redacted by pattern.
+Search also **shows** your shell history files and the ledger. An old `export TOKEN=...` line will appear in the search view. Set `no_shell_history = true` where that matters, or list only the files you want in `shell_history`. Neither option hides the ledger, which records shell commands too: point `ledger_dir` at an empty directory for that. Nothing is size-capped or redacted by pattern.

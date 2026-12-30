@@ -193,6 +193,31 @@ do
     },
     "M.command with every option set"
   )
+
+  -- Which shell history flags a set of options becomes.
+  local function shell_flags(no_shell_history, shell_history)
+    local run, flags = {}, {}
+    for k, v in pairs(opts) do run[k] = v end
+    run.no_shell_history, run.shell_history = no_shell_history, shell_history
+    for _, a in ipairs(M.pixel_command(run, ctx, "px")) do
+      assert(not a:find("shell-history", 1, true), "the pixel host has no shell history flags")
+    end
+    local cmd = M.command(run, ctx)
+    for i, a in ipairs(cmd) do
+      if a == "--no-shell-history" then flags[#flags + 1] = a end
+      if a == "--shell-history" then flags[#flags + 1] = a .. " " .. cmd[i + 1] end
+    end
+    return flags
+  end
+  local saved_getenv = os.getenv
+  os.getenv = function(name) return name == "HOME" and "/home/u" or nil end
+  assert_list_eq(shell_flags(false, nil), {}, "default shell history")
+  assert_list_eq(shell_flags(true, nil), { "--no-shell-history" }, "no_shell_history")
+  assert_list_eq(shell_flags(false, { "~/.zsh_history", "/data/bash_history" }),
+    { "--shell-history /home/u/.zsh_history", "--shell-history /data/bash_history" }, "shell_history")
+  assert_list_eq(shell_flags(false, {}), { "--no-shell-history" }, "an empty shell_history reads nothing")
+  assert_list_eq(shell_flags(true, { "/data/bash_history" }), { "--no-shell-history" }, "no_shell_history wins")
+  os.getenv = saved_getenv
 end
 
 -- 3. Mock rex global for M.setup and composer_open action tests
@@ -274,9 +299,17 @@ assert_throws(function() M.setup({ panel_bounds = { 0 / 0, 0, 0.5, 0.5 } }) end,
 assert_throws(function() M.setup({ ratio = 2 }) end, "ratio must be", "setup ratio")
 assert_throws(function() M.setup({ after = "cloze" }) end, "invalid after", "setup after")
 assert_throws(function() M.setup({ ledger_dir = 5 }) end, "ledger_dir must be a string", "setup ledger_dir")
-for _, name in ipairs({ "enter", "mouse", "no_history" }) do
+for _, name in ipairs({ "enter", "mouse", "no_history", "no_shell_history" }) do
   assert_throws(function() M.setup({ [name] = "false" }) end, name .. " must be a boolean", "quoted " .. name)
 end
+for _, files in ipairs({ "~/.zsh_history", { zsh = "~/.zsh_history" }, { "/a", extra = "/b" } }) do
+  assert_throws(function() M.setup({ shell_history = files }) end, "shell_history must be a list", "shell_history shape")
+end
+for _, path in ipairs({ "", ".zsh_history", "-x", 5, false }) do
+  assert_throws(function() M.setup({ shell_history = { path } }) end, "must start with / or ~/", "shell_history path")
+end
+M.setup({ shell_history = {} })
+M.setup({ shell_history = { "~/.zsh_history", "/data/bash_history" }, no_shell_history = true })
 assert_eq(#logs, 0, "valid options log nothing")
 -- Rex 1.0.1 drops rex.log while it loads the config, so the warning also goes
 -- to stderr: the server's log, and what `rex config check` prints.
