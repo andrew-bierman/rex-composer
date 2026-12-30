@@ -44,8 +44,8 @@ local home = os.getenv("HOME")
 local composer = dofile({lua_string(str(ROOT / "lua/rex_composer.lua"))})
 local sidecar = home .. "/bin/rex-composer"
 composer.setup{{ editor = "builtin", bin = sidecar, key = "ctrl+alt+e", no_histroy = true }}
-composer.setup{{ action = "c_odd", editor = "builtin", bin = home .. "/" .. {lua_string(ODD_DIR)} .. "/rex-composer" }}
-composer.setup{{ action = "c_tilde", editor = "builtin", bin = "~/bin/rex-composer", history_file = "~/h/history.jsonl" }}
+composer.setup{{ action = "c_odd", editor = "builtin", no_shell_history = true, bin = home .. "/" .. {lua_string(ODD_DIR)} .. "/rex-composer" }}
+composer.setup{{ action = "c_tilde", editor = "builtin", bin = "~/bin/rex-composer", history_file = "~/h/history.jsonl", shell_history = {{ "~/h/zsh_history", "/nonexistent/bash_history" }} }}
 composer.setup{{ action = "c_shadowed", editor = "builtin", bin = "plugin-e2e-sidecar" }}
 composer.setup{{ action = "c_custom", editor = "builtin", bin = home .. "/fx/custom" }}
 composer.setup{{ action = "c_missing", bin = "/nonexistent/rex-composer" }}
