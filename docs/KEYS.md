@@ -12,8 +12,8 @@ The Rex action is `composer_open`. It takes six optional arguments: `ratio` (the
 | `Ctrl+O` | Send without pressing Enter. |
 | `Shift+Enter` | New line (needs the kitty keyboard protocol, which Rex supports). |
 | `Alt+Enter`, `Ctrl+J` | New line, for terminals that cannot send Shift+Enter. |
-| `Ctrl+R` | Fuzzy history search. Enter loads the pick into the editor. It never sends. |
-| `Up` on the first line, `Down` on the last | Browse history, then return to your draft. |
+| `Ctrl+R` | Fuzzy history search. Enter loads the pick into the editor. It never sends. See [History search](#history-search). |
+| `Up` on the first line, `Down` on the last | Browse history, then return to your draft. `Up` stops at the oldest entry. |
 | `Ctrl+Z`, `Ctrl+Y` | Undo, redo. |
 | `Esc` | Cancel. With an unsent draft, press twice. |
 | `Ctrl+C` | With text selected, copy it. With nothing selected, cancel (an unsent draft needs two presses). |
@@ -26,6 +26,21 @@ The Rex action is `composer_open`. It takes six optional arguments: `ratio` (the
 
 Everything else is the editor default (arrows, Home/End, word moves, `Ctrl+W`, `Ctrl+K`) from [ratatui-textarea](https://crates.io/crates/ratatui-textarea).
 
+With `enter = false` (`--no-enter`), `Enter` only pastes and `Ctrl+O` also presses Enter. The footer and the placeholder say so.
+
+### History search
+
+| Key | Does |
+| --- | --- |
+| `Up`/`Down`, `Ctrl+P`/`Ctrl+N` | Move by one entry. |
+| `PageUp`, `PageDown` | Move by one screen. |
+| `Home`, `End` | Go to the first or last result. |
+| `Ctrl+W`, `Ctrl+U` | Delete the last word of the query, or all of it. |
+| `Enter`, double-click | Load the entry into the editor. |
+| `Esc`, `Ctrl+C`, `Ctrl+R` | Back to the draft. |
+
+When a result has more text than its row shows and the pane is tall enough (about 11 rows), the lower half of the list previews the selected entry.
+
 ## Mouse
 
 The editor takes the mouse, like a normal text field:
@@ -37,6 +52,7 @@ The editor takes the mouse, like a normal text field:
 | `Shift`+click | Extend the selection to the click. |
 | Double-click, triple-click | Select the word, the line. |
 | Wheel | Scroll the editor; in `Ctrl+R` history, move the selection. |
+| Click, double-click in `Ctrl+R` history | Select the entry, load it into the editor. |
 
 Clicks outside the text box (header, footer, border) are ignored, and clicks do nothing while a send confirmation is showing.
 
