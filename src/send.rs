@@ -10,6 +10,7 @@
 use crate::rex::Rex;
 use crate::target::{Kind, Modes, TargetInfo};
 use clap::ValueEnum;
+use std::borrow::Cow;
 use std::{thread, time::Duration};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -37,29 +38,56 @@ pub struct Plan {
 /// bracketed paste early and let the rest arrive as typed input. Expects
 /// line endings already normalized. Returns the clean text and the count removed.
 pub fn sanitize(text: &str) -> (String, usize) {
+    let is_kept = |c: char| c == '\n' || c == '\t' || !c.is_control();
+    if text.chars().all(is_kept) {
+        return (text.to_owned(), 0);
+    }
     let mut removed = 0;
-    let clean: String = text
-        .chars()
-        .filter(|&c| {
-            let keep = c == '\n' || c == '\t' || !c.is_control();
-            if !keep {
-                removed += 1;
-            }
-            keep
-        })
-        .collect();
+    let mut clean = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is_kept(c) {
+            clean.push(c);
+        } else {
+            removed += 1;
+        }
+    }
     (clean, removed)
 }
 
 /// Normalize line endings and drop trailing blank space. None when empty.
 pub fn normalize(text: &str) -> Option<String> {
-    let t = text.replace("\r\n", "\n").replace('\r', "\n");
+    let t: Cow<'_, str> = if !text.contains('\r') {
+        Cow::Borrowed(text)
+    } else {
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            } else {
+                out.push(c);
+            }
+        }
+        Cow::Owned(out)
+    };
     let kept = t.trim_end();
+    if kept.is_empty() {
+        return None;
+    }
     // `dir\ ` ends in an escaped space; without the space, the backslash would
     // escape the Enter instead.
     let escapes = kept.len() - kept.trim_end_matches('\\').len();
-    let space = if escapes % 2 == 1 && t[kept.len()..].starts_with(' ') { " " } else { "" };
-    (!kept.is_empty()).then(|| format!("{kept}{space}"))
+    if escapes % 2 == 1 && t[kept.len()..].starts_with(' ') {
+        let mut out = String::with_capacity(kept.len() + 1);
+        out.push_str(kept);
+        out.push(' ');
+        Some(out)
+    } else {
+        Some(kept.to_owned())
+    }
 }
 
 /// Whether a confirmation given for `asked` still covers the target. The
@@ -222,5 +250,13 @@ mod tests {
     fn confirm_modes_override() {
         assert!(plan("a", &t(Kind::Shell), &modes(true), ConfirmMode::Always, true).unwrap().confirm.is_some());
         assert!(plan("a\nb", &t(Kind::Other), &modes(false), ConfirmMode::Never, true).unwrap().confirm.is_none());
+    }
+
+    #[test]
+    fn normalize_handles_mixed_crlf_cr_lf_in_one_pass() {
+        assert_eq!(normalize("a\r\nb\rc\r\r\nd\r\n  "), Some("a\nb\nc\n\nd".into()));
+        assert_eq!(normalize("echo ok\n  "), Some("echo ok".into()));
+        assert_eq!(normalize("\r\r\n\t "), None);
+        assert_eq!(normalize("ls dir\\ \r\n"), Some("ls dir\\ ".into()));
     }
 }
