@@ -74,6 +74,7 @@ Focus a pane and press `Ctrl+Alt+E` (or run `rex do composer_open`). Type, press
 | `Ctrl+O` | Send text without pressing Enter. |
 | `Shift+Enter`, `Alt+Enter`, `Ctrl+J` | Insert a new line. |
 | `Ctrl+R` | Search history (`Up`/`Down` also browse history). |
+| `Ctrl+G` | Restore a draft saved when a composer closed before it was sent. |
 | `Ctrl+Z`, `Ctrl+Y` | Undo or redo. |
 | `Ctrl+C`, `Ctrl+V`, `Ctrl+X` | Copy selection, paste, or cut. |
 | `Alt+A`, `Ctrl+Shift+A` | Select all. |

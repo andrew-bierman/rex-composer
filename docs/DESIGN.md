@@ -81,7 +81,9 @@ bracket. Smoke D only checks that a confirmation appears and can be declined.
   against real agents.
 - **Draft safety.** A failed probe or send keeps the draft. Esc on a non-empty
   draft needs a second press. History loads into the editor through the
-  undo-able path, so Ctrl+Z restores what was there.
+  undo-able path, so Ctrl+Z restores what was there. A saved draft is moved, not
+  copied: removing the file decides which of two composers gets it, and text it
+  displaces is saved first.
 - **The CLI, not the socket.** The sidecar shells out to `rex api call` and
   `rex send-key`. The wire protocol is not a documented contract. A spawn per
   call is fine: calls happen on send and every 2 seconds for the header. A send

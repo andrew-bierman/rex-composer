@@ -3,6 +3,7 @@
 
 mod app;
 mod clipboard;
+mod drafts;
 mod editor;
 mod history;
 mod ledger;
@@ -222,6 +223,7 @@ fn main() -> Result<()> {
     let _watcher = watch(&app);
 
     app.clipboard = Box::new(clipboard::SystemClipboard);
+    app.use_drafts(editor::drafts_dir());
     let result = run(&mut app, &rex, &rx, &poller_handle, !args.no_mouse);
     // A signal ended the loop. Report it as the stuck path in `stop_on_signals`
     // does, now that the terminal is restored and the draft saved.
@@ -342,9 +344,7 @@ impl Rescue {
         if text.trim().is_empty() {
             return None;
         }
-        let draft = editor::DraftFile::create_in(dir).ok()?;
-        std::fs::write(draft.path(), text).ok()?;
-        Some(draft.keep())
+        drafts::save(dir, &text).ok()
     }
 }
 

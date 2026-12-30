@@ -4,6 +4,7 @@
 mod grapheme;
 
 use crate::clipboard::{Clipboard, NullClipboard};
+use crate::drafts;
 use crate::history::{self, Entry, History, Paths};
 use crate::rex::Rex;
 use crate::send::{self, ConfirmMode, Plan};
@@ -14,6 +15,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Style};
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 use std::cell::Cell;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -43,6 +45,8 @@ pub struct Search {
     pub query: String,
     pub selected: usize,
     pub results: Vec<Entry>,
+    /// Set when the list holds saved drafts instead of history.
+    pub drafts: Option<drafts::Saved>,
 }
 
 pub enum Mode {
@@ -96,6 +100,8 @@ pub struct App {
     discard_armed: bool,
     /// Where copy, cut and paste go. `main` installs the system clipboard.
     pub clipboard: Box<dyn Clipboard>,
+    /// Where unsent drafts are kept. `main` sets it, so tests never see real ones.
+    drafts_dir: Option<PathBuf>,
     /// The editor's text area (inside the border) as drawn last frame.
     pub editor_area: Cell<Rect>,
     /// A left-button drag that started in the editor is in progress.
@@ -115,7 +121,12 @@ const MULTI_CLICK: Duration = Duration::from_millis(400);
 /// `enter`: whether plain Enter also presses Enter in the target.
 /// `wrap`: whether long lines continue on the next screen row.
 pub fn new_editor(enter: bool, wrap: bool) -> TextArea<'static> {
-    let mut ed = TextArea::default();
+    editor_with(vec![], enter, wrap)
+}
+
+/// An editor that starts with `lines`: undo does not go back past them.
+fn editor_with(lines: Vec<String>, enter: bool, wrap: bool) -> TextArea<'static> {
+    let mut ed = TextArea::new(lines);
     ed.set_wrap_mode(if wrap { WrapMode::WordOrGlyph } else { WrapMode::None });
     ed.set_cursor_line_style(Style::default());
     ed.set_block(crate::ui::editor_block());
@@ -166,6 +177,7 @@ impl App {
             drop_queued_input: false,
             discard_armed: false,
             clipboard: Box::new(NullClipboard),
+            drafts_dir: None,
             editor_area: Cell::new(Rect::default()),
             dragging: false,
             results_view: Cell::new((Rect::default(), 0)),
@@ -323,6 +335,7 @@ impl App {
             KeyCode::Enter => self.submit(self.cfg.enter, rex),
             _ if ctrl_letter(&key) == Some('o') => self.submit(!self.cfg.enter, rex),
             _ if ctrl_letter(&key) == Some('r') => self.open_search(),
+            _ if ctrl_letter(&key) == Some('g') => self.open_drafts(),
             _ if ctrl_letter(&key) == Some('z') && !alt => {
                 self.editor.undo();
             }
@@ -873,7 +886,11 @@ impl App {
 
     fn open_search(&mut self) {
         self.refresh_history();
-        let mut s = Search { query: String::new(), selected: 0, results: vec![] };
+        self.start_search(None);
+    }
+
+    fn start_search(&mut self, drafts: Option<drafts::Saved>) {
+        let mut s = Search { query: String::new(), selected: 0, results: vec![], drafts };
         self.refresh_results(&mut s);
         self.reset_results_view();
         self.mode = Mode::Search(s);
@@ -887,8 +904,11 @@ impl App {
     }
 
     fn refresh_results(&self, s: &mut Search) {
-        s.results =
-            self.history.search(&s.query, self.target.cwd.as_deref()).into_iter().take(MAX_RESULTS).cloned().collect();
+        let found = match &s.drafts {
+            Some(saved) => saved.list.search(&s.query, None),
+            None => self.history.search(&s.query, self.target.cwd.as_deref()),
+        };
+        s.results = found.into_iter().take(MAX_RESULTS).cloned().collect();
         s.selected = s.selected.min(s.results.len().saturating_sub(1));
     }
 
@@ -906,7 +926,11 @@ impl App {
         let Mode::Search(s) = std::mem::replace(&mut self.mode, Mode::Compose) else { return };
         // A third quick click lands in the editor, where it must not select the line.
         self.last_click = None;
-        if let Some(e) = s.results.get(s.selected) {
+        if let Some(saved) = &s.drafts {
+            if let Some(path) = s.results.get(s.selected).and_then(|e| saved.path_of(e)) {
+                self.restore_draft(path);
+            }
+        } else if let Some(e) = s.results.get(s.selected) {
             self.set_text(&e.text);
             self.editor.move_cursor(CursorMove::Bottom);
             self.editor.move_cursor(CursorMove::End);
@@ -914,12 +938,72 @@ impl App {
         }
     }
 
+    // ---- saved drafts ------------------------------------------------------
+
+    /// Offer the drafts kept in `dir`, and say so when one was saved lately.
+    pub fn use_drafts(&mut self, dir: PathBuf) {
+        if drafts::any_recent(&dir) {
+            self.status = Some("An unsent draft was saved earlier. Ctrl+G shows saved drafts".into());
+        }
+        self.drafts_dir = Some(dir);
+    }
+
+    fn open_drafts(&mut self) {
+        let saved = self.drafts_dir.as_deref().map(drafts::Saved::load).unwrap_or_default();
+        if saved.list.entries.is_empty() {
+            self.status = Some("No saved drafts".into());
+            return;
+        }
+        self.start_search(Some(saved));
+    }
+
+    /// Move a saved draft into the editor. Text it displaces is saved in turn, so
+    /// this never loses any. The editor starts afresh: an undo into the displaced
+    /// text would leave the restored draft neither on screen nor on disk.
+    fn restore_draft(&mut self, path: &Path) {
+        // An unedited history entry is not a draft; the text before browsing is.
+        let current = match &self.browse {
+            Some(b) if self.browsing() => b.draft.clone(),
+            _ => self.text(),
+        };
+        let displaced = match &self.drafts_dir {
+            Some(dir) if !current.trim().is_empty() => match drafts::save(dir, &current) {
+                Ok(file) => Some(file),
+                Err(e) => {
+                    self.status = Some(format!("Nothing restored: your current draft could not be saved: {e:#}"));
+                    return;
+                }
+            },
+            _ => None,
+        };
+        let failed = match drafts::take(path) {
+            Ok(Some(text)) => {
+                let yank = self.editor.yank_text();
+                self.editor = editor_with(text.split('\n').map(str::to_owned).collect(), self.cfg.enter, self.wrap);
+                self.editor.set_yank_text(yank);
+                self.editor.move_cursor(CursorMove::Bottom);
+                self.editor.move_cursor(CursorMove::End);
+                self.browse = None;
+                let swapped = if displaced.is_some() { ". The one you were writing is saved" } else { "" };
+                self.status = Some(format!("Draft restored{swapped}"));
+                return;
+            }
+            Ok(None) => "That draft is gone: another composer may have restored it".to_string(),
+            Err(e) => format!("Nothing restored: the saved draft could not be moved: {e}"),
+        };
+        // The current draft is still in the editor.
+        if let Some(file) = displaced {
+            let _ = std::fs::remove_file(file);
+        }
+        self.status = Some(failed);
+    }
+
     fn search_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         // One row stays in view, as in a pager.
         let page = (self.results_view.get().0.height as isize - 1).max(1);
         match ctrl_letter(&key) {
-            Some('c' | 'r') => return self.mode = Mode::Compose,
+            Some('c' | 'r' | 'g') => return self.mode = Mode::Compose,
             Some('p') => return self.move_selection(-1),
             Some('n') => return self.move_selection(1),
             Some('u') => return self.search_edit(|q| q.clear()),
@@ -2892,6 +2976,97 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    }
+
+    // ---- saved drafts ------------------------------------------------------
+
+    fn ctrl(c: char) -> KeyEvent {
+        key(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn saved_texts(dir: &Path) -> Vec<String> {
+        drafts::Saved::load(dir).list.entries.into_iter().map(|e| e.text).collect()
+    }
+
+    #[test]
+    fn a_saved_draft_is_announced_restored_and_leaves_the_disk() {
+        let (mut a, d) = app(After::Close);
+        let rex = Mock::new(BASH, true);
+        let dir = d.path().join("drafts");
+        a.use_drafts(dir.clone());
+        assert_eq!(a.status, None, "nothing to announce");
+        a.on_key(ctrl('g'), &rex);
+        assert_eq!(a.status.as_deref(), Some("No saved drafts"));
+        assert!(matches!(a.mode, Mode::Compose));
+
+        drafts::save(&dir, "one\ntwo").unwrap();
+        a.use_drafts(dir.clone());
+        assert!(a.status.as_deref().unwrap().contains("Ctrl+G"));
+        a.on_key(ctrl('g'), &rex);
+        a.on_key(key(KeyCode::Esc, NONE), &rex);
+        assert_eq!(saved_texts(&dir), ["one\ntwo"], "looking does not take it");
+        a.on_key(ctrl('g'), &rex);
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert_eq!(a.text(), "one\ntwo");
+        assert_eq!(a.cursor(), (1, 3));
+        assert!(saved_texts(&dir).is_empty());
+        assert!(rex.calls().is_empty(), "restoring never sends");
+        a.on_key(ctrl('z'), &rex);
+        assert_eq!(a.text(), "one\ntwo", "undo cannot lose the only copy");
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert_eq!(rex.calls(), ["paste:one\ntwo", "enter", "focus"]);
+    }
+
+    #[test]
+    fn restoring_over_a_draft_swaps_them() {
+        let (mut a, d) = app(After::Close);
+        let rex = Mock::new(BASH, true);
+        let dir = d.path().join("drafts");
+        a.use_drafts(dir.clone());
+        drafts::save(&dir, "earlier").unwrap();
+        type_str(&mut a, &rex, "current");
+        a.on_key(ctrl('g'), &rex);
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert_eq!(a.text(), "earlier");
+        assert_eq!(saved_texts(&dir), ["current"]);
+        a.on_key(ctrl('g'), &rex);
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert_eq!(a.text(), "current");
+        assert_eq!(saved_texts(&dir), ["earlier"]);
+    }
+
+    #[test]
+    fn restoring_while_browsing_saves_the_draft_and_not_the_history_entry() {
+        let (mut a, d) = app(After::Close);
+        let rex = Mock::new(BASH, true);
+        let dir = d.path().join("drafts");
+        history::append_own(&a.paths().own, "ls", None).unwrap();
+        a.history_dirty.store(true, Ordering::Relaxed);
+        a.use_drafts(dir.clone());
+        drafts::save(&dir, "earlier").unwrap();
+        type_str(&mut a, &rex, "current");
+        a.on_key(key(KeyCode::Up, NONE), &rex);
+        assert_eq!(a.text(), "ls");
+        a.on_key(ctrl('g'), &rex);
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert_eq!(a.text(), "earlier");
+        assert_eq!(saved_texts(&dir), ["current"]);
+    }
+
+    #[test]
+    fn a_draft_another_composer_took_leaves_the_current_one_alone() {
+        let (mut a, d) = app(After::Close);
+        let rex = Mock::new(BASH, true);
+        let dir = d.path().join("drafts");
+        a.use_drafts(dir.clone());
+        let path = drafts::save(&dir, "earlier").unwrap();
+        type_str(&mut a, &rex, "current");
+        a.on_key(ctrl('g'), &rex);
+        std::fs::remove_file(path).unwrap();
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert_eq!(a.text(), "current");
+        assert!(a.status.as_deref().unwrap().contains("gone"));
+        assert!(saved_texts(&dir).is_empty(), "no stray copy of the current draft");
     }
 
     #[test]
