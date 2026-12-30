@@ -7,24 +7,30 @@
 //! Reading a REAL ledger produced by a running hook is still UNTESTED: only a
 //! line copied from the sibling's docs is in `tests/fixtures/ledger_real.jsonl`.
 
-use crate::history::{Entry, Source, is_regular_file};
+use crate::history::{CACHE_RACY_WINDOW, Entry, FileStamp, MAX_CACHED_FILES, Source, regular_file_stamp};
 use serde::Deserialize;
-use std::path::Path;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, SystemTime};
 
 /// Highest `v` this adapter understands. Records with a larger `v` are skipped
 /// and counted, never guessed at.
 pub const SUPPORTED_SCHEMA: u32 = 1;
 
 #[derive(Deserialize)]
-struct Record {
+struct Record<'a> {
     v: Option<u32>,
-    kind: Option<String>,
+    #[serde(borrow)]
+    kind: Option<Cow<'a, str>>,
     ts: Option<f64>,
     // `command` / `rex_block` are spellings seen in an early probe of the ledger hook
     // output; accepted as aliases.
-    #[serde(alias = "command")]
-    cmd: Option<String>,
-    cwd: Option<String>,
+    #[serde(borrow, alias = "command")]
+    cmd: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    cwd: Option<Cow<'a, str>>,
     /// The hook cut `cmd` to fit its line limit.
     #[serde(default)]
     trunc: bool,
@@ -52,7 +58,7 @@ pub fn normalize_ts(ts: f64) -> f64 {
 }
 
 pub fn parse_line(line: &[u8]) -> Parsed {
-    let Ok(r) = serde_json::from_slice::<Record>(line) else { return Parsed::Invalid };
+    let Ok(r) = serde_json::from_slice::<Record<'_>>(line) else { return Parsed::Invalid };
     if r.v.unwrap_or(1) > SUPPORTED_SCHEMA {
         return Parsed::TooNew;
     }
@@ -64,12 +70,17 @@ pub fn parse_line(line: &[u8]) -> Parsed {
         return Parsed::Truncated;
     }
     match r.cmd.filter(|c| !c.trim().is_empty()) {
-        Some(text) => Parsed::Entry(Entry { text, ts: r.ts.map(normalize_ts), cwd: r.cwd, source: Source::Ledger }),
+        Some(text) => Parsed::Entry(Entry {
+            text: text.into_owned(),
+            ts: r.ts.map(normalize_ts),
+            cwd: r.cwd.map(Cow::into_owned),
+            source: Source::Ledger,
+        }),
         None => Parsed::Ignored,
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct LedgerRead {
     pub entries: Vec<Entry>,
     pub skipped: usize,
@@ -86,21 +97,59 @@ pub fn parse_text(text: &[u8], out: &mut LedgerRead) {
     }
 }
 
-fn read_jsonl_files(dir: &Path, out: &mut LedgerRead) {
+#[derive(Debug, Default)]
+struct LedgerCache {
+    files: HashMap<PathBuf, (FileStamp, LedgerRead)>,
+    #[cfg(test)]
+    hits: usize,
+}
+
+fn global_ledger_cache() -> &'static Mutex<LedgerCache> {
+    static CACHE: OnceLock<Mutex<LedgerCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LedgerCache::default()))
+}
+
+fn read_jsonl_files(dir: &Path, out: &mut LedgerRead, cache: &mut LedgerCache, racy_window: Duration) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut files: Vec<_> =
         rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "jsonl")).collect();
     files.sort();
+    let now = SystemTime::now();
     for f in files {
         // A directory, FIFO or dangling link named `*.jsonl` is not a ledger
         // file; opening a FIFO would wait for a writer that may never come.
-        if !is_regular_file(&f) {
+        let Some(stamp) = regular_file_stamp(&f) else {
+            cache.files.remove(&f);
+            continue;
+        };
+        if stamp.is_clean(now, racy_window)
+            && let Some((cached_stamp, cached)) = cache.files.get(&f)
+            && *cached_stamp == stamp
+        {
+            #[cfg(test)]
+            {
+                cache.hits += 1;
+            }
+            out.entries.extend(cached.entries.iter().cloned());
+            out.skipped += cached.skipped;
             continue;
         }
         match std::fs::read(&f) {
-            Ok(text) => parse_text(&text, out),
+            Ok(text) => {
+                let mut parsed = LedgerRead::default();
+                parse_text(&text, &mut parsed);
+                out.entries.extend(parsed.entries.iter().cloned());
+                out.skipped += parsed.skipped;
+                if cache.files.len() >= MAX_CACHED_FILES && !cache.files.contains_key(&f) {
+                    cache.files.clear();
+                }
+                cache.files.insert(f, (stamp, parsed));
+            }
             // A ledger file that cannot be read is counted, not silently missing.
-            Err(_) => out.skipped += 1,
+            Err(_) => {
+                cache.files.remove(&f);
+                out.skipped += 1;
+            }
         }
     }
 }
@@ -111,15 +160,20 @@ pub fn command_dirs(dir: &Path) -> [std::path::PathBuf; 2] {
     [dir.join("commands"), dir.to_path_buf()]
 }
 
+fn read_dir_with_cache(dir: &Path, cache: &mut LedgerCache, racy_window: Duration) -> LedgerRead {
+    let mut out = LedgerRead::default();
+    for d in command_dirs(dir) {
+        read_jsonl_files(&d, &mut out, cache, racy_window);
+    }
+    out
+}
+
 /// Read command records from `<dir>/commands/*.jsonl` and `<dir>/*.jsonl`.
 /// A missing directory is not an error: the ledger plugin may not be installed.
 /// `snippets/` is never read.
 pub fn read_dir(dir: &Path) -> LedgerRead {
-    let mut out = LedgerRead::default();
-    for d in command_dirs(dir) {
-        read_jsonl_files(&d, &mut out);
-    }
-    out
+    let mut cache = global_ledger_cache().lock().unwrap_or_else(PoisonError::into_inner);
+    read_dir_with_cache(dir, &mut cache, CACHE_RACY_WINDOW)
 }
 
 #[cfg(test)]
@@ -373,5 +427,37 @@ mod tests {
     #[test]
     fn missing_dir_is_empty() {
         assert!(read_dir(Path::new("/nonexistent/rex-ledger")).entries.is_empty());
+    }
+
+    #[test]
+    fn ledger_cache_reuses_unchanged_daily_files_and_reloads_modified() {
+        use std::io::Write;
+        let dir = tmp();
+        let commands = dir.path().join("commands");
+        std::fs::create_dir_all(&commands).unwrap();
+        let old = commands.join("2026-12-01.jsonl");
+        let today = commands.join("2026-12-02.jsonl");
+        std::fs::write(&old, "{\"v\":1,\"kind\":\"command\",\"cmd\":\"old-cmd\",\"ts\":10}\nnot-json\n").unwrap();
+        std::fs::write(&today, "{\"v\":1,\"kind\":\"command\",\"cmd\":\"today-1\",\"ts\":20}\n").unwrap();
+
+        let mut cache = LedgerCache::default();
+        let r1 = read_dir_with_cache(dir.path(), &mut cache, Duration::ZERO);
+        assert_eq!(cache.hits, 0);
+        assert_eq!(r1.entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["old-cmd", "today-1"]);
+        assert_eq!(r1.skipped, 1);
+
+        let r2 = read_dir_with_cache(dir.path(), &mut cache, Duration::ZERO);
+        assert_eq!(cache.hits, 2);
+        assert_eq!(r2.entries, r1.entries);
+        assert_eq!(r2.skipped, 1);
+
+        let mut f = std::fs::OpenOptions::new().append(true).open(&today).unwrap();
+        writeln!(f, "{{\"v\":1,\"kind\":\"command\",\"cmd\":\"today-2\",\"ts\":30}}").unwrap();
+        drop(f);
+
+        let r3 = read_dir_with_cache(dir.path(), &mut cache, Duration::ZERO);
+        assert_eq!(cache.hits, 3, "only the unchanged older file stayed cached");
+        assert_eq!(r3.entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["old-cmd", "today-1", "today-2"]);
+        assert_eq!(r3.skipped, 1);
     }
 }
