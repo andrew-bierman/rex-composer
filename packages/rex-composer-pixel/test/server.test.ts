@@ -482,4 +482,69 @@ describe("bridge server", () => {
     expect(calls).toEqual([]);
     expect((await submit("ls", { Cookie: cookie, Origin: server!.origin })).status).toBe(200);
   });
+
+  test("reuses initialProcessReply and initialModes on startup while still refreshing on submit", async () => {
+    let processCalls = 0;
+    let modesCalls = 0;
+    const calls: string[] = [];
+
+    server = await startBridgeServer({
+      transport: {
+        process: async () => {
+          processCalls += 1;
+          return { foreground: { name: "zsh", cwd: "/Users/test/next" }, home: "/Users/test" };
+        },
+        modes: async () => {
+          modesCalls += 1;
+          return { bracketedPaste: true };
+        },
+        paste: async (text) => {
+          calls.push(`paste:${text}`);
+        },
+        pressEnter: async () => {
+          calls.push("enter");
+        },
+        focusOrigin: async () => {},
+      },
+      session: "session:1",
+      target: "block:1",
+      after: "stay",
+      enterDelayMs: 0,
+      noHistory: true,
+      initialProcessReply: {
+        foreground: { name: "claude", cwd: "/Users/test/project" },
+        home: "/Users/test",
+      },
+      initialModes: { bracketedPaste: true },
+    });
+
+    // Startup reused pre-fetched target state without spawning extra transport probes.
+    expect(processCalls).toBe(0);
+    expect(modesCalls).toBe(0);
+
+    const stateRes = await fetch(`${server.origin}/api/state`, {
+      headers: { "X-Rex-Token": server.token },
+    });
+    expect(stateRes.status).toBe(200);
+    const state = (await stateRes.json()) as {
+      target: { name: string; kind: string; cwd: string; bracketedPaste: boolean };
+    };
+    expect(state.target).toMatchObject({
+      name: "claude",
+      kind: "agent",
+      cwd: "~/project",
+      bracketedPaste: true,
+    });
+
+    // Submitting must still perform fresh process + modes checks.
+    const submitRes = await fetch(`${server.origin}/api/submit`, {
+      method: "POST",
+      headers: { "X-Rex-Token": server.token },
+      body: JSON.stringify({ text: "ls", enter: true }),
+    });
+    expect(submitRes.status).toBe(200);
+    expect(processCalls).toBe(1);
+    expect(modesCalls).toBe(1);
+    expect(calls).toEqual(["paste:ls", "enter"]);
+  });
 });
