@@ -77,6 +77,9 @@ pub struct App {
     pub quit: bool,
     cfg: Config,
     history: History,
+    /// False until the user opens search or browses with Up, keeping startup
+    /// free of disk I/O and shell-history parsing.
+    history_loaded: bool,
     /// Set by the file watcher; the history reloads lazily when search opens.
     pub history_dirty: Arc<AtomicBool>,
     browse: Option<Browse>,
@@ -148,7 +151,8 @@ impl App {
             status: None,
             target_error: None,
             quit: false,
-            history: History::load(&cfg.paths),
+            history: History::default(),
+            history_loaded: false,
             history_dirty: Arc::new(AtomicBool::new(false)),
             cfg,
             browse: None,
@@ -171,6 +175,35 @@ impl App {
     /// False with `--no-enter`: plain Enter only pastes, and Ctrl+O sends.
     pub fn enter_sends(&self) -> bool {
         self.cfg.enter
+    }
+
+    /// 1-based `(position, total)` while browsing history with Up/Down.
+    pub fn browse_position(&self) -> Option<(usize, usize)> {
+        self.browse.as_ref().filter(|b| b.loaded == self.text()).map(|b| (b.idx + 1, self.history.entries.len().max(1)))
+    }
+
+    /// Character count of the current selection, or 0 when nothing is selected.
+    pub fn selection_chars(&self) -> usize {
+        let Some(((r0, c0), (r1, c1))) = self.editor.selection_range() else { return 0 };
+        if (r0, c0) == (r1, c1) {
+            return 0;
+        }
+        let lines = self.editor.lines();
+        if r0 == r1 {
+            return c1.saturating_sub(c0);
+        }
+        let mut total = lines.get(r0).map_or(0, |l| l.chars().count().saturating_sub(c0));
+        for row in (r0 + 1)..r1 {
+            total += 1 + lines.get(row).map_or(0, |l| l.chars().count());
+        }
+        total + 1 + c1
+    }
+
+    /// `(lines, chars)` for the current draft, or `(0, 0)` when empty.
+    pub fn draft_stats(&self) -> (usize, usize) {
+        let lines = self.editor.lines();
+        let chars: usize = lines.iter().map(|l| l.chars().count()).sum::<usize>() + lines.len().saturating_sub(1);
+        if chars == 0 { (0, 0) } else { (lines.len(), chars) }
     }
 
     pub fn agents(&self) -> &[String] {
@@ -583,13 +616,15 @@ impl App {
         self.browse.as_ref().is_some_and(|b| b.loaded == self.text())
     }
 
-    /// Reload history if a source changed, keeping the browse position on the
-    /// same entry (indexes shift when entries are added or removed).
+    /// Reload history on first access or when a source changed, keeping the browse
+    /// position on the same entry (indexes shift when entries are added or removed).
     fn refresh_history(&mut self) {
-        if !self.history_dirty.swap(false, Ordering::Relaxed) {
+        let dirty = self.history_dirty.swap(false, Ordering::Relaxed);
+        if self.history_loaded && !dirty {
             return;
         }
         self.history = History::load(&self.cfg.paths);
+        self.history_loaded = true;
         if let Some(b) = &mut self.browse {
             let entries = &self.history.entries;
             b.idx = entries
@@ -865,7 +900,7 @@ impl App {
         }
         match key.code {
             KeyCode::Esc => self.mode = Mode::Compose,
-            KeyCode::Enter => self.load_selected(),
+            KeyCode::Enter | KeyCode::Tab => self.load_selected(),
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
             KeyCode::PageUp => self.move_selection(-page),
@@ -2687,5 +2722,35 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    }
+
+    #[test]
+    fn startup_loads_history_lazily_on_first_browse_or_search() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        history::append_own(&dir.path().join("history.jsonl"), "echo lazy", None).unwrap();
+        let mut a = app_in(&dir, After::Stay);
+        assert_eq!(a.history_len(), 0, "App::new skips disk I/O until history is accessed");
+        let rex = Mock::new(BASH, true);
+        a.on_key(key(KeyCode::Up, NONE), &rex);
+        assert_eq!(a.history_len(), 1);
+        assert_eq!(a.text(), "echo lazy");
+        assert_eq!(a.browse_position(), Some((1, 1)));
+    }
+
+    #[test]
+    fn tab_loads_selected_search_result_and_stats_track_draft_and_selection() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        history::append_own(&dir.path().join("history.jsonl"), "cargo clippy", None).unwrap();
+        let mut a = app_in(&dir, After::Stay);
+        let rex = Mock::new(BASH, true);
+        assert_eq!(a.draft_stats(), (0, 0));
+        assert_eq!(a.selection_chars(), 0);
+        a.on_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL), &rex);
+        a.on_key(key(KeyCode::Tab, NONE), &rex);
+        assert!(matches!(a.mode, Mode::Compose));
+        assert_eq!(a.text(), "cargo clippy");
+        assert_eq!(a.draft_stats(), (1, 12));
+        a.editor.select_all();
+        assert_eq!(a.selection_chars(), 12);
     }
 }
