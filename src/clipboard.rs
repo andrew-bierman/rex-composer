@@ -5,7 +5,8 @@
 use crate::proc;
 use base64::Engine;
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -40,6 +41,17 @@ pub fn osc52(text: &str) -> String {
     format!("\x1b]52;c;{}\x1b\\", base64::engine::general_purpose::STANDARD.encode(text))
 }
 
+/// Last working writer/reader index in `WRITERS`/`READERS`, tried first on
+/// subsequent calls so Linux X11/Wayland hosts avoid repeatedly spawning absent
+/// helpers (`pbcopy`, failing `wl-copy`, etc.).
+static LAST_WRITER: AtomicUsize = AtomicUsize::new(usize::MAX);
+static LAST_READER: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+fn helper_order(len: usize, preferred: usize) -> impl Iterator<Item = usize> {
+    let first = (preferred < len).then_some(preferred);
+    first.into_iter().chain((0..len).filter(move |&i| first != Some(i)))
+}
+
 impl Clipboard for SystemClipboard {
     fn write(&self, text: &str) {
         let mut out = std::io::stdout();
@@ -48,7 +60,7 @@ impl Clipboard for SystemClipboard {
         let text = text.to_owned();
         let (done, finished) = mpsc::channel();
         std::thread::spawn(move || {
-            copy_with_helper(WRITERS, &text);
+            copy_with_helper_sticky(WRITERS, &text, HELPER_LIMIT, &LAST_WRITER);
             let _ = done.send(());
         });
         // Usually done in milliseconds. Waiting keeps a quick exit from cutting the copy short.
@@ -56,66 +68,67 @@ impl Clipboard for SystemClipboard {
     }
 
     fn read(&self) -> Option<String> {
-        read_with_helper(READERS, READ_LIMIT)
+        read_with_helper_sticky(READERS, READ_LIMIT, &LAST_READER)
     }
 }
 
-/// The output of the first of `readers` that runs, succeeds and prints text.
-fn read_with_helper(readers: &[&[&str]], limit: Duration) -> Option<String> {
-    readers.iter().find_map(|argv| {
+/// The output of the first of `readers` that runs, succeeds and prints text,
+/// trying the last working helper first and updating `preferred` on success.
+fn read_with_helper_sticky(readers: &[&[&str]], limit: Duration, preferred: &AtomicUsize) -> Option<String> {
+    let hint = preferred.load(Ordering::Relaxed);
+    for idx in helper_order(readers.len(), hint) {
+        let argv = readers[idx];
         let mut cmd = Command::new(argv[0]);
         cmd.args(&argv[1..]);
         // The tool waits on whichever program owns the selection, which may be hung.
-        let out = proc::run(cmd, None, limit).ok().filter(|o| o.status.success())?;
-        String::from_utf8(out.stdout?).ok()
-    })
+        let Some(out) = proc::run(cmd, None, limit).ok().filter(|o| o.status.success()) else { continue };
+        let Some(text) = out.stdout.and_then(|b| String::from_utf8(b).ok()) else { continue };
+        preferred.store(idx, Ordering::Relaxed);
+        return Some(text);
+    }
+    None
 }
 
 /// How long one writer helper may take before it is killed and the next is tried.
 const HELPER_LIMIT: Duration = Duration::from_secs(5);
 
-fn copy_with_helper(writers: &[&[&str]], text: &str) {
-    copy_with_helper_within(writers, text, HELPER_LIMIT);
-}
-
-fn copy_with_helper_within(writers: &[&[&str]], text: &str, limit: Duration) {
-    for argv in writers {
-        let spawned = Command::new(argv[0])
-            .args(&argv[1..])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        // A missing helper fails to spawn; try the next one. Stop at the first that works.
-        let Ok(mut child) = spawned else { continue };
-        if let Some(mut stdin) = child.stdin.take() {
-            // On its own thread: a helper that never reads would block the write
-            // forever. Killing it below closes the pipe and ends the thread.
-            let data = text.to_owned();
-            std::thread::spawn(move || stdin.write_all(data.as_bytes()));
-        }
-        let start = std::time::Instant::now();
-        let ok = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status.success(),
-                Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(3)),
-                // Hung (a selection owner stuck on a dead display) or unwaitable.
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break false;
-                }
-            }
-        };
-        if ok {
+fn copy_with_helper_sticky(writers: &[&[&str]], text: &str, limit: Duration, preferred: &AtomicUsize) {
+    let hint = preferred.load(Ordering::Relaxed);
+    for idx in helper_order(writers.len(), hint) {
+        let argv = writers[idx];
+        let mut cmd = Command::new(argv[0]);
+        cmd.args(&argv[1..]);
+        // Uses `proc::run_quiet` so SIGCHLD=SIG_IGN, piped stdin backpressure,
+        // and hung selection owners on dead displays are all handled safely.
+        if proc::run_quiet(cmd, Some(text.as_bytes()), limit).is_ok_and(|s| s.success()) {
+            preferred.store(idx, Ordering::Relaxed);
             break;
         }
     }
 }
 
 #[cfg(test)]
+fn read_with_helper(readers: &[&[&str]], limit: Duration) -> Option<String> {
+    let preferred = AtomicUsize::new(usize::MAX);
+    read_with_helper_sticky(readers, limit, &preferred)
+}
+
+#[cfg(test)]
+fn copy_with_helper(writers: &[&[&str]], text: &str) {
+    copy_with_helper_within(writers, text, HELPER_LIMIT);
+}
+
+#[cfg(test)]
+fn copy_with_helper_within(writers: &[&[&str]], text: &str, limit: Duration) {
+    let preferred = AtomicUsize::new(usize::MAX);
+    copy_with_helper_sticky(writers, text, limit, &preferred);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::process::Stdio;
 
     /// Fake clipboard tools in a scratch directory, so no test touches the real
     /// clipboard. Each takes the path of a file to copy into or print from.
@@ -197,5 +210,33 @@ mod tests {
     fn osc52_is_base64_with_st_terminator() {
         // "hi" -> aGk= per RFC 4648.
         assert_eq!(osc52("hi"), "\x1b]52;c;aGk=\x1b\\");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sticky_helper_tries_last_working_helper_first_and_falls_back() {
+        let tools = Tools::new();
+        let (log, clip, flag) = (tools.path("log"), tools.path("clip"), tools.path("fail_second"));
+        let first = tools.tool("first", "echo first >> \"$1\"; exit 1");
+        let second = tools.tool("second", "if [ -e \"$1\" ]; then exit 1; fi; echo second >> \"$2\"; cat > \"$3\"");
+        let third = tools.tool("third", "echo third >> \"$1\"; cat > \"$2\"");
+        let writers: &[&[&str]] = &[&[&first, &log], &[&second, &flag, &log, &clip], &[&third, &log, &clip]];
+        let pref = AtomicUsize::new(usize::MAX);
+
+        // First call probes `first` (fails), then `second` (succeeds) and caches index 1.
+        copy_with_helper_sticky(writers, "one", Duration::from_secs(2), &pref);
+        assert_eq!(pref.load(Ordering::Relaxed), 1);
+        assert_eq!(std::fs::read_to_string(&clip).unwrap(), "one");
+
+        // Second call hits `second` directly without touching `first`.
+        copy_with_helper_sticky(writers, "two", Duration::from_secs(2), &pref);
+        assert_eq!(std::fs::read_to_string(&clip).unwrap(), "two");
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().collect::<Vec<_>>(), ["first", "second", "second"]);
+
+        // Once `second` starts failing, it falls back to `third` and updates preference.
+        std::fs::write(&flag, "fail").unwrap();
+        copy_with_helper_sticky(writers, "three", Duration::from_secs(2), &pref);
+        assert_eq!(pref.load(Ordering::Relaxed), 2);
+        assert_eq!(std::fs::read_to_string(&clip).unwrap(), "three");
     }
 }

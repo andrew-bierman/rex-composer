@@ -14,9 +14,12 @@ use directories::{BaseDirs, ProjectDirs};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, SystemTime};
 
 /// In order of preference when the same command has the same time in two sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -111,7 +114,10 @@ pub fn parse_zsh(text: &str) -> Vec<Entry> {
 /// `\n` is a newline and `\\` a backslash.
 pub fn parse_fish(text: &str) -> Vec<Entry> {
     fn unescape(s: &str) -> String {
-        let mut out = String::new();
+        if !s.contains('\\') {
+            return s.to_owned();
+        }
+        let mut out = String::with_capacity(s.len());
         let mut it = s.chars();
         while let Some(c) = it.next() {
             if c != '\\' {
@@ -154,28 +160,78 @@ struct Saved {
     cwd: Option<String>,
 }
 
-/// Whether `path` is (or links to) a regular file. Reading a FIFO waits for a
-/// writer that may never come, and a history source is read on the UI thread.
-pub(crate) fn is_regular_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_file())
+/// Minimum age before a file's parsed entries may be served from cache,
+/// preventing racy-mtime misses when a file is rewritten twice within one
+/// filesystem timestamp tick.
+pub(crate) const CACHE_RACY_WINDOW: Duration = Duration::from_secs(2);
+
+/// Upper bound on cached files per process-wide source cache.
+pub(crate) const MAX_CACHED_FILES: usize = 512;
+
+/// Lightweight file identity used to skip re-reading unchanged history files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self { len: meta.len(), modified: meta.modified().ok() }
+        }
+    }
+
+    /// True when the file's mtime is older than `racy_window` relative to `now`,
+    /// so an in-place same-length overwrite in the same timer tick cannot slip by.
+    pub(crate) fn is_clean(self, now: SystemTime, racy_window: Duration) -> bool {
+        if racy_window.is_zero() {
+            return true;
+        }
+        self.modified.and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= racy_window)
+    }
+}
+
+/// Metadata stamp for a regular file (or symlink to one), or `None` for missing
+/// paths, directories, FIFOs, devices, or unreadable metadata.
+pub(crate) fn regular_file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    meta.is_file().then(|| FileStamp::from_metadata(&meta))
 }
 
 /// The bytes of a regular file; `None` for anything else or unreadable.
+#[cfg(test)]
 fn read_regular(path: &Path) -> Option<Vec<u8>> {
-    if !is_regular_file(path) {
-        return None;
-    }
+    regular_file_stamp(path)?;
     std::fs::read(path).ok()
 }
 
+#[cfg(test)]
 pub fn read_own(path: &Path) -> Vec<Entry> {
     // Parse per line from bytes: one torn or non-UTF-8 line must not hide the rest.
     let Some(bytes) = read_regular(path) else { return vec![] };
-    bytes
-        .split(|&b| b == b'\n')
-        .filter_map(|l| serde_json::from_slice::<Saved>(l).ok())
-        .map(|s| Entry { text: s.text, ts: Some(s.ts), cwd: s.cwd, source: Source::Composer })
-        .collect()
+    parse_own_bytes(&bytes)
 }
 
 /// Whether a send goes into the composer's own history. Sends are recorded in
@@ -321,10 +377,16 @@ fn unmetafy(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn parse_shell_file(path: &Path) -> Vec<Entry> {
-    let Some(bytes) = read_regular(path) else { return vec![] };
+fn unmetafy_owned(bytes: Vec<u8>) -> Vec<u8> {
+    if !bytes.contains(&0x83) {
+        return bytes;
+    }
+    unmetafy(&bytes)
+}
+
+fn parse_shell_bytes(path: &Path, bytes: Vec<u8>) -> Vec<Entry> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let bytes = if name.contains("zsh") { unmetafy(&bytes) } else { bytes };
+    let bytes = if name.contains("zsh") { unmetafy_owned(bytes) } else { bytes };
     // Anything still not UTF-8 was not UTF-8 in the shell either.
     let text = String::from_utf8_lossy(&bytes);
     match name {
@@ -334,7 +396,84 @@ fn parse_shell_file(path: &Path) -> Vec<Entry> {
     }
 }
 
+#[cfg(test)]
+fn parse_shell_file(path: &Path) -> Vec<Entry> {
+    let Some(bytes) = read_regular(path) else { return vec![] };
+    parse_shell_bytes(path, bytes)
+}
+
+fn parse_own_bytes(bytes: &[u8]) -> Vec<Entry> {
+    bytes
+        .split(|&b| b == b'\n')
+        .filter_map(|l| serde_json::from_slice::<Saved>(l).ok())
+        .map(|s| Entry { text: s.text, ts: Some(s.ts), cwd: s.cwd, source: Source::Composer })
+        .collect()
+}
+
+#[derive(Debug, Default)]
+struct SourceCache {
+    files: HashMap<PathBuf, (FileStamp, Vec<Entry>)>,
+    #[cfg(test)]
+    hits: usize,
+}
+
+impl SourceCache {
+    fn read_cached(
+        &mut self,
+        path: &Path,
+        racy_window: Duration,
+        parse: impl FnOnce(Vec<u8>) -> Vec<Entry>,
+    ) -> Vec<Entry> {
+        let Some(stamp) = regular_file_stamp(path) else {
+            self.files.remove(path);
+            return vec![];
+        };
+        let now = SystemTime::now();
+        if stamp.is_clean(now, racy_window)
+            && let Some((cached_stamp, entries)) = self.files.get(path)
+            && *cached_stamp == stamp
+        {
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            return entries.clone();
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            self.files.remove(path);
+            return vec![];
+        };
+        let entries = parse(bytes);
+        if self.files.len() >= MAX_CACHED_FILES && !self.files.contains_key(path) {
+            self.files.clear();
+        }
+        self.files.insert(path.to_path_buf(), (stamp, entries.clone()));
+        entries
+    }
+}
+
+fn global_source_cache() -> &'static Mutex<SourceCache> {
+    static CACHE: OnceLock<Mutex<SourceCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(SourceCache::default()))
+}
+
 // ---- merged history --------------------------------------------------------
+
+const CWD_BONUS: u32 = 40;
+/// Cap retained UTF-32 scratch buffer so one giant entry does not pin megabytes.
+const MAX_SCRATCH_CHARS: usize = 16 * 1024;
+
+struct SearchScratch {
+    matcher: Matcher,
+    buf: Vec<char>,
+}
+
+thread_local! {
+    static SEARCH_SCRATCH: RefCell<SearchScratch> = RefCell::new(SearchScratch {
+        matcher: Matcher::new(Config::DEFAULT),
+        buf: Vec::new(),
+    });
+}
 
 #[derive(Debug, Default)]
 pub struct History {
@@ -345,34 +484,80 @@ pub struct History {
 
 impl History {
     pub fn load(paths: &Paths) -> Self {
+        let mut cache = global_source_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        Self::load_with_cache(paths, &mut cache, CACHE_RACY_WINDOW)
+    }
+
+    fn load_with_cache(paths: &Paths, cache: &mut SourceCache, racy_window: Duration) -> Self {
         let led = ledger::read_dir(&paths.ledger_dir);
-        let mut all = read_own(&paths.own);
+        let mut all = cache.read_cached(&paths.own, racy_window, |b| parse_own_bytes(&b));
         all.extend(led.entries);
         // File order is oldest to newest; `merge` uses it as the tie-break for
         // entries without a timestamp.
-        all.extend(paths.shell_files.iter().flat_map(|p| parse_shell_file(p)));
+        for p in &paths.shell_files {
+            all.extend(cache.read_cached(p, racy_window, |b| parse_shell_bytes(p, b)));
+        }
         Self { entries: merge(all), ledger_skipped: led.skipped }
     }
 
     /// Rank entries for `query`. Empty query keeps recency order. Entries from
     /// the target's cwd get a bonus (rank-only, never hides anything).
     pub fn search(&self, query: &str, cwd: Option<&str>) -> Vec<&Entry> {
-        let same_cwd = |e: &Entry| cwd.is_some() && e.cwd.as_deref() == cwd;
-        let mut scored: Vec<(u32, usize, &Entry)> = if query.trim().is_empty() {
-            self.entries.iter().enumerate().map(|(i, e)| (0, i, e)).collect()
-        } else {
-            let mut matcher = Matcher::new(Config::DEFAULT);
-            let pat = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
-            let mut buf = Vec::new();
-            self.entries
+        if query.trim().is_empty() {
+            let Some(cwd) = cwd else {
+                return self.entries.iter().collect();
+            };
+            let mut same = Vec::with_capacity(self.entries.len());
+            let mut other = Vec::new();
+            for e in &self.entries {
+                if e.cwd.as_deref() == Some(cwd) {
+                    same.push(e);
+                } else {
+                    other.push(e);
+                }
+            }
+            same.extend(other);
+            return same;
+        }
+        let pat = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+        let mut scored: Vec<(u32, usize, &Entry)> = SEARCH_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let SearchScratch { matcher, buf } = &mut *scratch;
+            let results = self
+                .entries
                 .iter()
                 .enumerate()
-                .filter_map(|(i, e)| pat.score(Utf32Str::new(&e.text, &mut buf), &mut matcher).map(|s| (s, i, e)))
-                .collect()
-        };
-        let bonus = |e: &Entry| if same_cwd(e) { 40u32 } else { 0 };
-        scored.sort_by(|a, b| b.0.saturating_add(bonus(b.2)).cmp(&a.0.saturating_add(bonus(a.2))).then(a.1.cmp(&b.1)));
+                .filter_map(|(i, e)| {
+                    buf.clear();
+                    let score = pat.score(Utf32Str::new(&e.text, buf), matcher)?;
+                    let bonus = if cwd.is_some() && e.cwd.as_deref() == cwd { CWD_BONUS } else { 0 };
+                    Some((score.saturating_add(bonus), i, e))
+                })
+                .collect();
+            if buf.capacity() > MAX_SCRATCH_CHARS {
+                buf.clear();
+                buf.shrink_to(MAX_SCRATCH_CHARS);
+            }
+            results
+        });
+        scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         scored.into_iter().map(|(_, _, e)| e).collect()
+    }
+}
+
+struct EntryMeta {
+    index: usize,
+    ts: Option<f64>,
+    cwd: Option<String>,
+    source: Source,
+}
+
+fn cmp_meta(a: &EntryMeta, b: &EntryMeta) -> std::cmp::Ordering {
+    match (a.ts, b.ts) {
+        (Some(x), Some(y)) => y.total_cmp(&x).then(a.source.cmp(&b.source)).then(b.index.cmp(&a.index)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b.index.cmp(&a.index),
     }
 }
 
@@ -381,20 +566,29 @@ impl History {
 /// seconds. Untimestamped ones (bash without HISTTIMEFORMAT) follow, latest
 /// file line first.
 fn merge(all: Vec<Entry>) -> Vec<Entry> {
-    let mut indexed: Vec<(usize, Entry)> = all.into_iter().enumerate().collect();
-    indexed.sort_by(|(ia, a), (ib, b)| match (a.ts, b.ts) {
-        (Some(x), Some(y)) => y.total_cmp(&x).then(a.source.cmp(&b.source)).then(ib.cmp(ia)),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => ib.cmp(ia),
-    });
-    let mut seen = HashSet::new();
-    indexed.into_iter().map(|(_, e)| e).filter(|e| seen.insert(e.text.clone())).collect()
+    let mut best: HashMap<String, EntryMeta> = HashMap::with_capacity(all.len().min(4096));
+    for (index, e) in all.into_iter().enumerate() {
+        let meta = EntryMeta { index, ts: e.ts, cwd: e.cwd, source: e.source };
+        match best.entry(e.text) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(meta);
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if cmp_meta(&meta, slot.get()) == std::cmp::Ordering::Less {
+                    slot.insert(meta);
+                }
+            }
+        }
+    }
+    let mut unique: Vec<(String, EntryMeta)> = best.into_iter().collect();
+    unique.sort_unstable_by(|(_, a), (_, b)| cmp_meta(a, b));
+    unique.into_iter().map(|(text, meta)| Entry { text, ts: meta.ts, cwd: meta.cwd, source: meta.source }).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn bash_with_and_without_timestamps() {
@@ -866,5 +1060,100 @@ mod tests {
         assert!(h.entries.iter().any(|e| e.text == "ok-own"));
         assert!(h.entries.iter().any(|e| e.text == "echo valid-zsh"));
         assert!(!h.search("valid-zsh", Some(&weird.to_string_lossy())).is_empty());
+    }
+
+    #[test]
+    fn source_cache_reuses_unchanged_files_and_invalidates_on_change_or_delete() {
+        let dir = tmp();
+        let own = dir.path().join("history.jsonl");
+        let bash = dir.path().join(".bash_history");
+        std::fs::write(&own, "{\"v\":1,\"ts\":10.0,\"text\":\"own-1\",\"cwd\":null}\n").unwrap();
+        std::fs::write(&bash, "#5\nbash-1\n").unwrap();
+        let paths = Paths { own: own.clone(), ledger_dir: dir.path().join("none"), shell_files: vec![bash.clone()] };
+
+        let mut cache = SourceCache::default();
+        let first = History::load_with_cache(&paths, &mut cache, Duration::ZERO);
+        assert_eq!(cache.hits, 0);
+        assert_eq!(first.entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["own-1", "bash-1"]);
+
+        // Second load with unchanged metadata serves both files from cache.
+        let second = History::load_with_cache(&paths, &mut cache, Duration::ZERO);
+        assert_eq!(cache.hits, 2);
+        assert_eq!(second.entries, first.entries);
+
+        // Appending invalidates only the modified file while the other stays cached.
+        append_own(&own, "own-2", Some("/w")).unwrap();
+        let third = History::load_with_cache(&paths, &mut cache, Duration::ZERO);
+        assert_eq!(cache.hits, 3, "bash stayed cached while own reloaded");
+        assert_eq!(third.entries[0].text, "own-2");
+        assert_eq!(third.entries[1].text, "own-1");
+
+        // Deleting a shell file clears its cached entries cleanly.
+        std::fs::remove_file(&bash).unwrap();
+        let fourth = History::load_with_cache(&paths, &mut cache, Duration::ZERO);
+        assert!(!fourth.entries.iter().any(|e| e.text == "bash-1"));
+    }
+
+    #[test]
+    fn source_cache_never_serves_stale_data_within_racy_window() {
+        let dir = tmp();
+        let bash = dir.path().join(".bash_history");
+        std::fs::write(&bash, "echo aaa\n").unwrap();
+        let paths = Paths {
+            own: dir.path().join("none.jsonl"),
+            ledger_dir: dir.path().join("none"),
+            shell_files: vec![bash.clone()],
+        };
+        let mut cache = SourceCache::default();
+        let h1 = History::load_with_cache(&paths, &mut cache, CACHE_RACY_WINDOW);
+        assert_eq!(h1.entries[0].text, "echo aaa");
+
+        // Same-length overwrite inside the coarse mtime tick must still be read fresh.
+        std::fs::write(&bash, "echo bbb\n").unwrap();
+        let h2 = History::load_with_cache(&paths, &mut cache, CACHE_RACY_WINDOW);
+        assert_eq!(cache.hits, 0, "freshly written files bypass cache during racy window");
+        assert_eq!(h2.entries[0].text, "echo bbb");
+    }
+
+    #[test]
+    fn merge_dedupes_across_sources_and_preserves_tie_breaking() {
+        let m = merge(vec![
+            Entry { text: "shared".into(), ts: Some(100.0), cwd: None, source: Source::Shell },
+            Entry { text: "shared".into(), ts: Some(100.0), cwd: Some("/led".into()), source: Source::Ledger },
+            Entry { text: "shared".into(), ts: Some(100.0), cwd: Some("/cmp".into()), source: Source::Composer },
+            Entry { text: "untimed".into(), ts: None, cwd: None, source: Source::Shell },
+            Entry { text: "untimed".into(), ts: None, cwd: Some("/later".into()), source: Source::Shell },
+            Entry { text: "older".into(), ts: Some(50.0), cwd: None, source: Source::Composer },
+        ]);
+        assert_eq!(m.len(), 3);
+        assert_eq!((m[0].text.as_str(), m[0].source, m[0].cwd.as_deref()), ("shared", Source::Composer, Some("/cmp")));
+        assert_eq!(m[1].text, "older");
+        assert_eq!((m[2].text.as_str(), m[2].cwd.as_deref()), ("untimed", Some("/later")));
+    }
+
+    #[test]
+    fn search_empty_query_partitions_same_cwd_preserving_recency() {
+        let h = History {
+            entries: vec![
+                entry("a", Some(4.0), Some("/other")),
+                entry("b", Some(3.0), Some("/here")),
+                entry("c", Some(2.0), None),
+                entry("d", Some(1.0), Some("/here")),
+            ],
+            ledger_skipped: 0,
+        };
+        let got: Vec<_> = h.search("   ", Some("/here")).into_iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(got, ["b", "d", "a", "c"]);
+        let plain: Vec<_> = h.search("", None).into_iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(plain, ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn unmetafy_owned_skips_copy_for_plain_bytes_and_decodes_metafied() {
+        let plain = b"git status\n".to_vec();
+        let ptr = plain.as_ptr();
+        let out = unmetafy_owned(plain);
+        assert_eq!(out.as_ptr(), ptr, "plain bytes reuse the existing allocation");
+        assert_eq!(unmetafy_owned(b"a\xc3\x83\x80b".to_vec()), "a\u{e0}b".as_bytes());
     }
 }

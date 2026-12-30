@@ -200,8 +200,12 @@ fn resolve_command_in(cmd_spec: &str, env: &SearchEnv<'_>, automatic: bool) -> O
                 && prog == "edit"
                 && std::fs::read_link(candidate).is_ok_and(|p| p.file_name() == Some(OsStr::new("ex"))))
     };
+    let mut seen_dirs = std::collections::HashSet::new();
     if let Some(paths) = env.path_env {
         for dir in std::env::split_paths(paths) {
+            if !seen_dirs.insert(dir.clone()) {
+                continue;
+            }
             let candidate = dir.join(&prog);
             if usable(&candidate) {
                 return Some(ResolvedEditor { program: candidate, extra_args });
@@ -225,6 +229,9 @@ fn resolve_command_in(cmd_spec: &str, env: &SearchEnv<'_>, automatic: bool) -> O
     fallbacks.extend(env.system_fallbacks.iter().map(|dir| dir.to_path_buf()));
 
     for dir in fallbacks {
+        if !seen_dirs.insert(dir.clone()) {
+            continue;
+        }
         let candidate = dir.join(&prog);
         if usable(&candidate) {
             return Some(ResolvedEditor { program: candidate, extra_args });
@@ -260,11 +267,15 @@ pub struct DraftFile {
 
 impl DraftFile {
     pub fn create_in(dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating drafts dir {}", dir.display()))?;
+        history::private_dir(dir).with_context(|| format!("creating drafts dir {}", dir.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            if let Ok(meta) = std::fs::metadata(dir)
+                && meta.permissions().mode() & 0o077 != 0
+            {
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
         }
 
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -301,6 +312,12 @@ impl DraftFile {
 
 impl Drop for DraftFile {
     fn drop(&mut self) {
+        {
+            let mut open = OPEN_DRAFT.lock().unwrap_or_else(PoisonError::into_inner);
+            if open.as_ref() == Some(&self.path) {
+                *open = None;
+            }
+        }
         if !self.keep {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -885,5 +902,37 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn draft_file_drop_clears_open_draft_tracking_and_protects_kept_draft() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let kept_path = {
+            let draft = DraftFile::create_in(dir.path()).unwrap();
+            let path = draft.path().to_path_buf();
+            *OPEN_DRAFT.lock().unwrap_or_else(PoisonError::into_inner) = Some(path.clone());
+            // Even an empty kept draft must not be removed by a late signal cleanup
+            // once `DraftFile` has been dropped.
+            draft.keep()
+        };
+        assert_ne!(OPEN_DRAFT.lock().unwrap_or_else(PoisonError::into_inner).as_ref(), Some(&kept_path));
+        discard_unsaved_draft();
+        assert!(kept_path.exists(), "kept draft survives late signal cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_in_creates_private_drafts_dir_and_tightens_existing_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let fresh = dir.path().join("new-drafts");
+        let _d1 = DraftFile::create_in(&fresh).unwrap();
+        assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o700);
+
+        let loose = dir.path().join("loose-drafts");
+        std::fs::create_dir_all(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _d2 = DraftFile::create_in(&loose).unwrap();
+        assert_eq!(std::fs::metadata(&loose).unwrap().permissions().mode() & 0o777, 0o700);
     }
 }
