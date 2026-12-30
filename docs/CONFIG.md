@@ -21,8 +21,9 @@
 | `shell_history` | bash, zsh and fish files | List of shell history files to search instead of the defaults, such as `{ "~/.zsh_history" }`. Paths start with `/` or `~/`. The format follows the file name: zsh if it contains `zsh`, fish if it contains `fish`, else bash. `{}` reads none. |
 | `no_shell_history` | `false` | `true`: never read shell history files, even those in `shell_history`. |
 | `mouse` | `true` | `false`: leave mouse capture off, so the terminal's own selection works without `Shift`. |
+| `wrap` | `true` | `false`: long lines scroll sideways instead of continuing on the next row. The text sent is the same either way. |
 | `editor` | `"auto"` | `"auto"` (`edit`/`msedit` -> `micro` -> `fresh` -> `$VISUAL`/`$EDITOR`, else built-in), `"builtin"`, or an explicit editor command/path. |
-| `renderer` | `"tui"` | `"tui"`, `"pixel"` (needs `rex-composer-pixel`), or `"auto"`: pixel if installed, else TUI. The pixel renderer ignores `editor`, `mouse` and `ledger_dir`, and never reads shell history. |
+| `renderer` | `"tui"` | `"tui"`, `"pixel"` (needs `rex-composer-pixel`), or `"auto"`: pixel if installed, else TUI. The pixel renderer ignores `editor`, `mouse`, `wrap` and `ledger_dir`, and never reads shell history. |
 | `placement` | `"auto"` | `"split"`, `"panel"` (a floating layer over the target's window), or `"auto"`: a panel for pixel, a split for the TUI. |
 | `panel_bounds` | `{ 0.12, 0.56, 0.76, 0.36 }` | Panel `{ x, y, width, height }` as fractions of the window. |
 | `transparent` | `true` | Transparent pixel window. |

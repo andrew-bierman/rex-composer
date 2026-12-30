@@ -240,4 +240,13 @@ describe("rex sanitization, normalization, and confirmation policy", () => {
     await executeSend(transport, { text: "paste-only", enter: false, confirm: null, stripped: 0 }, 0);
     expect(calls).toEqual(["paste:paste-only"]);
   });
+
+  test("sanitize fast path preserves clean Unicode and slow path strips C0/DEL/C1 controls", () => {
+    const clean = "echo café 日本語 🎉\n\tline two";
+    expect(sanitize(clean)).toEqual({ clean, removed: 0 });
+    expect(sanitize("a\x00b\x1b[201~c\x7fd\u0085e\u009ff\n\tg")).toEqual({
+      clean: "ab[201~cdef\n\tg",
+      removed: 5,
+    });
+  });
 });

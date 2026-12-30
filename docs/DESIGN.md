@@ -86,13 +86,18 @@ bracket. Smoke D only checks that a confirmation appears and can be declined.
   displaces is saved first.
 - **The CLI, not the socket.** The sidecar shells out to `rex api call` and
   `rex send-key`. The wire protocol is not a documented contract. A spawn per
-  call is fine: calls happen on send and every 2 seconds for the header.
+  call is fine: calls happen on send and every 2 seconds for the header. A send
+  first asks for `process` and `modes`; both only read, so they run at the same
+  time. Everything that writes (paste, Enter, focus) stays strictly in order.
 - **Kitty keyboard flag `DISAMBIGUATE_ESCAPE_CODES` only.** Requesting
   more flags was considered, including event types; that only adds release events we would discard.
   Alt+Enter and Ctrl+J stay as fallbacks.
 - **Mouse capture on by default** (`--no-mouse` / `mouse = false` turns it off) so click,
   drag and word/line select work in the editor. The cost: terminal-native selection needs
   Shift (Option on macOS) held.
+- **Long lines wrap on screen** (`--no-wrap` / `wrap = false` turns it off). Prompts are
+  prose, and the split is narrow. Wrapping is drawing only: no newline is added to
+  the draft or to what is sent. Rows are worked out again on every edit, for the whole draft.
 - **No config file.** The Lua `setup{}` passes flags. One place to configure.
 - **Own history file.** Prompts to agents are in no shell history or command
   ledger.

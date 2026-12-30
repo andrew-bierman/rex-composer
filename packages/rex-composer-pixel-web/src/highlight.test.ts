@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   createHighlightScheduler,
+  escapeHtml,
   highlightCode,
   highlightDelayMs,
   highlightFor,
@@ -50,6 +51,21 @@ describe("highlightCode (Shiki JS engine)", () => {
       expect(html).not.toContain("<b>");
       expect(html.match(/<\/pre>/g)?.length).toBe(1);
     }
+  });
+
+  test("escapeHtml returns clean strings unchanged and escapes special characters in one pass", () => {
+    expect(escapeHtml("echo hello world")).toBe("echo hello world");
+    expect(escapeHtml("a < b && c > d")).toBe("a &lt; b &amp;&amp; c &gt; d");
+  });
+
+  test("highlightCode caches identical inputs per language and theme", async () => {
+    const dark1 = await highlightCode("git status --short", "bash", true);
+    const dark2 = await highlightCode("git status --short", "bash", true);
+    const light = await highlightCode("git status --short", "bash", false);
+    const md = await highlightCode("git status --short", "markdown", true);
+    expect(dark2).toBe(dark1);
+    expect(light).not.toBe(dark1);
+    expect(md).not.toBe(dark1);
   });
 });
 

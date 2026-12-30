@@ -13,7 +13,7 @@ use clap::ValueEnum;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Style};
-use ratatui_textarea::{CursorMove, TextArea};
+use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -80,7 +80,12 @@ pub struct App {
     pub target_error: Option<String>,
     pub quit: bool,
     cfg: Config,
+    /// Long lines continue on the next screen row instead of scrolling sideways.
+    wrap: bool,
     history: History,
+    /// False until the user opens search or browses with Up, keeping startup
+    /// free of disk I/O and shell-history parsing.
+    history_loaded: bool,
     /// Set by the file watcher; the history reloads lazily when search opens.
     pub history_dirty: Arc<AtomicBool>,
     browse: Option<Browse>,
@@ -114,13 +119,15 @@ const WHEEL_ROWS: i16 = 3;
 const MULTI_CLICK: Duration = Duration::from_millis(400);
 
 /// `enter`: whether plain Enter also presses Enter in the target.
-pub fn new_editor(enter: bool) -> TextArea<'static> {
-    editor_with(vec![], enter)
+/// `wrap`: whether long lines continue on the next screen row.
+pub fn new_editor(enter: bool, wrap: bool) -> TextArea<'static> {
+    editor_with(vec![], enter, wrap)
 }
 
 /// An editor that starts with `lines`: undo does not go back past them.
-fn editor_with(lines: Vec<String>, enter: bool) -> TextArea<'static> {
+fn editor_with(lines: Vec<String>, enter: bool, wrap: bool) -> TextArea<'static> {
     let mut ed = TextArea::new(lines);
+    ed.set_wrap_mode(if wrap { WrapMode::WordOrGlyph } else { WrapMode::None });
     ed.set_cursor_line_style(Style::default());
     ed.set_block(crate::ui::editor_block());
     // Fixed fg and bg so the highlight reads on dark and light terminals alike.
@@ -153,15 +160,17 @@ fn ctrl_letter(key: &KeyEvent) -> Option<char> {
 impl App {
     pub fn new(cfg: Config, target: TargetInfo) -> Self {
         Self {
-            editor: new_editor(cfg.enter),
+            editor: new_editor(cfg.enter, true),
             mode: Mode::Compose,
             target,
             status: None,
             target_error: None,
             quit: false,
-            history: History::load(&cfg.paths),
+            history: History::default(),
+            history_loaded: false,
             history_dirty: Arc::new(AtomicBool::new(false)),
             cfg,
+            wrap: true,
             browse: None,
             confirming: None,
             bracketed: false,
@@ -176,6 +185,12 @@ impl App {
         }
     }
 
+    /// Wrap long lines (the default), or let them scroll sideways.
+    pub fn set_wrap(&mut self, wrap: bool) {
+        self.wrap = wrap;
+        self.editor.set_wrap_mode(if wrap { WrapMode::WordOrGlyph } else { WrapMode::None });
+    }
+
     pub fn paths(&self) -> &Paths {
         &self.cfg.paths
     }
@@ -183,6 +198,35 @@ impl App {
     /// False with `--no-enter`: plain Enter only pastes, and Ctrl+O sends.
     pub fn enter_sends(&self) -> bool {
         self.cfg.enter
+    }
+
+    /// 1-based `(position, total)` while browsing history with Up/Down.
+    pub fn browse_position(&self) -> Option<(usize, usize)> {
+        self.browse.as_ref().filter(|b| b.loaded == self.text()).map(|b| (b.idx + 1, self.history.entries.len().max(1)))
+    }
+
+    /// Character count of the current selection, or 0 when nothing is selected.
+    pub fn selection_chars(&self) -> usize {
+        let Some(((r0, c0), (r1, c1))) = self.editor.selection_range() else { return 0 };
+        if (r0, c0) == (r1, c1) {
+            return 0;
+        }
+        let lines = self.editor.lines();
+        if r0 == r1 {
+            return c1.saturating_sub(c0);
+        }
+        let mut total = lines.get(r0).map_or(0, |l| l.chars().count().saturating_sub(c0));
+        for row in (r0 + 1)..r1 {
+            total += 1 + lines.get(row).map_or(0, |l| l.chars().count());
+        }
+        total + 1 + c1
+    }
+
+    /// `(lines, chars)` for the current draft, or `(0, 0)` when empty.
+    pub fn draft_stats(&self) -> (usize, usize) {
+        let lines = self.editor.lines();
+        let chars: usize = lines.iter().map(|l| l.chars().count()).sum::<usize>() + lines.len().saturating_sub(1);
+        if chars == 0 { (0, 0) } else { (lines.len(), chars) }
     }
 
     pub fn agents(&self) -> &[String] {
@@ -301,14 +345,8 @@ impl App {
             KeyCode::Char('z' | 'Z') if (ctrl && shift) || alt => {
                 self.editor.redo();
             }
-            KeyCode::Up if !ctrl && !alt && !shift && self.editor.cursor().0 == 0 => self.browse_older(),
-            KeyCode::Down
-                if !ctrl
-                    && !alt
-                    && !shift
-                    && self.browsing()
-                    && self.editor.cursor().0 + 1 == self.editor.lines().len() =>
-            {
+            KeyCode::Up if !ctrl && !alt && !shift && self.editor.screen_cursor().row == 0 => self.browse_older(),
+            KeyCode::Down if !ctrl && !alt && !shift && self.browsing() && self.on_last_screen_row() => {
                 self.browse_newer()
             }
             // The editor library moves by word on Ctrl+arrow only.
@@ -355,6 +393,16 @@ impl App {
         }
     }
 
+    /// Where the text on a screen row starts. Rows past the end give the last one.
+    fn row_start(&self, screen_row: usize) -> (usize, usize) {
+        let c = self.editor.screen_to_data(screen_row, 0);
+        (c.0, c.1)
+    }
+
+    fn on_last_screen_row(&self) -> bool {
+        self.cursor() >= self.row_start(usize::MAX)
+    }
+
     fn cursor(&self) -> (usize, usize) {
         let c = self.editor.cursor();
         (c.0, c.1)
@@ -393,7 +441,14 @@ impl App {
         let forward = if row == from.0 { col > from.1 } else { drawn_after() };
         let edge = if forward { after } else { grapheme::floor(line, col) };
         if edge != col && jumpable(edge) && jumpable(row) {
+            let landed = self.editor.screen_cursor().row;
             self.jump((row as u16, edge as u16));
+            // The end of a wrapped row's last character is the start of the next
+            // row. Stay on the row the move reached, unless that undoes the move.
+            let start = grapheme::floor(&self.editor.lines()[row], col);
+            if self.editor.screen_cursor().row != landed && (row, start) != from {
+                self.jump((row as u16, start as u16));
+            }
         }
     }
 
@@ -467,17 +522,30 @@ impl App {
         let x = col.clamp(a.x, a.right().saturating_sub(1).max(a.x));
         let y = row.clamp(a.y, a.bottom().saturating_sub(1).max(a.y));
         let (top, left) = self.editor.scroll_offset();
-        // Long lines scroll sideways and never wrap, so a screen row is a line.
-        let lines = self.editor.lines();
-        let row = (usize::from(y - a.y) + usize::from(top)).min(lines.len() - 1);
+        // A wrapped line takes several screen rows. Only the part on this one counts.
+        let screen_row = usize::from(y - a.y) + usize::from(top);
+        let (row, start) = self.row_start(screen_row);
+        let next = self.row_start(screen_row + 1);
+        let end = (next.0 == row && next.1 > start).then_some(next.1);
+        let line = &self.editor.lines()[row];
+        let byte = |col: usize| line.char_indices().nth(col).map_or(line.len(), |(i, _)| i);
+        let shown = &line[byte(start)..end.map_or(line.len(), byte)];
         let cursor = self.cursor();
-        let col = grapheme::col_at_cell(
-            &lines[row],
+        let on_row = cursor.0 == row && cursor.1 >= start && end.is_none_or(|e| cursor.1 < e);
+        let mut col = grapheme::col_at_cell(
+            shown,
             usize::from(x - a.x) + usize::from(left),
-            (cursor.0 == row).then_some(cursor.1),
+            on_row.then(|| cursor.1 - start),
             self.editor.tab_length().into(),
         );
-        (row as u16, col as u16)
+        // Past the end of a row that continues below, the end is already the next
+        // row, so stop before this row's last character.
+        if let Some(end) = end
+            && start + col >= end
+        {
+            col = grapheme::floor(shown, end - start - 1);
+        }
+        (row as u16, (start + col) as u16)
     }
 
     fn jump(&mut self, (row, col): (u16, u16)) {
@@ -596,13 +664,15 @@ impl App {
         self.browse.as_ref().is_some_and(|b| b.loaded == self.text())
     }
 
-    /// Reload history if a source changed, keeping the browse position on the
-    /// same entry (indexes shift when entries are added or removed).
+    /// Reload history on first access or when a source changed, keeping the browse
+    /// position on the same entry (indexes shift when entries are added or removed).
     fn refresh_history(&mut self) {
-        if !self.history_dirty.swap(false, Ordering::Relaxed) {
+        let dirty = self.history_dirty.swap(false, Ordering::Relaxed);
+        if self.history_loaded && !dirty {
             return;
         }
         self.history = History::load(&self.cfg.paths);
+        self.history_loaded = true;
         if let Some(b) = &mut self.browse {
             let entries = &self.history.entries;
             b.idx = entries
@@ -655,7 +725,7 @@ impl App {
 
     /// Ask what the target is right now. On failure, says so and returns None.
     fn probe(&mut self, rex: &dyn Rex) -> Option<Modes> {
-        match rex.process().and_then(|p| Ok((p, rex.modes()?))) {
+        match rex.probe() {
             Ok((reply, modes)) => {
                 self.target = target::classify(&reply, &self.cfg.agents);
                 self.bracketed = modes.bracketed_paste;
@@ -799,7 +869,7 @@ impl App {
         match self.cfg.after {
             After::Close => self.cancel(rex),
             After::Stay => {
-                self.editor = new_editor(self.cfg.enter);
+                self.editor = new_editor(self.cfg.enter, self.wrap);
                 let lines = plan.text.lines().count();
                 self.status = Some(match history_note {
                     None if plan.stripped > 0 => {
@@ -909,7 +979,7 @@ impl App {
         let failed = match drafts::take(path) {
             Ok(Some(text)) => {
                 let yank = self.editor.yank_text();
-                self.editor = editor_with(text.split('\n').map(str::to_owned).collect(), self.cfg.enter);
+                self.editor = editor_with(text.split('\n').map(str::to_owned).collect(), self.cfg.enter, self.wrap);
                 self.editor.set_yank_text(yank);
                 self.editor.move_cursor(CursorMove::Bottom);
                 self.editor.move_cursor(CursorMove::End);
@@ -949,7 +1019,7 @@ impl App {
         }
         match key.code {
             KeyCode::Esc => self.mode = Mode::Compose,
-            KeyCode::Enter => self.load_selected(),
+            KeyCode::Enter | KeyCode::Tab => self.load_selected(),
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
             KeyCode::PageUp => self.move_selection(-page),
@@ -2257,6 +2327,140 @@ mod tests {
         assert_eq!(a.editor.cursor(), (0, 7));
     }
 
+    // ---- wrapped lines -----------------------------------------------------
+
+    /// `text` drawn in an editor whose text area is `w` cells wide.
+    fn wrapped(text: &str, w: u16) -> (App, ratatui::Terminal<ratatui::backend::TestBackend>, tempfile::TempDir) {
+        let (mut a, _w, d) = mouse_app(None);
+        a.set_text(text);
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w + 2, 14)).unwrap();
+        t.draw(|f| crate::ui::draw(f, &a)).unwrap();
+        assert_eq!(a.editor_area.get().width, w);
+        (a, t, d)
+    }
+
+    #[test]
+    fn a_click_on_a_wrapped_row_lands_on_the_character_drawn_there() {
+        // Every symbol is there once, so finding it on screen is unambiguous.
+        let text = format!("abc def\tgh {FAMILY}日 e\u{301}🇫🇷 ijklmnopqrstuvw\nxyz");
+        for w in [6, 7, 9, 12] {
+            let (mut a, mut t, _d) = wrapped(&text, w);
+            for want in ["a", "f", "g", FAMILY, "日", "e\u{301}", "🇫🇷", "i", "p", "w", "x", "z"] {
+                // Where the cursor will not break up what is looked for.
+                a.editor.move_cursor(CursorMove::Jump(1, 1));
+                t.draw(|f| crate::ui::draw(f, &a)).unwrap();
+                a.editor.move_cursor(CursorMove::Jump(0, 1));
+                t.draw(|f| crate::ui::draw(f, &a)).unwrap();
+                let area = a.editor_area.get();
+                let buf = t.backend().buffer();
+                let cells = (area.y..area.bottom()).flat_map(|y| (area.x..area.right()).map(move |x| (x, y)));
+                let hits: Vec<_> = cells.filter(|&p| buf[p].symbol() == want).collect();
+                assert_eq!(hits.len(), 1, "{want:?} at width {w}: {buf:?}");
+                click(&mut a, hits[0]);
+                let (row, col) = a.cursor();
+                let hit = grapheme::clusters(&a.editor.lines()[row]).find(|c| c.0 == col).map(|c| c.2.to_string());
+                assert_eq!(hit.as_deref(), Some(want), "width {w}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_past_a_wrapped_row_stays_on_that_row() {
+        let (mut a, _t, _d) = wrapped("aaaa bbbbbb cc", 10);
+        let area = a.editor_area.get();
+        for (y, want) in [(0, 4), (1, 13)] {
+            click(&mut a, (area.right() - 1, area.y + y));
+            assert_eq!(a.editor.screen_cursor().row, usize::from(y));
+            if y == 0 {
+                assert_eq!(a.cursor(), (0, want));
+            }
+        }
+    }
+
+    #[test]
+    fn dragging_over_a_wrap_selects_without_a_newline() {
+        let (mut a, _t, _d) = wrapped("aaaa bbbbbbb cc", 8);
+        let area = a.editor_area.get();
+        a.on_mouse(mouse(MouseEventKind::Down(LEFT), area.x + 2, area.y));
+        a.on_mouse(mouse(MouseEventKind::Drag(LEFT), area.x + 3, area.y + 1));
+        a.on_mouse(mouse(MouseEventKind::Up(LEFT), area.x + 3, area.y + 1));
+        assert_eq!(selected(&mut a), "aa bbb");
+    }
+
+    #[test]
+    fn up_and_down_cross_the_rows_of_a_wrapped_line_before_browsing_history() {
+        let old = "one two three four five six seven";
+        let (mut a, _d) = app_with_history(&[old]);
+        let rex = Mock::new(BASH, true);
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(12, 14)).unwrap();
+        let draft = "alpha beta gamma delta";
+        a.on_paste(draft);
+        t.draw(|f| crate::ui::draw(f, &a)).unwrap();
+        let rows = a.editor.screen_cursor().row;
+        assert!(rows >= 2, "the draft wraps");
+        for left in (0..rows).rev() {
+            a.on_key(key(KeyCode::Up, NONE), &rex);
+            assert_eq!((a.text().as_str(), a.editor.screen_cursor().row), (draft, left));
+        }
+        a.on_key(key(KeyCode::Up, NONE), &rex);
+        assert_eq!(a.text(), old);
+        while !a.on_last_screen_row() {
+            a.on_key(key(KeyCode::Down, NONE), &rex);
+            assert_eq!(a.text(), old, "Down reads on through the entry first");
+        }
+        a.on_key(key(KeyCode::Down, NONE), &rex);
+        assert_eq!(a.text(), draft);
+    }
+
+    #[test]
+    fn up_and_down_visit_every_row_of_joined_characters() {
+        let rex = Mock::new(BASH, true);
+        for unit in [FAMILY, "e\u{301}", "🇫🇷", "日"] {
+            let text = unit.repeat(30);
+            let (mut a, _t, _d) = wrapped(&text, 12);
+            let last = a.editor.screen_cursor().row;
+            assert!(last >= 2);
+            for (code, rows) in
+                [(KeyCode::Up, (0..last).rev().collect::<Vec<_>>()), (KeyCode::Down, (1..=last).collect())]
+            {
+                for want in rows {
+                    a.on_key(key(code, NONE), &rex);
+                    assert_eq!(a.editor.screen_cursor().row, want, "{unit:?} {code:?}");
+                    let (_, col) = a.cursor();
+                    assert_eq!(grapheme::floor(&text, col), col, "inside a character");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn down_onto_a_joined_character_that_fills_its_row_does_not_skip_the_row() {
+        let (mut a, _t, _d) = wrapped(&format!("abcdefgh{}", FAMILY.repeat(3)), 8);
+        let rex = Mock::new(BASH, true);
+        a.jump((0, 5));
+        a.on_key(key(KeyCode::Down, NONE), &rex);
+        assert_eq!((a.editor.screen_cursor().row, a.cursor()), (1, (0, 8)));
+    }
+
+    #[test]
+    fn wrapping_never_changes_what_is_sent() {
+        let text = "a long prompt that takes several rows in a narrow pane";
+        let (mut a, _t, _d) = wrapped(text, 10);
+        let rex = Mock::new(CLAUDE, true);
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert!(rex.calls().contains(&format!("paste:{text}")), "{:?}", rex.calls());
+    }
+
+    #[test]
+    fn wrapping_turned_off_stays_off_after_a_send() {
+        let (mut a, _d) = app(After::Stay);
+        a.set_wrap(false);
+        let rex = Mock::new(BASH, true);
+        a.on_paste("echo hi");
+        a.on_key(key(KeyCode::Enter, NONE), &rex);
+        assert_eq!((a.text().as_str(), a.editor.wrap_mode()), ("", WrapMode::None));
+    }
+
     #[test]
     fn double_click_keeps_an_accent_in_its_word() {
         let (mut a, _w, _d) = mouse_app(None);
@@ -2662,6 +2866,7 @@ mod tests {
             let _ = history::append_own(&own, t, None);
         }
         let mut a = app_in(&dir, after);
+        a.set_wrap(!seed.is_multiple_of(4));
         let rex = Mock::new(target, true);
         // `sleep` is neither a shell nor an agent, so every send to it is confirmed first.
         let risky_target = target == SLEEP;
@@ -2862,5 +3067,35 @@ mod tests {
         assert_eq!(a.text(), "current");
         assert!(a.status.as_deref().unwrap().contains("gone"));
         assert!(saved_texts(&dir).is_empty(), "no stray copy of the current draft");
+    }
+
+    #[test]
+    fn startup_loads_history_lazily_on_first_browse_or_search() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        history::append_own(&dir.path().join("history.jsonl"), "echo lazy", None).unwrap();
+        let mut a = app_in(&dir, After::Stay);
+        assert_eq!(a.history_len(), 0, "App::new skips disk I/O until history is accessed");
+        let rex = Mock::new(BASH, true);
+        a.on_key(key(KeyCode::Up, NONE), &rex);
+        assert_eq!(a.history_len(), 1);
+        assert_eq!(a.text(), "echo lazy");
+        assert_eq!(a.browse_position(), Some((1, 1)));
+    }
+
+    #[test]
+    fn tab_loads_selected_search_result_and_stats_track_draft_and_selection() {
+        let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        history::append_own(&dir.path().join("history.jsonl"), "cargo clippy", None).unwrap();
+        let mut a = app_in(&dir, After::Stay);
+        let rex = Mock::new(BASH, true);
+        assert_eq!(a.draft_stats(), (0, 0));
+        assert_eq!(a.selection_chars(), 0);
+        a.on_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL), &rex);
+        a.on_key(key(KeyCode::Tab, NONE), &rex);
+        assert!(matches!(a.mode, Mode::Compose));
+        assert_eq!(a.text(), "cargo clippy");
+        assert_eq!(a.draft_stats(), (1, 12));
+        a.editor.select_all();
+        assert_eq!(a.selection_chars(), 12);
     }
 }

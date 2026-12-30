@@ -222,6 +222,62 @@ describe("compiled dist/rex-composer-pixel binary & CLI", () => {
     }
   });
 
+  test("findJsRuntime deduplicates repeated PATH entries and fallback candidates", () => {
+    const probes: string[] = [];
+    const target = "/usr/local/bin/node";
+    const found = findJsRuntime({
+      pathEnv: ["/custom/bin", "/custom/bin/", "/opt/homebrew/bin", "/fake-home/.bun/bin", "/custom/bin"].join(
+        path.delimiter,
+      ),
+      home: "/fake-home",
+      exists: (candidate) => {
+        probes.push(candidate);
+        return candidate === target;
+      },
+    });
+    expect(found).toBe(target);
+    // Each unique candidate path is probed at most once across PATH + fallbacks.
+    expect(new Set(probes).size).toBe(probes.length);
+    expect(probes).toEqual([
+      "/custom/bin/bun",
+      "/opt/homebrew/bin/bun",
+      "/fake-home/.bun/bin/bun",
+      "/custom/bin/node",
+      "/opt/homebrew/bin/node",
+      "/fake-home/.bun/bin/node",
+      "/usr/local/bin/node",
+    ]);
+  });
+
+  test("findPixelPackageDir deduplicates shared upward ancestors and extra candidates", () => {
+    const prevPkgDir = process.env.PIXEL_PACKAGE_DIR;
+    const prevXdg = process.env.XDG_DATA_HOME;
+    try {
+      delete process.env.PIXEL_PACKAGE_DIR;
+      process.env.XDG_DATA_HOME = "/fake-xdg";
+      const probes: string[] = [];
+      const targetPkg = "/fake-xdg/rex-pixel/node_modules/@zenbu-labs/pixel";
+      const targetBootstrap = path.join(targetPkg, "dist", "bootstrap.js");
+
+      const found = findPixelPackageDir(
+        ["/workspace/apps/a/sub", "/workspace/apps/b/sub", "/workspace/apps/a/sub"],
+        (candidate) => {
+          probes.push(candidate);
+          return candidate === targetBootstrap;
+        },
+      );
+      expect(found).toBe(targetPkg);
+      // Shared ancestors (/workspace/apps, /workspace, /) are checked once, not once per root.
+      expect(new Set(probes).size).toBe(probes.length);
+      expect(probes.filter((p) => p === "/workspace/node_modules/@zenbu-labs/pixel/dist/bootstrap.js").length).toBe(1);
+    } finally {
+      if (prevPkgDir !== undefined) process.env.PIXEL_PACKAGE_DIR = prevPkgDir;
+      else delete process.env.PIXEL_PACKAGE_DIR;
+      if (prevXdg !== undefined) process.env.XDG_DATA_HOME = prevXdg;
+      else delete process.env.XDG_DATA_HOME;
+    }
+  });
+
   test("parseCliArgs and parsePixelAppConfig handle --theme and REX_COMPOSER_THEME", () => {
     const cliOpen = parseCliArgs([
       "open",

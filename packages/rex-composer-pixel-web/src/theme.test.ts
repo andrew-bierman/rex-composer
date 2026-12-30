@@ -107,4 +107,38 @@ describe("theme", () => {
     expect(props.get("--bg")).toBe("#ffffff");
     expect(classes.has("dark")).toBe(false);
   });
+
+  test("applyTheme skips redundant DOM writes when the palette is unchanged", () => {
+    let propertyWrites = 0;
+    let classWrites = 0;
+    const fakeRoot = {
+      style: {
+        setProperty() {
+          propertyWrites += 1;
+        },
+      },
+      classList: {
+        toggle() {
+          classWrites += 1;
+          return true;
+        },
+      },
+    } as unknown as HTMLElement;
+
+    const palette = THEME_PRESETS["tokyo-night"].palette!;
+    applyTheme(palette, fakeRoot);
+    expect(propertyWrites).toBe(10);
+    expect(classWrites).toBe(1);
+
+    // Same reference and structurally equal clone both skip DOM writes.
+    applyTheme(palette, fakeRoot);
+    applyTheme({ ...palette }, fakeRoot);
+    expect(propertyWrites).toBe(10);
+    expect(classWrites).toBe(1);
+
+    // Switching to another palette writes again.
+    applyTheme(THEME_PRESETS["github-light"].palette!, fakeRoot);
+    expect(propertyWrites).toBe(20);
+    expect(classWrites).toBe(2);
+  });
 });

@@ -465,7 +465,7 @@ def cli_help_and_version(box):
     for flag in ("--help", "-h"):
         r = run_plain(box, [str(box.sidecar), flag])
         assert r.returncode == 0, r
-        for word in ("--target", "--session", "--after", "--confirm", "--no-enter", "--editor", "--no-mouse"):
+        for word in ("--target", "--session", "--after", "--confirm", "--no-enter", "--editor", "--no-mouse", "--no-wrap"):
             assert word in r.stdout, f"{flag}: {word} missing from help"
         assert r.stderr == ""
     cargo = re.search(r'^version = "([^"]+)"', (REPO / "Cargo.toml").read_text(), re.M).group(1)
@@ -867,13 +867,17 @@ def resizing_to_tiny_and_back_keeps_running(box):
         for rows, cols in [(1, 1), (2, 2), (3, 5), (1, 200), (60, 1), (4, 16), (5, 20), (7, 30), (300, 300), (24, 80)]:
             t.resize(rows, cols)
             t.alive(0.3)
-        # Modes change the layout too.
+        # Modes change the layout too. Wait for search mode to render before
+        # resizing so the resize exercises search layout (matching confirm
+        # below) and SIGWINCH does not race CTRL_R in crossterm's mio poll.
         t.send(CTRL_R)
+        t.see("history:")
         for rows, cols in [(1, 1), (3, 3), (2, 40), (24, 80)]:
             t.resize(rows, cols)
             t.alive(0.3)
         t.see("history:")
         t.send(ESC)
+        t.see("compose")
         box.target("process_sleep.json")
         t.send(ENTER)
         t.see("confirm")
