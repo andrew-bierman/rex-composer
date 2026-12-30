@@ -32,7 +32,14 @@ import {
   isOnLastLine,
   type HighlightLang,
 } from "../lib/composer-utils";
-import { highlightCode, previewHtml } from "../lib/highlight";
+import {
+  createHighlightScheduler,
+  highlightFor,
+  highlightCode,
+  previewHtml,
+  type HighlightScheduler,
+  type HighlightState,
+} from "../lib/highlight";
 import {
   applyTheme,
   parseThemeParams,
@@ -97,7 +104,7 @@ export function ComposerApp() {
   const [lang, setLang] = useState<HighlightLang>("bash");
   const [langTouched, setLangTouched] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
-  const [highlightedHtml, setHighlightedHtml] = useState("");
+  const [highlight, setHighlight] = useState<HighlightState>({ text: "", html: "" });
   const themeParams = useMemo(
     () => parseThemeParams(typeof window !== "undefined" ? window.location.search : ""),
     [],
@@ -195,23 +202,28 @@ export function ComposerApp() {
     textareaRef.current?.focus();
   }, []);
 
-  // Shiki async highlight (keeps typing lag-free)
+  // Shiki async highlight. A burst of typing is one job: the draft is coloured
+  // once it settles, so a long draft no longer colours itself on every
+  // keystroke, and the draft is shown as it was typed until it is coloured.
+  const schedulerRef = useRef<HighlightScheduler | null>(null);
   useEffect(() => {
-    let cancelled = false;
-    const timer = setTimeout(() => {
-      highlightCode(text, lang, isDark)
-        .then((html) => {
-          if (!cancelled) setHighlightedHtml(html);
-        })
-        .catch(() => {
-          // Keep previous highlight on transient error
-        });
-    }, 16);
+    const scheduler = createHighlightScheduler(
+      (request) => highlightCode(request.text, request.lang, request.isDark),
+      (highlightedText, html) => setHighlight({ text: highlightedText, html }),
+    );
+    schedulerRef.current = scheduler;
+    scheduler.request({ text, lang, isDark });
     return () => {
-      cancelled = true;
-      clearTimeout(timer);
+      scheduler.dispose();
+      schedulerRef.current = null;
     };
+  }, []);
+  useEffect(() => {
+    schedulerRef.current?.request({ text, lang, isDark });
   }, [text, lang, isDark]);
+  // The colours are for another draft, so the draft is shown as it was typed.
+  const highlightedHtml = highlightFor(highlight, text);
+  const draftUncoloured = highlight.text !== text;
 
   const syncScroll = useCallback(() => {
     if (textareaRef.current && backdropRef.current) {
@@ -219,6 +231,10 @@ export function ComposerApp() {
       backdropRef.current.scrollLeft = textareaRef.current.scrollLeft;
     }
   }, []);
+  // New colours mean a new backdrop: put it back where the draft is scrolled.
+  useEffect(() => {
+    syncScroll();
+  }, [highlight, syncScroll]);
 
   const metrics = useMemo(() => countTextMetrics(text), [text]);
   const filteredHistory = useMemo(
@@ -598,7 +614,12 @@ export function ComposerApp() {
                   autoCapitalize="off"
                   autoCorrect="off"
                   placeholder="Compose prompt or command… (↵ send, Shift+↵ newline, ↑/↓ history)"
-                  className="composer-editor-layer composer-editor-pad relative z-10 min-h-0 w-full flex-1 resize-none bg-transparent text-transparent caret-text outline-none placeholder:text-text-subtle selection:bg-sky-500/25"
+                  className={cn(
+                    "composer-editor-layer composer-editor-pad relative z-10 min-h-0 w-full flex-1 resize-none caret-text outline-none placeholder:text-text-subtle selection:bg-sky-500/25",
+                    // The colours under the draft are for an older draft, so the
+                    // draft is shown as it was typed until they catch up.
+                    draftUncoloured ? "bg-bg text-text" : "bg-transparent text-transparent",
+                  )}
                 />
               </>
             )}
