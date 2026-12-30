@@ -11,11 +11,22 @@ export function getAuthToken(): string {
   return token;
 }
 
-function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+const EMPTY_HEADERS: Record<string, string> = {};
+const JSON_ONLY_HEADERS: Record<string, string> = { "Content-Type": "application/json" };
+let cachedHeaderToken: string | null = null;
+let cachedAuthHeaders: Record<string, string> = EMPTY_HEADERS;
+let cachedJsonHeaders: Record<string, string> = JSON_ONLY_HEADERS;
+
+function authHeaders(json = false): Record<string, string> {
   const token = getAuthToken();
-  return token
-    ? { "X-Rex-Token": token, ...extra }
-    : { ...extra };
+  if (token !== cachedHeaderToken) {
+    cachedHeaderToken = token;
+    cachedAuthHeaders = token ? { "X-Rex-Token": token } : EMPTY_HEADERS;
+    cachedJsonHeaders = token
+      ? { "X-Rex-Token": token, "Content-Type": "application/json" }
+      : JSON_ONLY_HEADERS;
+  }
+  return json ? cachedJsonHeaders : cachedAuthHeaders;
 }
 
 export async function fetchState(): Promise<ComposerState> {
@@ -31,10 +42,18 @@ export async function fetchState(): Promise<ComposerState> {
 export async function submitText(payload: SubmitRequest): Promise<SubmitResponse> {
   const res = await fetch("/api/submit", {
     method: "POST",
-    headers: authHeaders({ "Content-Type": "application/json" }),
+    headers: authHeaders(true),
     body: JSON.stringify(payload),
   });
-  const body = (await res.json()) as SubmitResponse;
+  let body: SubmitResponse | null = null;
+  try {
+    body = (await res.json()) as SubmitResponse;
+  } catch {
+    if (!res.ok) {
+      throw new Error(`Submit failed (${res.status})`);
+    }
+    throw new Error("Invalid response from composer bridge");
+  }
   if (!res.ok && !body.needsConfirm) {
     throw new Error(body.error ?? `Submit failed (${res.status})`);
   }

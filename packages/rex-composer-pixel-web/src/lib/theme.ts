@@ -185,6 +185,8 @@ export function isThemePresetId(value: string | null | undefined): value is Them
   return typeof value === "string" && Object.prototype.hasOwnProperty.call(THEME_PRESETS, value);
 }
 
+const UTF8_DECODER = new TextDecoder();
+
 function decodeBase64Url(input: string): string {
   const normalized = input.replace(/-/g, "+").replace(/_/g, "/");
   const padLen = (4 - (normalized.length % 4)) % 4;
@@ -194,7 +196,7 @@ function decodeBase64Url(input: string): string {
   for (let i = 0; i < binary.length; i += 1) {
     bytes[i] = binary.charCodeAt(i);
   }
-  return new TextDecoder().decode(bytes);
+  return UTF8_DECODER.decode(bytes);
 }
 
 const REQUIRED_COLOR_KEYS: readonly (keyof Omit<ThemePalette, "isDark">)[] = [
@@ -265,10 +267,33 @@ export function resolveTheme(
   );
 }
 
+const appliedThemes = new WeakMap<HTMLElement, ThemePalette>();
+
+function palettesEqual(a: ThemePalette, b: ThemePalette): boolean {
+  return (
+    a === b ||
+    (a.isDark === b.isDark &&
+      a.bg === b.bg &&
+      a.surface === b.surface &&
+      a.surfaceHover === b.surfaceHover &&
+      a.border === b.border &&
+      a.text === b.text &&
+      a.textMuted === b.textMuted &&
+      a.accent === b.accent &&
+      a.success === b.success &&
+      a.danger === b.danger &&
+      a.warn === b.warn)
+  );
+}
+
 export function applyTheme(
   palette: ThemePalette,
   root: HTMLElement = document.documentElement,
 ): void {
+  const prev = appliedThemes.get(root);
+  if (prev && palettesEqual(prev, palette)) {
+    return;
+  }
   root.style.setProperty("--bg", palette.bg);
   root.style.setProperty("--surface", palette.surface);
   root.style.setProperty("--surface-hover", palette.surfaceHover);
@@ -280,4 +305,5 @@ export function applyTheme(
   root.style.setProperty("--danger", palette.danger);
   root.style.setProperty("--warn", palette.warn);
   root.classList.toggle("dark", palette.isDark);
+  appliedThemes.set(root, palette);
 }
