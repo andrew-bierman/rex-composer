@@ -13,7 +13,7 @@ The Rex action is `composer_open`. It takes six optional arguments: `ratio` (the
 | `Shift+Enter` | New line (needs the kitty keyboard protocol, which Rex supports). |
 | `Alt+Enter`, `Ctrl+J` | New line, for terminals that cannot send Shift+Enter. |
 | `Ctrl+R` | Fuzzy history search. Enter loads the pick into the editor. It never sends. See [History search](#history-search). |
-| `Up` on the first line, `Down` on the last | Browse history, then return to your draft. `Up` stops at the oldest entry. |
+| `Up` on the first row, `Down` on the last | Browse history, then return to your draft. In a wrapped line, `Up` and `Down` move by screen row first. `Up` stops at the oldest entry. |
 | `Ctrl+Z`, `Ctrl+Y` | Undo, redo. |
 | `Esc` | Cancel. With an unsent draft, press twice. |
 | `Ctrl+C` | With text selected, copy it. With nothing selected, cancel (an unsent draft needs two presses). |
@@ -40,6 +40,10 @@ With `enter = false` (`--no-enter`), `Enter` only pastes and `Ctrl+O` also press
 | `Esc`, `Ctrl+C`, `Ctrl+R` | Back to the draft. |
 
 When a result has more text than its row shows and the pane is tall enough (about 11 rows), the lower half of the list previews the selected entry.
+
+## Long lines
+
+A line wider than the box continues on the next row, at a word break when there is one. This only changes what you see: the text is sent without added newlines. `Home`, `End` and triple-click act on the whole line, not the row. Set `wrap = false` in `setup{}` (or pass `--no-wrap`) to scroll long lines sideways instead.
 
 ## Mouse
 

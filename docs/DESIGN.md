@@ -91,6 +91,9 @@ bracket. Smoke D only checks that a confirmation appears and can be declined.
 - **Mouse capture on by default** (`--no-mouse` / `mouse = false` turns it off) so click,
   drag and word/line select work in the editor. The cost: terminal-native selection needs
   Shift (Option on macOS) held.
+- **Long lines wrap on screen** (`--no-wrap` / `wrap = false` turns it off). Prompts are
+  prose, and the split is narrow. Wrapping is drawing only: no newline is added to
+  the draft or to what is sent. Rows are worked out again on every edit, for the whole draft.
 - **No config file.** The Lua `setup{}` passes flags. One place to configure.
 - **Own history file.** Prompts to agents are in no shell history or command
   ledger.

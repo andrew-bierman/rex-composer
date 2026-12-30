@@ -10,6 +10,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui_textarea::WrapMode;
 use std::cell::RefCell;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -203,6 +204,28 @@ fn compose_badge(app: &App) -> Option<String> {
     if lines > 1 { Some(format!(" {lines}L · {chars}ch{suffix} ")) } else { Some(format!(" {chars}ch{suffix} ")) }
 }
 
+/// With wrapping on, the cursor after a row that fills the width has no cell of
+/// its own and the library leaves it out. Show it on the border next to the text.
+fn draw_cursor_past_full_row(f: &mut Frame, inner: Rect, app: &App) {
+    let cursor = app.editor.screen_cursor();
+    if app.editor.wrap_mode() == WrapMode::None || cursor.col < usize::from(inner.width) {
+        return;
+    }
+    let Some(y) = cursor.row.checked_sub(usize::from(app.editor.scroll_offset().0)) else { return };
+    if y >= usize::from(inner.height) {
+        return;
+    }
+    let y = inner.y + y as u16;
+    let style = app.editor.cursor_style();
+    let buf = f.buffer_mut();
+    // Joined characters can take fewer cells than the library counts. Then the
+    // cursor did fit, and must not show twice.
+    let drawn = (inner.left()..inner.right()).any(|x| buf[(x, y)].modifier.contains(style.add_modifier));
+    if !drawn && let Some(cell) = buf.cell_mut((inner.right(), y)) {
+        cell.set_style(style);
+    }
+}
+
 fn draw_editor(f: &mut Frame, area: Rect, app: &App) {
     // Render the real editor, not a clone: it records the scroll offset that
     // mouse positions are converted with. When the interior collapses to zero
@@ -217,6 +240,7 @@ fn draw_editor(f: &mut Frame, area: Rect, app: &App) {
         return;
     }
     f.render_widget(&app.editor, area);
+    draw_cursor_past_full_row(f, inner, app);
     if area.height >= 3
         && area.width >= 32
         && let Some(badge) = compose_badge(app)
@@ -496,6 +520,40 @@ mod tests {
         target.cwd = Some(cwd.into());
         target.home = Some("/home/u".into());
         App::new(cfg, target)
+    }
+
+    #[test]
+    fn long_lines_wrap_at_words_unless_turned_off() {
+        let mut app = test_app("/home/u/x");
+        app.on_paste("please refactor the parser and keep every test green");
+        let out = render(&app, 30, 10);
+        for word in ["please", "parser", "green"] {
+            assert!(out.contains(word), "{word} is off screen: {out}");
+        }
+        app.set_wrap(false);
+        let out = render(&app, 30, 10);
+        assert!(out.contains("green") && !out.contains("please"), "{out}");
+    }
+
+    #[test]
+    fn the_cursor_shows_once_wherever_it_is_in_a_wrapped_line() {
+        // Ends exactly at the edge: the cursor after it has no cell in the text area.
+        for text in ["abcdefghij".repeat(2), "ab cd 日本e\u{301} 👨\u{200d}👩\u{200d}👧 xyz".into()] {
+            let mut app = test_app("/home/u/x");
+            app.on_paste(&text);
+            for col in 0..=text.chars().count() {
+                app.editor.move_cursor(ratatui_textarea::CursorMove::Jump(0, col as u16));
+                let mut t = Terminal::new(TestBackend::new(12, 12)).unwrap();
+                t.draw(|f| draw(f, &app)).unwrap();
+                let buf = t.backend().buffer();
+                let shown = buf.content.iter().filter(|c| c.modifier.contains(Modifier::REVERSED)).count();
+                // Code points inside a joined character have no place of their own.
+                let edge = text.chars().nth(col).is_none_or(|c| c.width().unwrap_or(0) > 0);
+                if edge {
+                    assert!((1..=2).contains(&shown), "{shown} cursor cells at {col} in {text:?}");
+                }
+            }
+        }
     }
 
     #[test]
